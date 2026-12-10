@@ -7,9 +7,9 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 
 | Command | MCP tool | What it does | Arguments |
 | --- | --- | --- | --- |
-| `launch [--world NAME] [--seed N] [--creative] [--version TAG] [--game PATH] [--wait] [GAME ARGS...]` | `launch` | Start Horizon with the control socket and wait until it answers | `--world` (string): world folder to open or create<br>`--seed` (string): seed for a new world<br>`--creative` (boolean): creative mode for a new world<br>`--version` (string): an installed launcher version tag such as v2026.10.13<br>`--game` (string): path to a horizon-client binary<br>`--wait` (boolean): also wait until the world is ready (default in MCP)<br>`--offscreen` (boolean): render without showing a window (screenshots still work): locked or headless sessions<br>`--headless` (boolean): no display, window or GPU: a player that plays through these commands only (no screenshots) |
+| `launch [--world NAME] [--seed N] [--creative] [--version TAG] [--game PATH] [--wait] [GAME ARGS...]` | `launch` | Start Horizon with the control socket and wait until it answers | `--world` (string): world folder to open or create<br>`--seed` (string): seed for a new world<br>`--creative` (boolean): creative mode for a new world<br>`--version` (string): an installed launcher version tag such as v2026.10.13<br>`--game` (string): path to a horizon-client binary<br>`--wait` (boolean): also wait until the world is ready (default in MCP)<br>`--offscreen` (boolean): render without showing a window, splitscreen's too (screenshots still work): locked or headless sessions<br>`--headless` (boolean): no display, window or GPU: a player that plays through these commands only (no screenshots) |
 | `wait-for screen NAME\|widget ID\|loaded\|chat TEXT\|event KIND [--timeout S] [--since SEQ]` | `wait_for` | Wait until the game reaches a state, then reply | `--timeout` (number): seconds (default 30)<br>`--since` (integer): chat and event: count from this event seq<br>`condition` (screen, widget, loaded, chat, event, required): what to wait for<br>`value` (text): the screen name, widget id, chat text or event kind |
-| `wait-ready [SECONDS]` | `wait_ready` | Wait until the player has spawned and no chunks are pending | `seconds` (number): how long to wait (default 120) |
+| `wait-ready [SECONDS]` | `wait_ready` | Wait until the player has spawned and the world has loaded | `seconds` (number): how long to wait (default 120) |
 | `logs [--lines N] [--crash]` | `logs` | The end of the game's log, or its newest crash report | `--lines` (integer): how many lines of latest.log (default 100)<br>`--crash` (boolean): the newest crash report instead |
 | `status` | `status` | Game, renderer and streaming state (the scripting socket's original summary) | none |
 | `hello` | `hello` | The control protocol's version, the game's release and the command groups it serves | none |
@@ -22,12 +22,13 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `save` | `save` | Save the world | none |
 | `quit` | `quit` | Save and exit the game | none |
 | `screenshot PATH` | `screenshot` | Write the next rendered frame as a PNG | none |
+| `panorama PATH [--size N] [--format cube\|equirect]` | `panorama` | Write a 360-degree capture of the world, without any GUI, as one equirectangular PNG or six cube-face PNGs | `path` (string, required): the PNG to write (cube: the name the faces' names are added to)<br>`--size` (integer): a cube face's side in pixels, 16 to 4096 (default 1024)<br>`--format` (cube, equirect): equirect: one picture (default); cube: six faces |
 
 ## Observe (JSON state)
 
 | Command | MCP tool | What it does | Arguments |
 | --- | --- | --- | --- |
-| `events [--since SEQ]` | `events` | What happened since SEQ, oldest first: screens, chat, deaths, respawns, items gained or lost, dimensions, worlds | `--since` (integer): only events after this seq |
+| `events [--since SEQ] [--limit N]` | `events` | What happened since SEQ, oldest first: screens, chat, deaths, respawns, items gained or lost, damage taken (hurt, with its cause), healing, food, dimensions, worlds | `--since` (integer): only events after this seq<br>`--limit` (integer): newest N events |
 | `input-log [--since SEQ] [--limit N] [--origin user\|agent\|game]` | `input_log` | Recent input and who caused it: a person, an agent or the game | `--since` (integer): only events after this seq<br>`--limit` (integer): newest N events<br>`--origin` (user, agent, game): user, agent or game |
 | `state` | `state` | Player, world, screen and crosshair target in one reply | none |
 | `looking-at` | `looking_at` | The block or entity under the crosshair | none |
@@ -51,6 +52,7 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `jump` | `jump` | Jump once and reply when landed | none |
 | `look YAW PITCH` | `look` | Set the view direction in degrees | `yaw` (number, required): yaw in degrees<br>`pitch` (number, required): pitch in degrees (-90 up .. 90 down) |
 | `turn DYAW DPITCH [--over S]` | `turn` | Rotate the view by an amount | `dyaw` (number, required): yaw change in degrees<br>`dpitch` (number, required): pitch change in degrees<br>`--over` (number): turn with mouse motion spread over this many seconds (eased), as a player would |
+| `camera pose X Y Z YAW PITCH \| camera off \| camera status` | `camera` | Draw the world from a view-only camera pose | `action` (pose, off, status, required): pose, off or status<br>`x` (number): camera X for pose<br>`y` (number): camera Y for pose<br>`z` (number): camera Z for pose<br>`yaw` (number): camera yaw for pose<br>`pitch` (number): camera pitch for pose |
 | `mouse-move DX DY` | `mouse_move` | Move the mouse: relative motion that turns the view like a player's mouse | `dx` (number, required): horizontal motion (positive turns right)<br>`dy` (number, required): vertical motion (positive looks down) |
 | `look-at X Y Z \| look-at block X Y Z [FACE] \| look-at entity ID  [--over S]` | `look_at` | Turn to face a point, a block (a visible face of it) or an entity | `x` (number, required): X coordinate<br>`y` (number, required): Y coordinate<br>`z` (number, required): Z coordinate<br>`--over` (number): turn with mouse motion spread over this many seconds (eased), as a player would |
 | `look-at-block X Y Z [FACE] [--over S]` | `look_at_block` | Aim the crosshair at a block (same as look-at block) | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`face` (down, up, north, south, west, east): which face to aim at<br>`--over` (number): turn with mouse motion spread over this many seconds (eased), as a player would |
@@ -61,18 +63,21 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 
 | Command | MCP tool | What it does | Arguments |
 | --- | --- | --- | --- |
+| `emote [ID\|stop]` | `emote` | Play one of the player's emotes, stop it, or list them | `id` (string): an owned emote's id, or stop |
 | `break X Y Z [--timeout S]` | `break` | Mine a block, holding the attack button until it breaks | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`--timeout` (number): give up after this many seconds (default 30) |
-| `place X Y Z [--item ITEM]` | `place` | Place the held item (or ITEM from the hotbar) at an empty position | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`--item` (string): hotbar item to select first |
-| `interact X Y Z [FACE]` | `interact` | Right-click a block: open a chest or crafting table, press a button, open a door | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`face` (down, up, north, south, west, east): which face to click |
+| `place X Y Z [--item ITEM] [--sneak]` | `place` | Place the held item (or ITEM from the hotbar) at an empty position | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`--item` (string): hotbar item to select first<br>`--sneak` (boolean): sneak while clicking: place against a crafting table or chest instead of opening it |
+| `interact X Y Z [FACE] [--sneak]` | `interact` | Right-click a block: open a chest or crafting table, press a button, open a door | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`face` (down, up, north, south, west, east): which face to click<br>`--sneak` (boolean): sneak while clicking: use the held item on the block instead of opening it |
 | `use-item [--hold SECONDS]` | `use_item` | Right-click with the held item: eat, drink, throw, draw a bow | `--hold` (number): hold the button this long |
 | `attack [ID]` | `attack` | Swing at what the crosshair targets (after facing entity ID) | `id` (integer): entity id to face first |
 | `select SLOT\|ITEM` | `select` | Select a hotbar slot 1-9, or the hotbar slot holding ITEM | `slot` (string, required): 1-9 or an item id |
 | `drop [all]` | `drop` | Drop one of the held item, or the whole stack | `all` (boolean): drop the whole stack |
+| `hunt ID [--timeout S]` | `hunt` | Walk up to a mob and hit it until it is gone, then pick up its drops | `id` (integer, required): entity id from entities<br>`--timeout` (number): give up after this many seconds (default 30) |
+| `collect [RADIUS]` | `collect` | Walk over every dropped item within RADIUS blocks (default 8) to pick it up | `radius` (number): search radius in blocks (default 8) |
 | `hold KEY SECONDS` | CLI only | Press a key, wait, release it | `key` (string, required): key name<br>`seconds` (number, required): how long |
 | `key KEY down\|up\|tap\|repeat` | `key` | Press, release or auto-repeat a key (w a s d space shift ctrl e q esc f3 1-9 arrows ...) | `key` (string, required): key name<br>`action` (down, up, tap, repeat, required): what to do |
 | `mouse left\|right\|middle down\|up\|click` | `mouse` | Press or release a mouse button in the world | `button` (left, right, middle, required): button<br>`action` (down, up, click, required): what to do |
 | `interact-entity ID` | `interact_entity` | Right-click an entity: trade with a villager, mount a horse, ride a boat, shear a sheep | `id` (integer, required): entity id from entities |
-| `pad BUTTON down\|up\|tap \| pad stick left\|right X Y \| pad trigger left\|right V \| pad release \| pad status` | `pad` | A virtual controller: buttons, sticks and triggers as a real pad would send them | `what` (string, required): a button name, stick, trigger, release or status<br>`a` (string): down\|up\|tap, or left\|right<br>`b` (number): stick X or trigger value<br>`c` (number): stick Y |
+| `pad BUTTON down\|up\|tap \| pad stick left\|right X Y \| pad trigger left\|right V \| pad release \| pad status \| pad connection connected [FAMILY]\|disconnected \| pad family FAMILY` | `pad` | A virtual controller: buttons, sticks and triggers as a real pad would send them | `what` (string, required): a button name, stick, trigger, release, status, connection or family<br>`a` (string): down\|up\|tap, left\|right, connected\|disconnected, or a family<br>`b` (number): stick X or trigger value<br>`c` (number): stick Y |
 | `release` | `release` | Release every key and mouse button | none |
 | `stop` | `stop` | Cancel the running action (goto, break...) and release every key | none |
 
@@ -98,7 +103,7 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `respawn` | `respawn` | Respawn from the death screen | none |
 | `pause` | `pause` | Open the pause menu | none |
 | `resume` | `resume` | Leave the pause menu | none |
-| `options [PAGE]` | `options` | Open the options screen, or one of its pages (Horizon's too) | `page` (main, video, sound, controls, keybinds, controller, controller-binds, mouse, chat, accessibility, language, font, packs, mods, shader-packs, graphics, graphics-advanced, graphics-hdr, extras, horizon, agent): the page (default: the main options) |
+| `options [PAGE]` | `options` | Open the options screen, or one of its pages (Horizon's too) | `page` (main, video, sound, controls, keybinds, controller, controller-binds, mouse, chat, accessibility, language, font, packs, mods, shader-packs, graphics, graphics-advanced, graphics-hdr, extras, horizon, agent, video-vanilla): the page (default: the main options) |
 | `book [next\|back\|take\|done]` | `book` | The open book or lectern: its page text, or press one of its buttons | `action` (next, back, take, done): a button to press |
 | `signedit X Y Z [front\|back]` | `signedit` | Open the sign editor of the sign at X Y Z (then type and close) | `x` (integer, required): block X<br>`y` (integer, required): block Y<br>`z` (integer, required): block Z<br>`side` (front, back): which side |
 | `mount-menu` | `mount_menu` | Open the inventory of the horse, donkey, mule or llama being ridden | none |
@@ -132,16 +137,26 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `render-distance N` | CLI only | Chunks, 2..128 | `chunks` (integer, required): render distance |
 | `wait TICKS` | `wait` | Wait until TICKS game ticks have passed (20 per second) | `ticks` (integer, required): game ticks |
 
+`tp`, `give`, `xp`, `enchant`, `potion`, `effect`, `time`, `summon`, and a writing
+`container` require the world's host. To ask a multiplayer server to act, use `command`
+with the corresponding server command; the server checks the player's permissions.
+Reading `container` as a guest returns the items the client currently knows.
+
 ## Scripting and benchmarks
 
 | Command | MCP tool | What it does | Arguments |
 | --- | --- | --- | --- |
 | `script [FILE] [--keep-going]` | CLI only | Run commands from FILE (or stdin), one per line | none |
 | `sleep SECONDS` | CLI only | Wait (in scripts) | none |
-| `mcp` | CLI only | Serve the Model Context Protocol on stdin/stdout, one tool per command | none |
-| `bench SECONDS` | `bench` | Reset frame stats, wait, reply with the summary | `seconds` (number, required): how long to measure |
-| `stats [reset] [raw]` | `stats` | Frame-time summary since the last reset | `reset` (boolean): start counting again<br>`raw` (boolean): every frame time too (frame_ms, cpu_ms, gpu_ms) |
-| `gpu-passes [on\|off]` | CLI only | Time Horizon's own render passes on the GPU, shown in F3 and in stats and bench | `mode` (on, off): on or off; without it, only reports |
+| `mcp [--paced]` | CLI only | Serve the Model Context Protocol on stdin/stdout, one tool per command | none |
+| `bench SECONDS [raw]` | `bench` | Reset frame stats, wait, reply with the summary | `seconds` (number, required): how long to measure<br>`raw` (boolean): every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build) |
+| `stats [reset] [raw]` | `stats` | Frame-time summary since the last reset | `reset` (boolean): start counting again<br>`raw` (boolean): every frame time too (frame_ms, cpu_ms, gpu_ms; alloc_count and alloc_bytes in an alloc-count build) |
+| `gpu-passes [on\|off\|detail]` | CLI only | Time Horizon's own render passes and the shader pack's on the GPU, shown in F3 and in stats and bench; detail adds dispatch times and, on Vulkan, fragment and vertex counts per world pass | `mode` (on, off, detail): on, off or detail; without it, only reports |
+| `trace [FILE [SECONDS] \| stop]` | CLI only | Write every thread's timed spans to FILE as a .hzperf capture holding a timeline, for SECONDS or until stop | none |
+| `profile [client\|server] start [--seconds S] [--hz N] [--over MS] [--threads main\|all] [--wall] [--gpu[=detail]] [--no-samples] [--timeline] \| stop [--bench REPORT] \| status \| mark NAME \| open FILE \| share FILE` | `profile` | Capture the game's performance to a .hzperf file in reports/ in the game home | `action` (start, stop, status, mark, open, share, required): what to do<br>`name` (text): mark: the label; open and share: the file<br>`--side` (client, server): client or server, for the window or the server (the single-player server thread, or the server joined); both when omitted<br>`--seconds` (integer): start: stop after this many seconds, 1 to 600<br>`--hz` (integer): start: samples per second, 10 to 1000 (default 250)<br>`--over` (number): start: sample only frames slower than this many milliseconds<br>`--threads` (main, all): start: the render thread (default) or every thread that opted in<br>`--wall` (boolean): start: also sample on the wall clock, to find waits<br>`--gpu` (passes, detail): start: also record each render pass's GPU time (detail: its parts and counters too)<br>`--no-samples` (boolean): start: record frame times and health only<br>`--timeline` (boolean): start: also record every thread's spans, for 60 seconds at most<br>`--bench` (string): stop: the path of a benchmark report to embed in the capture |
+| `export start NAME --size WxH --fps N[/D] [--frames N\|--seconds S] [--format png\|encoder] [--hud] [--hold] [--no-settle] \| export step N \| export stop \| export status` | `export` | Capture exact-size offscreen frames on a fixed clock in a private single-player world or replay | `action` (start, step, stop, status, required): export operation<br>`name_or_count` (string): folder name for start or positive frame count for step<br>`--size` (string): start: dimensions in pixels, WxH<br>`--fps` (string): start: frames per second as N or N/D<br>`--frames` (integer): start: frame limit<br>`--seconds` (number): start: duration limit in seconds, rounded up to a whole frame<br>`--format` (png, encoder): start: PNG sequence (default) or external encoder<br>`--hud` (boolean): start: keep the HUD<br>`--hold` (boolean): start: wait for explicit steps<br>`--no-settle` (boolean): start: capture before pending terrain work has finished |
+| `screenshot-sequence FRAMES STEP_MS PATH\|cancel` | CLI only | Draw a shader pack's first FRAMES frames on a set clock and write the last as a PNG | `frames` (string, required): frames to draw, 1 to 10000, or cancel<br>`step_ms` (number): milliseconds between frames on the pack's clock, more than 0 (16.666667 for 60 fps)<br>`path` (text): the PNG to write |
+| `render-capture on\|off\|DIR` | CLI only | Keep CPU copies of the meshes the renderer draws (on), or write the next frame's scene to DIR for the scene_replay example | none |
 | `fly X1 Y1 Z1 X2 Y2 Z2 SECONDS [PITCH [raw]]` | CLI only | Fly the camera along a line, then reply with the frame summary | none |
 | `record-start [NAME] [--no-world]` | `record_start` | Record input, state and the world for a bug repro | `name` (string): folder name after the timestamp (default session)<br>`--no-world` (boolean): do not copy the world (a server session) |
 | `record-stop [--export]` | `record_stop` | Stop the recording (and write the repro zip) | `--export` (boolean): write the repro bundle too |
@@ -149,3 +164,49 @@ Every command `horizon-ctl` takes, its MCP tool in `horizon-ctl mcp` (the launch
 | `record-list` | `record_list` | The recordings and repro bundles on disk | none |
 | `record-replay NAME [--stop] [--in-place] [--keep-world] [--timeout S]` | `record_replay` | Replay a recording, best effort | `name` (string): recording from record-list<br>`--stop` (boolean): stop the running replay<br>`--in-place` (boolean): feed the open world instead of opening the copy<br>`--keep-world` (boolean): leave the copied world in saves/<br>`--timeout` (integer): give up after this many seconds (default 300) |
 | `repro-export [NAME] [PATH] [--no-world]` | `repro_export` | Zip a recording with the logs, crash report and status | `name` (string): recording from record-list (default the newest)<br>`path` (string): where to write the zip<br>`--no-world` (boolean): leave the world out |
+
+## Replies
+
+The reply fields of the commands described so far (more follow, a group at a time). Each reply is one JSON object; a type ending in `null` may be `null` when the field does not apply. A reader ignores keys it does not know: replies may gain fields within a protocol line. The MCP tool list declares the same fields as `outputSchema`.
+
+### `status`
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `screen` | string | the open screen (playing, inventory, paused...) |
+| `debug` | object | the F3 overlay flags: overlay, hitboxes, chunk_borders, pause_menu, advanced_tooltips, pause_on_lost_focus, clipboard |
+| `dimension` | string | the dimension the player is in |
+| `creative` | boolean | creative mode |
+| `player` | object, null | position, velocity (blocks), on_ground, health, max_health, food; null without a player |
+| `yaw` | number | view yaw, degrees |
+| `pitch` | number | view pitch, degrees |
+| `target` | object, null | the block under the crosshair as pos and block; null when none |
+| `selected` | integer | the selected hotbar slot, 1 to 9 |
+| `held` | object, null | the held stack as item and count; null when empty |
+| `offhand` | object, null | the offhand stack as item, count and damage; null when empty |
+| `keys` | array | the keys the game holds down, each a string |
+| `fps` | number | frames per second |
+| `frames` | integer | frames drawn so far |
+| `not_drawn` | string, null | why the last frame was not drawn (suspended, acquire_timeout, occluded, outdated, lost, screenshot_only, ...); null when it was |
+| `ticks` | integer | game ticks so far |
+| `day_time` | integer | the world's time of day, ticks |
+| `uptime_seconds` | number | seconds since the game started |
+| `render_distance` | integer | chunks |
+| `chunks` | integer | chunks loaded |
+| `mobs` | integer | mobs this side knows |
+| `block_entities` | integer | block entities loaded |
+| `pending_chunks` | integer | chunks this client is still generating, meshing or uploading; columns a server has not sent yet are not counted (see terrain_loading) |
+| `terrain_loading` | boolean | near terrain still coming in: the view's outermost columns, generation, meshes, uploads or the server's backlog |
+| `streaming` | object | chunk streaming stages and their counts |
+| `lod` | object | far terrain: distances, tiles, quads and sampling progress |
+| `renderer` | object, null | GPU, driver, backend, size, draw counts and GPU memory; null without a renderer |
+| `display` | object, null | the monitor: width, height, scale, refresh_hz; null without a window |
+| `server` | object, null | the connected server's address, name and state (status is connection or terrain-loading text, empty once the client has sent its loaded packet); null when not connected |
+
+### `hello`
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `protocol` | string | the control protocol, MAJOR.MINOR.PATCH (docs/api/stability.md) |
+| `release` | string | the game's version (MCP serverInfo carries the same string) |
+| `features` | array | the command groups the game answers, each a string |

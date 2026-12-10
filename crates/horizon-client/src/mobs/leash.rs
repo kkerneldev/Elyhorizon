@@ -4,12 +4,31 @@
 //! while the rope is slack).
 use super::{Mob, MobEvent, MobWorld, Species, Who};
 use horizon_core::geometry::Vec3;
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 
 /// `Leashable.LEASH_ELASTIC_DIST`.
 pub const ELASTIC: f64 = 6.0;
 /// `Leashable.LEASH_TOO_FAR_DIST`.
 pub const SNAP: f64 = 12.0;
+
+/// `Leashable.leashSnapDistance`: the `Ghast` family snaps its lead further
+/// out than the default.
+pub fn snap_distance(species: Species) -> f64 {
+    if matches!(species, Species::Ghast | Species::HappyGhast) {
+        16.0
+    } else {
+        SNAP
+    }
+}
+
+/// `Leashable.leashElasticDistance`.
+pub fn elastic_distance(species: Species) -> f64 {
+    if matches!(species, Species::Ghast | Species::HappyGhast) {
+        10.0
+    } else {
+        ELASTIC
+    }
+}
 
 /// What holds the other end of a lead.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -83,7 +102,7 @@ pub fn knot_state(pos: [i32; 3]) -> HolderState {
 pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
     match holder {
         Holder::Player => {
-            let p = w.player.as_ref()?;
+            let p = w.selected_player()?;
             let size = p.bounds.max_position().subtract(p.bounds.min_position());
             Some(HolderState {
                 position: p.position,
@@ -117,15 +136,25 @@ pub fn holder_state(w: &MobWorld, holder: Holder) -> Option<HolderState> {
             .find(|(boat, _)| *boat == id)
             .map(|(_, state)| *state),
         Holder::Knot(pos) => {
-            let fence = w.has_tag("minecraft:fences", w.block_name(pos[0], pos[1], pos[2]));
+            let fence = w
+                .movement
+                .get(w.world.block(pos[0], pos[1], pos[2]))
+                .is_ok_and(|b| b.fence);
             fence.then(|| knot_state(pos))
         }
     }
 }
-/// `Entity.yRot(angle)` on a vector (rotation about the Y axis).
+/// A rotation about the Y axis with exact trigonometry (the leash pull uses
+/// `turn_y`, vanilla's `Vec3.yRot`).
+#[cfg(test)]
 fn rot_y(v: [f64; 3], angle: f64) -> [f64; 3] {
     let (s, c) = (angle.sin(), angle.cos());
     [v[0] * c + v[2] * s, v[1], v[2] * c - v[0] * s]
+}
+/// `Vec3.yRot(float)`: Mth's float cosine and sine of a float angle, widened.
+fn turn_y(v: [f64; 3], angle: f64) -> [f64; 3] {
+    let v = Vec3::new(v[0], v[1], v[2]).rotate_y(angle as f32);
+    [v.x, v.y, v.z]
 }
 /// `Leashable.computeDampenedSpringInteraction` for the single attachment
 /// of a mob (0, 0.5, 0.5 of its box) and its holder (0, 0.5, 0): the force
@@ -138,13 +167,13 @@ pub fn spring(
     own_motion: Vec3,
 ) -> Option<([f64; 3], f64)> {
     let (w, h) = size;
-    let lever = rot_y([0.0, 0.5 * h, 0.5 * w], -f64::from(yaw.to_radians()));
+    let lever = turn_y([0.0, 0.5 * h, 0.5 * w], -f64::from(yaw.to_radians()));
     let object = [
         position.x + lever[0],
         position.y + lever[1],
         position.z + lever[2],
     ];
-    let arm = rot_y(
+    let arm = turn_y(
         [0.0, 0.5 * holder.height, 0.0],
         -f64::from(holder.yaw.to_radians()),
     );
@@ -187,6 +216,17 @@ pub fn elastic_pull(
     motion: Vec3,
     quad: bool,
 ) -> Option<([f64; 3], f64)> {
+    elastic_pull_with_distance(position, yaw, size, holder, motion, quad, ELASTIC)
+}
+fn elastic_pull_with_distance(
+    position: Vec3,
+    yaw: f32,
+    size: (f64, f64),
+    holder: &HolderState,
+    motion: Vec3,
+    quad: bool,
+    elastic_distance: f64,
+) -> Option<([f64; 3], f64)> {
     // SHARED_QUAD_ATTACHMENT_POINTS, ENTITY_ATTACHMENT_POINT, LEASHER_ATTACHMENT_POINT.
     const SHARED_QUAD: [[f64; 3]; 4] = [
         [-0.5, 0.5, 0.5],
@@ -201,6 +241,9 @@ pub fn elastic_pull(
     } else {
         (&OWN, &THEIRS)
     };
+    // Vec3.yRot takes a float angle and widens Mth's float lookup results,
+    // for every attachment point (computeElasticInteraction), single or quad.
+    let rotate = turn_y;
     let (w, h) = size;
     let own_yaw = f64::from(yaw.to_radians());
     let holder_yaw = f64::from(holder.yaw.to_radians());
@@ -208,13 +251,13 @@ pub fn elastic_pull(
     let mut torque = 0.0;
     let mut any = false;
     for (mine, other) in own.iter().zip(theirs) {
-        let lever = rot_y([mine[0] * w, mine[1] * h, mine[2] * w], -own_yaw);
+        let lever = rotate([mine[0] * w, mine[1] * h, mine[2] * w], -own_yaw);
         let object = [
             position.x + lever[0],
             position.y + lever[1],
             position.z + lever[2],
         ];
-        let arm = rot_y(
+        let arm = rotate(
             [
                 other[0] * holder.width,
                 other[1] * holder.height,
@@ -233,7 +276,7 @@ pub fn elastic_pull(
             pivot[2] - object[2],
         ];
         let distance = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        if distance < ELASTIC {
+        if distance < elastic_distance {
             continue;
         }
         // Vec3.normalize, then scale(distance - slack).
@@ -243,7 +286,7 @@ pub fn elastic_pull(
         } else {
             [d[0] / length, d[1] / length, d[2] / length]
         };
-        let pull = distance - ELASTIC;
+        let pull = distance - elastic_distance;
         let mut f = [unit[0] * pull, unit[1] * pull, unit[2] * pull];
         let t = lever[2] * f[0] - lever[0] * f[2];
         if motion.x * f[0] + motion.y * f[1] + motion.z * f[2] >= 0.0 {
@@ -269,14 +312,18 @@ pub fn elastic_pull(
     Some((force, torque))
 }
 /// `Entity.checkFallDistanceAccumulation`.
-fn check_fall_distance(m: &mut Mob) {
+pub(super) fn check_fall_distance(m: &mut Mob) {
     if m.velocity.y > -0.5 && m.fall_distance > 1.0 {
         m.fall_distance = 1.0;
     }
 }
-/// Whether a mob can be put on a lead (`Mob.canBeLeashed` and overrides).
+/// Whether a mob can be put on a lead (`Mob.canBeLeashed` and overrides), unless a mod switched
+/// the lead off for it (`BehaviourFlags::unleashable`).
 pub fn can_be_leashed(m: &Mob) -> bool {
     use Species as S;
+    if m.behaviour.unleashable {
+        return false;
+    }
     match m.species() {
         S::Hoglin | S::Zoglin => true,
         S::Villager
@@ -290,13 +337,39 @@ pub fn can_be_leashed(m: &Mob) -> bool {
         | S::Pufferfish
         | S::Tadpole => false,
         S::Wolf => !super::tame::angry(m),
-        // Nautilus.canBeLeashed and ZombieNautilus.canBeLeashed: never while
-        // it is aggravated. The zombie also refuses while a mob is riding it
-        // (`isMobControlled`), which a mob alone cannot see.
-        // shortcut: isMobControlled, when a mob can ride a zombie nautilus.
-        S::Nautilus | S::ZombieNautilus => !super::nautilus::aggravated(m),
-        _ => !m.hostile() && !m.removed,
+        // Nautilus.canBeLeashed: never while it is aggravated.
+        S::Nautilus => !super::nautilus::aggravated(m),
+        // ZombieNautilus.canBeLeashed: also not while a mob rides it
+        // (`isMobControlled`; `extra.rider` is the mob passenger).
+        S::ZombieNautilus => !super::nautilus::aggravated(m) && m.extra.rider.is_none(),
+        // SulfurCube.canBeLeashed: `hasBodyItem()`, so only a cube with a
+        // block in its body takes a lead, in place of `Mob.canBeLeashed`'s
+        // `!(this instanceof Enemy)`.
+        S::SulfurCube => super::sulfur_cube::has_body(m),
+        // CamelHusk.canBeLeashed and ZombieHorse.canBeLeashed: neither is an
+        // `Enemy`, though both are in the monster category, so
+        // `Mob.canBeLeashed` allows them; a mob riding one (`isMobControlled`)
+        // refuses the lead, but a tamed zombie horse takes it anyway.
+        S::CamelHusk => m.extra.rider.is_none(),
+        S::ZombieHorse => m.extra.tame || m.extra.rider.is_none(),
+        _ => !m.is_enemy() && !m.removed,
     }
+}
+
+/// `Leashable.canHaveALeashAttachedTo`: the holder's box centre is within
+/// the mob's own snap distance of its box centre, and the mob is leashable.
+pub fn can_have_a_leash_attached(m: &Mob, center: Vec3) -> bool {
+    if !can_be_leashed(m) || !m.alive() {
+        return false;
+    }
+    let b = m.bounds();
+    let (lo, hi) = (b.min_position(), b.max_position());
+    let mine = Vec3::new(
+        (lo.x + hi.x) / 2.0,
+        (lo.y + hi.y) / 2.0,
+        (lo.z + hi.z) / 2.0,
+    );
+    mine.distance(center) <= snap_distance(m.species())
 }
 /// `Leashable.tickLeash` at the end of `Entity.baseTick`.
 pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
@@ -310,27 +383,46 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             mob: m.id,
             drop: true,
             sound: false,
+            at: None,
         });
         return;
     }
-    let Some(state) = holder_state(w, holder) else {
+    // Leashable.tickLeash: a holder that cannot interact with the level (dead
+    // or spectating, `Entity.canInteractWithLevel`) drops the lead.
+    if holder == Holder::Player
+        && let Some(p) = w.selected_player()
+        && m.extra.leash_player.is_none_or(|u| p.uuid == u)
+        && (p.spectator || !p.alive)
+    {
+        events.push(MobEvent::LeashBreak {
+            mob: m.id,
+            drop: true,
+            sound: false,
+            at: None,
+        });
+        return;
+    }
+    let state = holder_state(w, holder).filter(|_| {
+        holder != Holder::Player
+            || m.extra
+                .leash_player
+                .is_none_or(|u| w.selected_player().is_some_and(|p| p.uuid == u))
+    });
+    let Some(state) = state else {
         // The holder is gone: the lead drops.
         if !matches!(holder, Holder::Player) {
             events.push(MobEvent::LeashBreak {
                 mob: m.id,
                 drop: true,
                 sound: false,
+                at: None,
             });
         }
         return;
     };
     // PathfinderMob.whenLeashedTo: home is the holder's block, within the
     // elastic distance less one.
-    let elastic = if m.species() == super::Species::HappyGhast {
-        10.0
-    } else {
-        ELASTIC
-    };
+    let (elastic, snap) = (elastic_distance(m.species()), snap_distance(m.species()));
     m.ai.home = Some((
         [
             state.position.x.floor() as i32,
@@ -356,22 +448,31 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
         + (state.center.y - center.y).powi(2)
         + (state.center.z - center.z).powi(2))
     .sqrt();
-    if distance > SNAP {
+    if distance > snap {
         events.push(MobEvent::LeashBreak {
             mob: m.id,
             drop: true,
             sound: true,
+            at: None,
         });
         return;
     }
-    let stretched = distance > ELASTIC - state.width - f64::from(m.width());
+    let stretched = distance > elastic - state.width - f64::from(m.width());
+    // Leashable.checkElasticInteractions: both ends must support the shared
+    // quad attachment points. The live holder was resolved and checked above;
+    // these physics points are independent of the rendered rope offsets.
+    let quad = supports_quad_leash(m.species())
+        && matches!(holder, Holder::Mob(id) if w.seen(id).is_some_and(|s|
+            matches!(s.species, Species::Ghast | Species::HappyGhast)));
     let pulled = stretched
-        && spring(
+        && elastic_pull_with_distance(
             m.position,
             m.yaw,
             (f64::from(m.width()), f64::from(m.height())),
             &state,
             m.velocity,
+            quad,
+            elastic,
         )
         .is_some_and(|(force, torque)| {
             m.extra.leash_spin += 10.0 * torque;
@@ -380,40 +481,52 @@ pub fn tick(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                 state.velocity.y - m.velocity.y,
                 state.velocity.z - m.velocity.z,
             );
+            // addDeltaMovement(force.multiply(AXIS_SPECIFIC_ELASTICITY)
+            // .add(relativeVelocityToLeasher.scale(0.11))): the push is one sum.
             m.velocity = Vec3::new(
-                m.velocity.x + force[0] * 0.8 + rel.x * 0.11,
-                m.velocity.y + force[1] * 0.2 + rel.y * 0.11,
-                m.velocity.z + force[2] * 0.8 + rel.z * 0.11,
+                m.velocity.x + (force[0] * 0.8 + rel.x * 0.11),
+                m.velocity.y + (force[1] * 0.2 + rel.y * 0.11),
+                m.velocity.z + (force[2] * 0.8 + rel.z * 0.11),
             );
             check_fall_distance(m);
             super::equine::on_elastic_leash_pull(m, w, events);
+            // HappyGhast.onElasticLeashPull: let the rope move it without
+            // competing with the current flight target.
+            if m.species() == Species::HappyGhast {
+                m.ai.mov.operation = super::control::Operation::Wait;
+            }
             true
         });
     if !pulled {
         close_range(m, w, &state);
     }
-    m.yaw -= m.extra.leash_spin as f32;
+    // tickLeash: `setYRot((float)(getYRot() - angularMomentum))` widens the
+    // float yaw, subtracts the double momentum, then narrows once.
+    m.yaw = (f64::from(m.yaw) - m.extra.leash_spin) as f32;
+    // Leashable.angularFriction: the block under the mob's movement decides
+    // the ground friction, whatever the lead's shape; the product is a float.
     let friction = if m.on_ground {
-        0.6 * 0.91
+        m.friction_at(w, m.on_pos(0.500_001)) * 0.91_f32
     } else if m.is_in_liquid() {
-        0.8
+        0.8_f32
     } else {
-        0.91
+        0.91_f32
     };
-    m.extra.leash_spin *= friction;
+    m.extra.leash_spin *= f64::from(friction);
 }
 /// The lead comes off (`Mob.onLeashRemoved`): no more home.
 pub fn remove(m: &mut Mob) -> Option<Holder> {
     let was = m.extra.leash.take();
     if was.is_some() {
-        m.ai.home = None;
+        m.ai.clear_home();
     }
     was
 }
 /// `PathfinderMob.closeRangeLeashBehaviour`: walk to within two blocks of
 /// the holder unless panicking.
 fn close_range(m: &mut Mob, w: &MobWorld, holder: &HolderState) {
-    if m.ai.panicking {
+    // HappyGhast.shouldStayCloseToLeashHolder is false at either age.
+    if m.ai.panicking || m.species() == Species::HappyGhast {
         return;
     }
     let d = Vec3::new(
@@ -485,6 +598,10 @@ pub fn leash_offset(m: &Mob) -> [f64; 3] {
         // CopperGolem.getLeashOffset: 0.75 of the eye height, on the centre
         // rather than the default `bbWidth / 2` in front.
         [0.0, f64::from(0.75_f32 * m.eye_height() as f32), 0.0]
+    } else if m.species() == super::Species::SulfurCube {
+        // SulfurCube.getLeashOffset: half of `getBbHeight`, on the centre
+        // rather than the default `bbWidth / 2` in front.
+        [0.0, f64::from(m.height() / 2.0), 0.0]
     } else if m.species() == super::Species::Fox {
         // Fox.getLeashOffset: 0.55 of the eye height.
         [
@@ -606,6 +723,200 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires HORIZON_TEST_RESOURCES and the vanilla Happy Ghast leash reference"]
+    fn happy_ghast_leash_dispatch_matches_vanilla() {
+        use super::super::{
+            control::Operation,
+            path::{Path, PathNode, PathType},
+        };
+        use std::sync::Arc;
+        let root = std::path::PathBuf::from(std::env::var_os("HORIZON_TEST_RESOURCES").unwrap());
+        let reference = std::env::var_os("HORIZON_HAPPY_GHAST_LEASH_REFERENCE").unwrap();
+        let rows: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(reference).unwrap()).unwrap();
+        assert_eq!(rows.len(), 36, "missing leash cases");
+        let ran = crate::mobs::world::with_resource_test_world(
+            &root,
+            &[],
+            true,
+            true,
+            |world, registry| {
+                world
+                    .chunks
+                    .insert((0, 0), Arc::new(crate::chunk::Chunk::empty(0, 0)));
+                world
+                    .set(
+                        0,
+                        64,
+                        0,
+                        registry.default_state("minecraft:oak_fence").unwrap(),
+                    )
+                    .unwrap();
+            },
+            |world, types| {
+                assert!(
+                    holder_state(world, Holder::Knot([0, 64, 0])).is_some(),
+                    "missing fence holder"
+                );
+                let mut failures = Vec::new();
+                for row in rows {
+                    let kind = row["kind"].as_str().unwrap();
+                    let position = &row["position"];
+                    let id = if kind == "cow" {
+                        "minecraft:cow"
+                    } else {
+                        "minecraft:happy_ghast"
+                    };
+                    let mut mob = Mob::new(
+                        1,
+                        Arc::new(types.types[id].clone()),
+                        Vec3::new(
+                            position[0].as_f64().unwrap(),
+                            position[1].as_f64().unwrap(),
+                            position[2].as_f64().unwrap(),
+                        ),
+                        0.0,
+                    );
+                    if kind != "cow" {
+                        mob.extra.age = if kind == "baby" { -24000 } else { 0 };
+                        super::super::happy_ghast::ensure_setup(&mut mob, None);
+                    }
+                    mob.on_ground = false;
+                    mob.ai.nav.path = Some(Path {
+                        nodes: vec![PathNode {
+                            x: 8,
+                            y: 64,
+                            z: 8,
+                            kind: PathType::Open,
+                        }],
+                        next: 0,
+                        target: [8, 64, 8],
+                        dist_to_target: 0.0,
+                        reached: true,
+                    });
+                    mob.ai.nav.target_pos = Some([8, 64, 8]);
+                    mob.ai.mov.set_wanted(20.0, 70.0, 20.0, 1.0);
+                    mob.extra.leash = Some(Holder::Knot([0, 64, 0]));
+                    let mut events = Vec::new();
+                    tick(&mut mob, world, &mut events);
+                    let actual = serde_json::json!({
+                        "kind": kind, "distance": row["distance"], "phase": row["phase"],
+                        "position": position,
+                        "snapped": events.iter().any(|event| matches!(event, MobEvent::LeashBreak { .. })),
+                        "wanted": mob.ai.mov.operation == Operation::MoveTo,
+                        "path": mob.ai.nav.path.as_ref().map(|path| path.target),
+                        "velocity": [mob.velocity.x, mob.velocity.y, mob.velocity.z],
+                    });
+                    let states_match = ["kind", "distance", "phase", "snapped", "wanted", "path"]
+                        .into_iter()
+                        .all(|key| row[key] == actual[key]);
+                    let velocity_matches = (0..3).all(|i| {
+                        (row["velocity"][i].as_f64().unwrap()
+                            - actual["velocity"][i].as_f64().unwrap())
+                        .abs()
+                            <= 1e-10
+                    });
+                    if !states_match || !velocity_matches {
+                        failures.push((row, actual));
+                    }
+                }
+                assert!(failures.is_empty(), "leash dispatch differs: {failures:?}");
+            },
+        );
+        assert!(ran, "prepared resources must execute the fixture");
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn mob_tick_selects_quad_only_when_both_live_ends_support_it() {
+        let ran = crate::mobs::world::with_test_world(&[], |world, types| {
+            for (kind, holder_kind, quad) in [
+                ("horse", "happy_ghast", true),
+                ("horse", "ghast", true),
+                ("horse", "cow", false),
+                ("llama", "happy_ghast", false),
+            ] {
+                let new = |id, kind: &str, position, yaw| {
+                    Mob::new(
+                        id,
+                        std::sync::Arc::new(types.types[&format!("minecraft:{kind}")].clone()),
+                        position,
+                        yaw,
+                    )
+                };
+                let mut mob = new(1, kind, Vec3::new(-7.5, 100.0, -4.5), 90.0);
+                let holder = new(2, holder_kind, Vec3::new(0.5, 104.0, 0.5), 30.0);
+                let others = [holder.seen(None, &crate::items::Items::empty())];
+                let mut w = world.clone();
+                w.others = &others;
+                mob.extra.leash = Some(Holder::Mob(holder.id));
+                let state = holder_state(&w, Holder::Mob(holder.id)).unwrap();
+                let (force, torque) = elastic_pull(
+                    mob.position,
+                    mob.yaw,
+                    (f64::from(mob.width()), f64::from(mob.height())),
+                    &state,
+                    Vec3::ZERO,
+                    quad,
+                )
+                .unwrap();
+                let mut events = Vec::new();
+                tick(&mut mob, &w, &mut events);
+                assert_eq!(
+                    mob.velocity,
+                    Vec3::new(force[0] * 0.8, force[1] * 0.2, force[2] * 0.8),
+                    "{kind} held by {holder_kind}"
+                );
+                let yaw = (90.0 - 10.0 * torque) as f32;
+                assert_eq!(mob.yaw, yaw);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, MobEvent::LeashBreak { .. }))
+                );
+            }
+        });
+        if !ran {
+            eprintln!("quad-leash mob fixture skipped: prepare vanilla entity/movement test data");
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_players_leash_does_not_pull_toward_a_different_player() {
+        crate::mobs::world::with_test_world(&[], |world, types| {
+            let mut w = world.clone();
+            let mut cow = Mob::new(
+                1,
+                std::sync::Arc::new(types.types["minecraft:cow"].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            let owner = [1, 2, 3, 4];
+            cow.extra.leash = Some(Holder::Player);
+            cow.extra.leash_player = Some(owner);
+            let mut nearby = crate::mobs::world::test_player(Vec3::new(8.5, 64.0, 0.5));
+            nearby.uuid = [5, 6, 7, 8];
+            w.player = Some(nearby);
+            let mut events = Vec::new();
+            tick(&mut cow, &w, &mut events);
+            assert_eq!(
+                cow.velocity,
+                Vec3::ZERO,
+                "absent holder must not use another player"
+            );
+            assert!(events.is_empty());
+            // The same distance does pull once the real holder is the player view.
+            w.player.as_mut().unwrap().uuid = owner;
+            tick(&mut cow, &w, &mut events);
+            assert!(
+                cow.velocity.x > 0.0,
+                "the actual holder must still pull the cow"
+            );
+        });
+    }
+
+    #[test]
     fn quad_leash_points_are_vanillas() {
         // Leashable.createQuadLeashOffsets for a horse (1.3964844 x 1.6).
         let p = create_quad_leash_offsets(1.5, 1.6, 0.04, 0.52, 0.23, 0.87);
@@ -625,6 +936,7 @@ mod tests {
     /// rope hangs at a share of the eye height, and the copper golem's on the
     /// centre instead of the default `bbWidth / 2` in front.
     #[test]
+    #[ignore = "daily"]
     fn a_golem_or_a_fox_hangs_its_lead_where_vanilla_does() {
         let _ = crate::mobs::world::with_test_world(&[], |_, types| {
             for (kind, factor, forwards) in [
@@ -653,6 +965,7 @@ mod tests {
     /// happy ghast's rope at the origin, against the default eye-height
     /// height the fallthrough gave them.
     #[test]
+    #[ignore = "daily"]
     fn a_pig_a_rabbit_a_parrot_an_ocelot_and_a_ghast_hang_their_lead_where_vanilla_does() {
         let _ = crate::mobs::world::with_test_world(&[], |_, types| {
             for (kind, factor) in [
@@ -687,6 +1000,7 @@ mod tests {
     /// aggravated nautilus, one holding an `ANGRY_AT` or an `ATTACK_TARGET`
     /// memory, cannot be put on a lead.
     #[test]
+    #[ignore = "daily"]
     fn an_aggravated_nautilus_cannot_be_leashed() {
         let ran = crate::mobs::world::with_test_world(&[], |_, types| {
             let new = |kind: &str| {
@@ -709,8 +1023,47 @@ mod tests {
                 can_be_leashed(&new("minecraft:zombie_nautilus")),
                 "a calm zombie nautilus"
             );
+            let mut jockey = new("minecraft:zombie_nautilus");
+            jockey.extra.rider = Some(2);
+            assert!(!can_be_leashed(&jockey), "isMobControlled");
+            let mut ridden = new("minecraft:nautilus");
+            ridden.extra.rider = Some(2);
+            assert!(can_be_leashed(&ridden), "a plain nautilus has no check");
         });
-        let _ = ran;
+        assert!(ran, "vanilla data is missing");
+    }
+
+    /// `CamelHusk.canBeLeashed` is `!isMobControlled()` and
+    /// `ZombieHorse.canBeLeashed` is `isTamed() || !isMobControlled()`: a
+    /// riderless husk and a wild zombie horse take a lead even though both are
+    /// in the monster category, and a mob on a husk's back refuses it.
+    #[test]
+    #[ignore = "daily"]
+    fn a_camel_husk_takes_a_lead_until_a_mob_rides_it() {
+        let ran = crate::mobs::world::with_test_world(&[], |_, types| {
+            let new = |kind: &str| {
+                Mob::new(
+                    1,
+                    std::sync::Arc::new(types.types[kind].clone()),
+                    horizon_core::geometry::Vec3::ZERO,
+                    0.0,
+                )
+            };
+            let husk = new("minecraft:camel_husk");
+            assert!(can_be_leashed(&husk), "a riderless camel husk");
+            let mut ridden = new("minecraft:camel_husk");
+            ridden.extra.rider = Some(2);
+            assert!(!can_be_leashed(&ridden), "a mob rides the husk");
+            assert!(can_be_leashed(&new("minecraft:zombie_horse")), "wild");
+            let mut tamed = new("minecraft:zombie_horse");
+            tamed.extra.tame = true;
+            tamed.extra.rider = Some(2);
+            assert!(can_be_leashed(&tamed), "a tamed zombie horse");
+            let mut wild = new("minecraft:zombie_horse");
+            wild.extra.rider = Some(2);
+            assert!(!can_be_leashed(&wild), "a mob rides the wild horse");
+        });
+        assert!(ran, "vanilla data is missing");
     }
 
     #[test]
@@ -817,6 +1170,54 @@ mod tests {
         assert!((following[0] - still[0] * 0.3_f32 as f64).abs() < 1e-9);
     }
     #[test]
+    #[ignore = "daily"]
+    fn a_leads_spin_uses_the_friction_of_the_block_under_the_mob() {
+        // Leashable.angularFriction on the ground is
+        // `getBlockState(getBlockPosBelowThatAffectsMyMovement()).getBlock()
+        // .getFriction() * 0.91F`; Blocks.BLUE_ICE friction is 0.989F.
+        let expected = f64::from(0.989_f32 * 0.91_f32);
+        // `with_test_world` answers false when the prepared data is absent, and
+        // the edits are inside the closure, so a skip needs no early return.
+        let _ = crate::mobs::world::with_built_test_world(
+            &[],
+            |world, registry| {
+                world.chunks.insert(
+                    (0, 0),
+                    std::sync::Arc::new(crate::chunk::Chunk::empty(0, 0)),
+                );
+                let ice = registry.default_state("minecraft:blue_ice").unwrap();
+                world.set(0, 63, 0, ice).unwrap();
+            },
+            |world, types| {
+                let mut cow = Mob::new(
+                    1,
+                    std::sync::Arc::new(types.types["minecraft:cow"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                cow.on_ground = true;
+                cow.extra.leash = Some(Holder::Player);
+                cow.extra.leash_spin = 1.0;
+                let mut w = world.clone();
+                w.player = Some(crate::mobs::world::test_player(Vec3::new(0.5, 64.0, 2.5)));
+                let mut events = Vec::new();
+                tick(&mut cow, &w, &mut events);
+                assert!(
+                    !events
+                        .iter()
+                        .any(|e| matches!(e, MobEvent::LeashBreak { .. })),
+                    "the lead is slack: {events:?}"
+                );
+                assert_eq!(cow.extra.leash_spin, expected, "blue ice, not 0.6");
+                // Off the ground the same lead keeps vanilla's plain drag.
+                cow.on_ground = false;
+                cow.extra.leash_spin = 1.0;
+                tick(&mut cow, &w, &mut events);
+                assert_eq!(cow.extra.leash_spin, f64::from(0.91_f32));
+            },
+        );
+    }
+    #[test]
     fn leash_tags_round_trip() {
         let knot = to_nbt(Holder::Knot([1, 2, 3]), None).expect("knot tag");
         assert_eq!(
@@ -836,5 +1237,40 @@ mod tests {
         assert_eq!(k.position.x, 10.5);
         assert_eq!(k.position.y, 64.375);
         assert_eq!(k.center.y, 64.625);
+    }
+    /// `SulfurCube.canBeLeashed` is `hasBodyItem()`: only a cube with a block
+    /// in its body takes a lead. `SulfurCube.getLeashOffset` hangs the rope at
+    /// half of `getBbHeight`, on the cube's centre rather than the default
+    /// `bbWidth / 2` in front.
+    #[test]
+    #[ignore = "daily"]
+    fn a_sulfur_cube_is_leashed_by_its_block_and_hangs_at_its_middle() {
+        // `with_test_world` answers false when the prepared data is absent, and
+        // the edits are inside the closure, so a skip needs no early return.
+        let _ = crate::mobs::world::with_test_world(&[], |_, types| {
+            let new = || {
+                Mob::new(
+                    1,
+                    std::sync::Arc::new(types.types["minecraft:sulfur_cube"].clone()),
+                    horizon_core::geometry::Vec3::ZERO,
+                    0.0,
+                )
+            };
+            let empty = new();
+            let mut full = new();
+            full.extra.set_body(Some("minecraft:stone".into()));
+            for m in [&empty, &full] {
+                let o = leash_offset(m);
+                let h = f64::from(m.height() / 2.0);
+                assert!(
+                    (o[1] - h).abs() < 1e-9,
+                    "half the box height: {} vs {h}",
+                    o[1]
+                );
+                assert_eq!((o[0], o[2]), (0.0, 0.0), "hangs on the centre");
+            }
+            assert!(!can_be_leashed(&empty), "a cube with no block in it");
+            assert!(can_be_leashed(&full), "a cube holding a block");
+        });
     }
 }

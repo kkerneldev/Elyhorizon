@@ -11,6 +11,8 @@ then measures for a while:
 - chunks the bots receive per second (new terrain while the `explore` bots fly outwards), chunks sent again
   while a bot still held them, and the moves the server refused (pull-backs; "moved too quickly" and
   "moved wrongly" lines);
+- the block changes a second the `build` bots made, as the server told them back (they also use chests, chat
+  and send `/msg`: a block log's and chat moderation's load);
 - the start time to `Done`, and every bot that failed to join or was dropped.
 
     python3 tools/server_bench.py --servers horizon,vanilla --bots 1,10,25 --behaviour walk,explore
@@ -25,7 +27,7 @@ than 10 % apart isn't a fair comparison of its tick times.
 
 The vanilla side runs the pinned server jar from tools/lab.py prepare (your own copy). It needs Java 25. The
 Horizon side runs target/release/horizon-server with the engine beside it; build both first:
-    cargo build --release -p horizon-client --bin horizon-client -p horizon-server -p horizon-bots
+    cargo build --release -p horizon-game --bin horizon-client -p horizon-server -p horizon-bots
 
 Two more Java servers, both dev-only downloads into .local/server-bench/jars (never committed or shipped):
 - `paper`: Paper's newest build for the pinned version, from PaperMC's download API, checked against the
@@ -36,20 +38,28 @@ Two more Java servers, both dev-only downloads into .local/server-bench/jars (ne
   tools/benchmark-deps/mods.lock.json (and Fabric API only if Lithium asks for it), checked against the lock's SHA-512.
 Both run with the same heap as vanilla (`--heap`).
 
+`--profile[=ARGS]` has Horizon record its measure window with `horizon-report ARGS` and attaches the run's record with `horizon-perf attach` (docs/hosting.md).
+
+`--spread N` measures a server whose players are spread out (#11755): once the bots are in, the console teleports
+each to a random point in an N × N square centred on the spawn, as high above it as the bots fly, before the
+warm-up. The points come from `--seed`, so every run and every server gets the same ones.
+
 `pumpkin` runs Pumpkin (github.com/Pumpkin-MC/Pumpkin, GPL-3.0), a binary you built yourself and name with
 `--pumpkin`: a black box, nothing of it is read or shipped. A first start in a scratch folder (on 127.0.0.1
 only, without telemetry) writes its default configuration; every run gets that file with the same settings
 as the others (seed, view and simulation distance 10, creative, offline, no encryption, 127.0.0.1) and
-Pumpkin's Bedrock and LAN listeners, query, plugins and telemetry off. docs/performance/server-vs-pumpkin.md
-has the comparison and its commands.
+Pumpkin's Bedrock and LAN listeners, query, plugins and telemetry off. docs/performance/server-benchmarks.md
+has the five-way comparison and its commands.
 """
 
 import argparse
+import collections
 import datetime
 import json
 import os
 from pathlib import Path
 import platform
+import random
 import re
 import shutil
 import statistics
@@ -71,6 +81,14 @@ ROOT = lab.ROOT
 EXE = '.exe' if os.name == 'nt' else ''
 # Where horizon-server and horizon-bots are (the engine is found beside horizon-server or on the PATH).
 BIN = Path(os.environ.get('HORIZON_BENCH_BIN', ROOT / 'target/release'))
+
+PERF = BIN / f'horizon-perf{EXE}'
+# The longest window horizon-report records.
+REPORT_MAX_SECONDS = 600
+# What a run's record is called inside the capture it is attached to.
+RUN_RECORD = 'server-bench-run'
+# The line the server logs once the capture is on disk.
+SAVED = re.compile(r'Saved (.+?\.hzperf) \(the file stays')
 
 PROPERTIES = {
     'level-seed': '12345',
@@ -120,14 +138,14 @@ def tree_usage(root):
 class Server:
     """A server with its console on stdin and its output collected."""
 
-    def __init__(self, command, directory, log_path):
+    def __init__(self, command, directory, log_path, env=None):
         self.lines = []
         self.lock = threading.Lock()
         self.log = log_path.open('w', encoding='utf-8')
         self.process = subprocess.Popen([str(c) for c in command], cwd=directory, stdin=subprocess.PIPE,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                                         encoding='utf-8', errors='replace',
-                                        env=lab.game_env())
+                                        env=lab.game_env(env))
         threading.Thread(target=self._read, daemon=True).start()
 
     def _read(self):
@@ -266,7 +284,12 @@ def pumpkin_defaults(exe, out):
 
 def pumpkin_config(text, port, args):
     """Pumpkin's default configuration with the benchmark's settings (PROPERTIES), listening on 127.0.0.1 only,
-    with no Bedrock or LAN listener, query, plugins or telemetry."""
+    with no Bedrock or LAN listener, query, plugins or telemetry.
+
+    Every declared key is written with its declared value: a key the template already has is replaced in place,
+    a missing one is inserted, and a missing section is added. Keeping an absent key out of the output would
+    silently leave Pumpkin's upstream default in place instead of applying the benchmark's setting.
+    """
     top = {'seed': f'"{args.seed}"', 'default_difficulty': '"Easy"', 'default_gamemode': '"Creative"',
            'force_gamemode': 'true', 'spawn_protection': '0', 'white_list': 'false', 'use_tty': 'false'}
     sections = {
@@ -285,14 +308,25 @@ def pumpkin_config(text, port, args):
         'telemetry': {'enabled': 'false', 'endpoint': '""'},
     }
     def setting(body, key, value):
-        return re.sub(r'(?m)^' + re.escape(key) + r' = .*$', f'{key} = {value}', body)
-    head, _, _ = text.partition('\n[')
+        """Replace key in a TOML body; insert it (preserving trailing whitespace) when it is absent."""
+        pattern = r'(?m)^[ \t]*' + re.escape(key) + r'[ \t]*=[ \t]*.*$'
+        line = f'{key} = {value}'
+        if re.search(pattern, body):
+            return re.sub(pattern, line, body)
+        stripped = body.rstrip('\n')
+        trailing = body[len(stripped):] or '\n'
+        return stripped + ('\n' if stripped else '') + line + trailing
+    first_table = re.search(r'(?m)^[ \t]*\[', text)
+    head = text[:first_table.start()] if first_table else text
     rest = text[len(head):]
     for key, value in top.items():
         head = setting(head, key, value)
     for name, settings in sections.items():
-        m = re.search(r'(?ms)^\[' + re.escape(name) + r'\]\n(.*?)(?=^\[|\Z)', rest)
+        m = re.search(r'(?ms)^[ \t]*\[' + re.escape(name) + r'\][ \t]*(?:#[^\n]*)?(?:\n|\Z)'
+                      r'(.*?)(?=^[ \t]*\[|\Z)', rest)
         if not m:
+            # The template does not declare this section at all: add it with every declared key.
+            rest = rest.rstrip('\n') + '\n[' + name + ']\n' + ''.join(f'{k} = {v}\n' for k, v in settings.items())
             continue
         body = m.group(1)
         for key, value in settings.items():
@@ -336,9 +370,11 @@ def server_command(kind, directory, args):
         mojang = cache / f'mojang_{lock["minecraft"]["version"]}.jar'
         if not mojang.exists():
             shutil.copyfile(jars['server'].parent / 'server.jar', mojang)
-        for name in ('cache', 'libraries', 'versions'):
+        for name in ('libraries', 'versions'):
             (shared / name).mkdir(exist_ok=True)
-            (directory / name).symlink_to(shared / name, target_is_directory=True)
+        # Paperclip keeps cache/, libraries/ and versions/ under bundlerRepoDir: no folder links, which some
+        # network shares refuse.
+        java.append(f'-DbundlerRepoDir={shared}')
         # Paper refuses a second login from one address within 4 s (bukkit.yml's connection-throttle), and
         # every bot comes from the same one. Off, as on vanilla; Paper fills in the rest of the file.
         (directory / 'bukkit.yml').write_text('settings:\n  connection-throttle: -1\n')
@@ -376,7 +412,49 @@ def server_command(kind, directory, args):
     else:
         # The anticheat is on by default: off, to measure the server without it.
         toml.write_text(toml.read_text() + '\n[anticheat]\nenabled = false\n')
+    if args.dab:
+        # Mob AI far from players (docs/hosting.md): the defaults of Pufferfish's DAB.
+        toml.write_text(toml.read_text() + '\n[entities]\ndab = true\n')
     return [server, '--dir', directory, 'run']
+
+
+def report_line(seconds, extra=''):
+    """The console line that records the measure window; the game ends a report at REPORT_MAX_SECONDS."""
+    return ' '.join(['horizon-report', str(min(seconds, REPORT_MAX_SECONDS)), *extra.split()])
+
+
+def saved_capture(lines, directory):
+    """The capture the server said it saved (it prints the path from its own folder), or None."""
+    for line in lines:
+        if found := SAVED.search(line):
+            return directory / found.group(1)
+    return None
+
+
+def attach_run(capture, record, directory, run=subprocess.run):
+    """Adds the run's record to the capture as an attachment, with horizon-perf."""
+    body = directory / 'run-record.json'
+    body.write_text(json.dumps(record))
+    run([PERF, 'attach', capture, '--name', RUN_RECORD, '--body', body], check=True, capture_output=True, text=True)
+
+
+def start_profile(server, kind, args):
+    """Has Horizon's console record the measure window; true when it was asked to (only Horizon writes captures)."""
+    if args.profile is None or kind != 'horizon':
+        return False
+    server.console(report_line(args.seconds, args.profile))
+    return True
+
+
+def finish_profile(server, directory, result, run=subprocess.run):
+    """Waits for the capture and attaches the run's record to it; a failure is noted, the run stands."""
+    try:
+        server.wait_for(SAVED.pattern, 120)
+        capture = saved_capture(server.since(0), directory)
+        attach_run(capture, {k: v for k, v in result.items() if k != 'bots_failed'}, directory, run)
+        result['profile'] = str(capture)
+    except (RuntimeError, subprocess.CalledProcessError, OSError) as e:
+        result['profile_error'] = str(e)
 
 
 def flag_count(directory):
@@ -390,6 +468,96 @@ def bots_command(args):
     if args.bots_via:
         return [*args.bots_via.split(), args.bots_bin or 'horizon-bots']
     return [args.bots_bin or BIN / f'horizon-bots{EXE}']
+
+
+# How far above the spawn the bots fly: horizon-bots' default --height (--ground passes 0; fight bots keep the
+# spawn's height). --spread puts them there, as high as they fly at the spawn: lower, a hill would bury them and
+# the server refuse their moves.
+BOT_HEIGHT = 24
+
+
+def drain(stream, keep=40):
+    """Reads a process's stream to its end on a thread of its own, so the process never blocks on a full pipe
+    (horizon-bots' stderr), and keeps its last `keep` lines to explain a failure. Returns the lines and the
+    thread, which ends with the stream."""
+    tail = collections.deque(maxlen=keep)
+    thread = threading.Thread(target=lambda: tail.extend(line.rstrip('\n') for line in stream), daemon=True)
+    thread.start()
+    return tail, thread
+
+
+def spread_points(bots, size, seed):
+    """`--spread N`: each bot's offset from the spawn in whole blocks, (dx, dz) inside the N × N square centred on
+    it. The same seed gives the same points."""
+    rng = random.Random(seed)
+    half = size // 2
+    return [(rng.randint(-half, half), rng.randint(-half, half)) for _ in range(bots)]
+
+
+def bots_status(lines):
+    """From horizon-bots' stdout so far: the first bot's spawn position and the bots online and failed in the
+    latest second's line."""
+    spawn, online, failed = None, 0, 0
+    for line in lines:
+        try:
+            sample = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(sample, dict) and 'spawn' in sample:
+            spawn = sample['spawn']
+        elif isinstance(sample, dict) and 't' in sample:
+            online, failed = sample.get('online', 0), sample.get('failed', 0)
+    return spawn, online, failed
+
+
+def spread(server, bot_lines, bots, size, seed, wait, height=0):
+    """Teleports Bot0, Bot1... to their spread points around the first bot's spawn, `height` blocks above it,
+    once horizon-bots says every bot is online or failed, or after `wait` seconds. A bot takes a far teleport as
+    its position and the new centre of its walk, not as a pull-back. Returns how many bots were online."""
+    deadline = time.time() + wait
+    while True:
+        spawn, online, failed = bots_status(list(bot_lines))
+        if spawn is not None and online + failed >= bots or time.time() >= deadline:
+            break
+        time.sleep(0.5)
+    if spawn is None:
+        raise RuntimeError(f'--spread: no bot spawned within {wait} s')
+    x, y, z = spawn
+    for i, (dx, dz) in enumerate(spread_points(bots, size, seed)):
+        server.console(f'tp Bot{i} {x + dx} {y + height} {z + dz}')
+    return online
+
+
+def block_changes(window, summary):
+    """A run with `build` bots: the block changes a second over the measured window, as the server told the bots
+    of them, and over the whole run the chests they opened and the chat lines and /msg they sent."""
+    if not summary.get('block_changes'):
+        return {}
+    out = {k: summary.get(k) for k in ('block_changes', 'chests_opened', 'chat_lines', 'msgs')}
+    if len(window) > 1:
+        out['block_changes_per_second'] = round(
+            (window[-1]['block_changes'] - window[0]['block_changes']) / (len(window) - 1), 2)
+    return out
+
+
+def populate(server, spec, seed):
+    """Fills the level around the players with `spec` = "items,carts,mobs" (counts), as a busy server has it: the
+    entity tracker and the entity states cost by what is in the level, not only by how many players walk in it.
+    Each one goes at a random offset of up to 120 blocks from a random player: the offsets
+    come from the same seed on every run, but `execute at @r` picks the player with the server's own RNG, so the
+    placements still differ between runs."""
+    import random
+    rng = random.Random(seed)
+    counts = [int(n) for n in (spec.split(',') + ['0', '0'])[:3]]
+    things = [
+        ('item', '{Item:{id:"minecraft:cobblestone",count:1},Age:-32768s}'),
+        ('minecart', ''),
+        ('chicken', '{PersistenceRequired:1b}'),
+    ]
+    for count, (kind, data) in zip(counts, things):
+        for _ in range(count):
+            dx, dz = rng.randint(-120, 120), rng.randint(-120, 120)
+            server.console(f'execute at @r run summon {kind} ~{dx} ~3 ~{dz} {data}'.rstrip())
 
 
 def run_once(kind, bots, behaviour, args, out):
@@ -416,6 +584,13 @@ def run_once(kind, bots, behaviour, args, out):
         server.console('gamerule respawn_radius 0')
         for rule in filter(None, args.gamerule.split(',')):
             server.console('gamerule ' + rule.replace('=', ' '))
+        if args.farm:
+            # A farm of mobs ~100 blocks east of the spawn, inside the simulation distance and far from
+            # the bots: the mobs a player is not near, which DAB slows. Cows and villagers (zombies would burn in daylight), two blocks apart so cramming leaves them be.
+            for i in range(args.farm):
+                x, z = 90 + i % 40 * 2, -80 + i // 40 * 2
+                kind = 'minecraft:villager' if i % 2 else 'minecraft:cow'
+                server.console(f'summon {kind} {x} 100 {z} {{PersistenceRequired:1b}}')
         time.sleep(5)
         report = out / f'{name}-bots.json'
         total = bots * args.join_every + args.warmup + args.seconds
@@ -426,12 +601,26 @@ def run_once(kind, bots, behaviour, args, out):
              '--behaviour', behaviour, '--join-every', str(args.join_every), '--seconds', str(int(total)),
              '--seed', str(args.seed), '--report', '-',
              *(['--explore-speed', str(args.explore_speed)] if args.explore_speed else []),
-             *(['--height', '0', '--ground'] if args.ground else [])],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             *(['--height', '0', '--ground'] if args.ground else []),
+             *(['--capture', str(args.capture)] if args.capture else [])],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
         bot_lines = []
         threading.Thread(target=lambda: bot_lines.extend(bot_process.stdout), daemon=True).start()
-        # All bots in, then the warm-up.
-        time.sleep(bots * args.join_every + args.warmup)
+        # Unread, a chatty run's stderr fills the pipe and the bots block on it.
+        bot_errors, errors_read = drain(bot_process.stderr)
+        # All bots in, then the warm-up; --spread waits for the last bots inside it.
+        if args.entities or (args.spread and bots):
+            time.sleep(bots * args.join_every)
+            warm_until = time.time() + args.warmup
+            if args.spread and bots:
+                result['spread_online'] = spread(server, bot_lines, bots, args.spread, args.seed, args.warmup,
+                                                 0 if args.ground or behaviour == 'fight' else BOT_HEIGHT)
+            if args.entities:
+                populate(server, args.entities, args.seed)
+            time.sleep(max(0.0, warm_until - time.time()))
+        else:
+            time.sleep(bots * args.join_every + args.warmup)
+        profiling = start_profile(server, kind, args)
         measure_start = time.time()
         rss, cpu, ticks = [], [], []
         _, last_cpu = tree_usage(server.process.pid)
@@ -450,6 +639,10 @@ def run_once(kind, bots, behaviour, args, out):
                 next_query = now + 5
         bot_process.wait(timeout=total + 120)
         time.sleep(0.5)
+        errors_read.join(timeout=5)
+        if bot_process.returncode and bot_errors:
+            # Why horizon-bots stopped, or which bots failed.
+            result['bots_stderr'] = list(bot_errors)
         measured, rest = [], []
         for line in list(bot_lines):
             try:
@@ -481,10 +674,12 @@ def run_once(kind, bots, behaviour, args, out):
             'cpu_percent': mean(cpu),
             'chunks_per_second': mean([l['chunks_per_second'] for l in window]),
             # Over the measured window: different chunks reaching the bots, chunks they had dropped and got
-            # again (walking back), and ticks the bots stood still waiting for their own chunk.
+            # again (walking back), ticks the bots stood still waiting for their own chunk, and moves the server
+            # refused.
             **({k + '_per_second': round((window[-1][k] - window[0][k]) / max(len(window) - 1, 1), 2)
-                for k in ('unique', 'forgotten', 'waited_ticks')} if len(window) > 1 else {}),
+                for k in ('unique', 'forgotten', 'waited_ticks', 'pulled_back')} if len(window) > 1 else {}),
             'chunks_total': summary.get('chunks'),
+            **block_changes(window, summary),
             # Per bot over the whole run: every chunk received, the different ones, and those sent again
             # while the bot still held them.
             'chunks_per_bot': {k: mean([b['chunks'] for b in v]) for k, v in by_behaviour.items()},
@@ -500,6 +695,8 @@ def run_once(kind, bots, behaviour, args, out):
             'bots_failed': [b for b in summary.get('per_bot', []) if b.get('error')],
             'tick_queries': len(ticks),
         })
+        if profiling:
+            finish_profile(server, directory, result)
     except Exception as e:  # a failed run is reported, and the next one still runs
         result['error'] = str(e)
     finally:
@@ -549,12 +746,13 @@ def versions(kinds):
     return out
 
 
-def main():
+def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     parser.add_argument('--servers', default='horizon,vanilla', help='horizon, vanilla, paper, fabric (Lithium), pumpkin')
     parser.add_argument('--bots', default='1,10,25,50')
     parser.add_argument('--behaviour', default='walk,explore', help='one pass per behaviour (comma-separated)')
     parser.add_argument('--join-every', type=float, default=1.0)
+    parser.add_argument('--capture', type=Path, help='capture first bot play packets for protocol replay (overwritten each run)')
     parser.add_argument('--warmup', type=int, default=60)
     parser.add_argument('--seconds', type=int, default=300)
     parser.add_argument('--seed', type=int, default=12345)
@@ -564,9 +762,18 @@ def main():
     parser.add_argument('--gamerule', default='',
                         help="more game rules for both servers, 'name=value,...' (locator_bar=false: Horizon has "
                              "no locator bar yet)")
+    parser.add_argument('--entities', default='', metavar='ITEMS,CARTS,MOBS',
+                        help='fill the level with this many dropped items, minecarts and chickens once the bots are in')
+    parser.add_argument('--spread', type=int, default=0, metavar='N',
+                        help='once the bots are in, teleport them to random points (from --seed) in an N × N square '
+                             'centred on the spawn: a server whose players are spread out')
     parser.add_argument('--heap', default='4g', help='the Java heap, -Xms and -Xmx (vanilla, Paper, Fabric)')
     parser.add_argument('--out', type=Path, default=None, help='the report (JSON)')
     parser.add_argument('--nice', type=int, default=0, help='run the servers under nice -n N')
+    parser.add_argument('--dab', action='store_true',
+                        help="turn Horizon's mob AI throttling on (server.toml [entities] dab); Horizon only")
+    parser.add_argument('--farm', type=int, default=0,
+                        help='summon this many mobs ~100 blocks from the spawn, away from the bots (the DAB fixture)')
     parser.add_argument('--anticheat', action='store_true',
                         help="turn Horizon's anticheat on (server.toml [anticheat]); its flags are counted")
     parser.add_argument('--ground', action='store_true',
@@ -576,9 +783,19 @@ def main():
     parser.add_argument('--bots-bin', default='', help='horizon-bots (on the --bots-via machine)')
     parser.add_argument('--connect', default='127.0.0.1', help='the address the bots reach the server at')
     parser.add_argument('--pumpkin', type=Path, default=None, help='the Pumpkin binary (--servers pumpkin)')
+    parser.add_argument('--profile', nargs='?', const='', default=None, metavar='ARGS',
+                        help="record Horizon's measure window with horizon-report (ARGS: its flags, as "
+                             "--profile=--no-samples) and attach the run's record to the capture")
     parser.add_argument('--repeat', type=int, default=1,
                         help='rounds: every server and bot count once per round, the servers alternated')
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.spread < 0:
+        parser.error('--spread is the side of the square in blocks, 0 (off) or more')
+    return args
+
+
+def main():
+    args = parse_args()
     args.pumpkin_files = None
     out = lab.LOCAL / 'server-bench'
     out.mkdir(parents=True, exist_ok=True)
@@ -600,7 +817,8 @@ def main():
         'java': subprocess.run(['java', '--version'], capture_output=True, text=True).stdout.splitlines()[:1],
         'versions': versions(args.servers.split(',')),
         'settings': {**{k: v for k, v in vars(args).items() if k != 'pumpkin_files'}, 'out': str(args.out),
-                     'pumpkin': str(args.pumpkin) if args.pumpkin else None, 'properties': PROPERTIES},
+                     'pumpkin': str(args.pumpkin) if args.pumpkin else None,
+                     'capture': str(args.capture) if args.capture else None, 'properties': PROPERTIES},
         'runs': runs,
         'work': work(runs),
     }
@@ -619,6 +837,12 @@ def main():
               f'{r["mspt"]["p95"]!s:>6} {r["mspt"]["p99"]!s:>6} {r["rss_mb"]["mean"]!s:>7} {r["cpu_percent"]!s:>6} '
               f'{r["chunks_per_second"]!s:>8} {per_bot!s:>6} {r["resent"]!s:>6} {r["pulled_back"]!s:>6} '
               f'{r["bots_joined"]!s:>6} {(r.get("join_ms") or {}).get("p50_ms")!s:>7}')
+    built = [r for r in runs if 'block_changes' in r]
+    if built:
+        print('\nBlock changes a second (as the server told the bots; chests opened, chat lines, /msg in the run):')
+        for r in built:
+            print(f'{r["server"]:8} {r["behaviour"]:8} {r["bots"]:>4}  {r.get("block_changes_per_second")}  '
+                  f'({r["chests_opened"]}, {r["chat_lines"]}, {r["msgs"]})')
     if report['work']:
         print(f'\nWork, against the busiest server (chunks a second sent, new; ticks a second bots waited):')
         for row in report['work']:

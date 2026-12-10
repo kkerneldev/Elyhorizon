@@ -1,18 +1,95 @@
 //! Cuboid parent inheritance and texture-slot resolution.
-use crate::{json::*, model::*};
+use crate::{
+    json::*,
+    model::*,
+    model_loaders::{LoaderGeometry, LoaderQuad},
+    obj::{ObjModel, parse_mtl, parse_obj},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 pub const MISSING_MODEL: &str = "minecraft:builtin/missing";
 /// `ItemModelGenerator.GENERATED_ITEM_MODEL_ID`.
 pub const GENERATED_MODEL: &str = "minecraft:builtin/generated";
+/// Composite children nest through parents that may name the composite again.
+const MAX_LOADER_DEPTH: u8 = 8;
+/// What one top-level resolve may copy, in bytes: every model of every parent chain it walks,
+/// composite children included, is charged its name, texture slots and `visibility` names before
+/// they are copied, and every resolved material its slot and sprite name, [`ENTRY_COST`] each
+/// besides their text. Depth alone lets a few files that each name the next one many times fan
+/// out exponentially, and an alias copies the sprite it names. A vanilla block model's resolve
+/// copies about 2 KB; this leaves room for a composite of hundreds of such children.
+pub(crate) const MAX_RESOLVE_WORK: usize = 1 << 20;
+/// About what a `String` and its map node take besides their text.
+const ENTRY_COST: usize = 32;
+fn charge(work: &mut usize, cost: usize) -> Result<()> {
+    *work = work.saturating_add(cost);
+    if *work > MAX_RESOLVE_WORK {
+        return Err(error("model resolves too much texture and composite data"));
+    }
+    Ok(())
+}
+fn slot_cost(name: &str, slot: &TextureSlot) -> usize {
+    ENTRY_COST
+        + name.len()
+        + match slot {
+            TextureSlot::Reference(target) => target.len(),
+            TextureSlot::Material(material) => material.sprite.len(),
+        }
+}
+fn slots_cost(slots: &BTreeMap<String, TextureSlot>) -> usize {
+    slots.iter().map(|(k, v)| slot_cost(k, v)).sum()
+}
+/// What resolving through `model` copies of it: its name (`name_len` bytes, held twice: in the
+/// chain's names and the cycle check), its parent's name, slots and `visibility` names.
+fn model_cost(name_len: usize, model: &CuboidModel) -> usize {
+    let names =
+        |map: &BTreeMap<String, bool>| -> usize { map.keys().map(|k| ENTRY_COST + k.len()).sum() };
+    2 * (ENTRY_COST + name_len)
+        + model.parent.as_ref().map_or(0, |p| ENTRY_COST + p.len())
+        + slots_cost(&model.textures)
+        + names(&model.visibility)
+        + match &model.loader {
+            Some(Loader::Composite { visibility, .. }) => names(visibility),
+            _ => 0,
+        }
+}
 
+/// Reads asset files that models point at (`namespace:path` is `assets/namespace/path`).
+pub trait AssetReader: Send + Sync {
+    fn read_text(&self, location: &str) -> Option<String>;
+}
 /// Decoded models are immutable and their inherited geometry is shared.
 pub struct ModelLibrary {
     models: BTreeMap<String, Arc<CuboidModel>>,
     missing: Arc<CuboidModel>,
+    assets: Option<Arc<dyn AssetReader>>,
+    /// Keyed by obj and mtl override; `None` is a file that failed, already warned about.
+    objs: Mutex<BTreeMap<(String, Option<String>), Option<Arc<ObjModel>>>>,
+    /// What registered loaders add ([`crate::model_loaders`]).
+    loaders: Option<Arc<dyn LoaderGeometry>>,
+    /// A registered loader's quads, keyed by the loader data they were asked for.
+    loader_quads: Mutex<BTreeMap<(String, usize), Arc<[LoaderQuad]>>>,
+    /// Models whose unknown loader was already logged.
+    unknown_loaders: Mutex<BTreeSet<String>>,
+}
+/// What a model's loader adds to its own elements.
+#[derive(Clone, Debug)]
+pub enum ResolvedLoader {
+    /// The shown children, resolved on their own, in order.
+    Composite(Vec<ResolvedCuboidModel>),
+    Obj {
+        /// `None` when the file failed to load.
+        model: Option<Arc<ObjModel>>,
+        flip_v: bool,
+        shade: bool,
+        /// Objects the model chain's `visibility` hides.
+        hidden: BTreeSet<String>,
+    },
+    /// The quads a registered loader's mod answered.
+    Registered(Arc<[LoaderQuad]>),
 }
 #[derive(Clone, Debug)]
 pub struct ResolvedCuboidModel {
@@ -22,10 +99,17 @@ pub struct ResolvedCuboidModel {
     pub textures: BTreeMap<String, Material>,
     /// Cyclic and dangling aliases are absent from `textures`.
     pub unresolved_textures: BTreeSet<String>,
+    /// NeoForge's `render_type`; the leaf-most model that sets one wins.
+    pub render_type: Option<String>,
     geometry: Option<Arc<CuboidModel>>,
     generated: bool,
+    loader: Option<ResolvedLoader>,
 }
 impl ResolvedCuboidModel {
+    /// Geometry from a custom loader, baked after the elements.
+    pub fn loader(&self) -> Option<&ResolvedLoader> {
+        self.loader.as_ref()
+    }
     /// Whether the top geometry is `builtin/generated`'s layer extrusion
     /// (no model closer to the leaf has elements of its own).
     pub fn uses_item_generator(&self) -> bool {
@@ -66,6 +150,7 @@ impl ModelLibrary {
     fn item_generator_model() -> CuboidModel {
         CuboidModel {
             parent: None,
+            loader: None,
             ambient_occlusion: None,
             gui_light: Some(GuiLight::Front),
             textures: BTreeMap::from([(
@@ -74,6 +159,8 @@ impl ModelLibrary {
             )]),
             elements: None,
             display: None,
+            render_type: None,
+            visibility: BTreeMap::new(),
         }
     }
     pub fn new(models: BTreeMap<String, CuboidModel>) -> Result<Self> {
@@ -100,7 +187,22 @@ impl ModelLibrary {
         Ok(Self {
             models: decoded,
             missing,
+            assets: None,
+            objs: Mutex::default(),
+            loaders: None,
+            loader_quads: Mutex::default(),
+            unknown_loaders: Mutex::default(),
         })
+    }
+    /// What answers the models whose `loader` a mod registered.
+    pub fn with_loaders(mut self, loaders: Arc<dyn LoaderGeometry>) -> Self {
+        self.loaders = Some(loaders);
+        self
+    }
+    /// Where `neoforge:obj` models find their files.
+    pub fn with_assets(mut self, assets: Arc<dyn AssetReader>) -> Self {
+        self.assets = Some(assets);
+        self
     }
     /// This library plus `extra` models; an `extra` model replaces a
     /// same-named one, but not the built-in missing and generated models.
@@ -122,13 +224,18 @@ impl ModelLibrary {
         Ok(Self {
             models,
             missing: Arc::clone(&self.missing),
+            assets: self.assets.clone(),
+            objs: Mutex::default(),
+            loaders: self.loaders.clone(),
+            loader_quads: Mutex::default(),
+            unknown_loaders: Mutex::default(),
         })
     }
     /// Follow the complete parent chain. A missing resource uses the built-in
     /// model; a cyclic chain is rejected, as native discovery excludes it.
     /// The returned model can outlive this library without copying its elements.
     pub fn resolve(&self, name: &str) -> Result<ResolvedCuboidModel> {
-        self.resolve_chain(name, None)
+        self.resolve_name(name, None)
     }
     /// Whether `name` and every parent it reaches are models of this library,
     /// with no cycle: `resolve` puts the missing model in for any other.
@@ -163,28 +270,55 @@ impl ModelLibrary {
         name: &str,
         child: &BTreeMap<String, TextureSlot>,
     ) -> Result<ResolvedCuboidModel> {
-        self.resolve_chain(name, Some(child))
+        self.resolve_name(name, Some(child))
     }
-    fn resolve_chain(
+    fn resolve_name(
         &self,
         name: &str,
         child: Option<&BTreeMap<String, TextureSlot>>,
     ) -> Result<ResolvedCuboidModel> {
-        let mut name = identifier(name)?;
+        let next = Some(identifier(name)?);
+        let mut work = 0;
+        self.resolve_chain(
+            Vec::new(),
+            Vec::new(),
+            next,
+            &BTreeMap::new(),
+            child,
+            0,
+            &mut work,
+        )
+    }
+    /// `chain` and `names` start with models that are not in the library (a
+    /// composite child); `next` is the parent to follow. `fallback` slots lose
+    /// to any slot the chain defines. `work` is what this top-level resolve has copied so far
+    /// ([`MAX_RESOLVE_WORK`]).
+    fn resolve_chain(
+        &self,
+        mut chain: Vec<Arc<CuboidModel>>,
+        mut names: Vec<String>,
+        mut next: Option<String>,
+        fallback: &BTreeMap<String, TextureSlot>,
+        child: Option<&BTreeMap<String, TextureSlot>>,
+        depth: u8,
+        work: &mut usize,
+    ) -> Result<ResolvedCuboidModel> {
+        if depth > MAX_LOADER_DEPTH {
+            return Err(error("composite models nest too deeply"));
+        }
+        // The inherited and child slots are copied below too. A composite child handed in was
+        // charged by its parent before its label and parent name were built.
+        charge(work, slots_cost(fallback) + child.map_or(0, slots_cost))?;
         let mut visited = BTreeSet::new();
-        let mut chain = Vec::new();
-        let mut names = Vec::new();
-        loop {
+        while let Some(name) = next.take() {
+            let model = self.models.get(&name).unwrap_or(&self.missing);
+            charge(work, model_cost(name.len(), model))?;
             if !visited.insert(name.clone()) {
                 return Err(error("cyclic model parent"));
             }
-            let model = self.models.get(&name).unwrap_or(&self.missing);
-            chain.push(model);
-            names.push(name.clone());
-            match &model.parent {
-                Some(parent) => name = parent.clone(),
-                None => break,
-            }
+            chain.push(Arc::clone(model));
+            names.push(name);
+            next = model.parent.clone();
         }
         let ambient_occlusion = chain
             .iter()
@@ -194,10 +328,14 @@ impl ModelLibrary {
             .iter()
             .find_map(|m| m.gui_light)
             .unwrap_or(GuiLight::Side);
-        let geometry = chain
-            .iter()
-            .find(|m| m.elements.is_some())
-            .map(|m| Arc::clone(m));
+        let render_type = match chain.iter().find_map(|m| m.render_type.as_deref()) {
+            Some(kind) => {
+                charge(work, ENTRY_COST + kind.len())?;
+                Some(kind.to_owned())
+            }
+            None => None,
+        };
+        let geometry = chain.iter().find(|m| m.elements.is_some()).map(Arc::clone);
         let generated = chain
             .iter()
             .zip(&names)
@@ -216,22 +354,109 @@ impl ModelLibrary {
         };
         // Resolve aliases only after applying every child override. A reference
         // inherited from a parent binds to the child's final slot definition.
-        let mut slots = BTreeMap::new();
-        for model in chain.into_iter().rev() {
+        let mut slots: BTreeMap<String, &TextureSlot> =
+            fallback.iter().map(|(k, v)| (k.clone(), v)).collect();
+        for model in chain.iter().rev() {
             slots.extend(model.textures.iter().map(|(k, v)| (k.clone(), v)));
         }
         if let Some(child) = child {
             slots.extend(child.iter().map(|(k, v)| (k.clone(), v)));
         }
+        let loader = match chain.iter().find_map(|m| m.loader.as_ref()) {
+            Some(Loader::Composite {
+                children,
+                visibility,
+            }) => {
+                charge(work, slots.iter().map(|(k, v)| slot_cost(k, v)).sum())?;
+                let inherited: BTreeMap<String, TextureSlot> = slots
+                    .iter()
+                    .map(|(k, v)| (k.clone(), (*v).clone()))
+                    .collect();
+                // A model closer to the leaf overrides the loader's own map.
+                let mut visibility = visibility.clone();
+                for model in chain.iter().rev() {
+                    visibility.extend(model.visibility.iter().map(|(k, v)| (k.clone(), *v)));
+                }
+                let mut resolved = Vec::new();
+                for (child_name, child_model) in children {
+                    if visibility.get(child_name) == Some(&false) {
+                        continue;
+                    }
+                    // The child's label (`<model>#<child>`) and parent name, before building them.
+                    let label_len = names[0].len() + 1 + child_name.len();
+                    charge(work, model_cost(label_len, child_model))?;
+                    resolved.push(self.resolve_chain(
+                        vec![Arc::clone(child_model)],
+                        vec![format!("{}#{child_name}", names[0])],
+                        child_model.parent.clone(),
+                        &inherited,
+                        None,
+                        depth + 1,
+                        work,
+                    )?);
+                }
+                Some(ResolvedLoader::Composite(resolved))
+            }
+            Some(Loader::Obj {
+                model,
+                flip_v,
+                shade_quads,
+                mtl_override,
+            }) => {
+                // Leaf wins: a model closer to the leaf overrides its parents' entries.
+                let mut visibility = BTreeMap::new();
+                for model in chain.iter().rev() {
+                    visibility.extend(model.visibility.iter().map(|(k, v)| (k.clone(), *v)));
+                }
+                Some(ResolvedLoader::Obj {
+                    model: self.load_obj(&names[0], model, mtl_override.as_deref()),
+                    flip_v: *flip_v,
+                    shade: shade_quads.unwrap_or(true),
+                    hidden: visibility
+                        .into_iter()
+                        .filter(|(_, shown)| !shown)
+                        .map(|(name, _)| name)
+                        .collect(),
+                })
+            }
+            Some(Loader::Registered { kind, config }) => Some(ResolvedLoader::Registered(
+                self.loader_quads(&names[0], kind, config),
+            )),
+            Some(Loader::Unknown(kind)) => {
+                let mut logged = self
+                    .unknown_loaders
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if logged.insert(names[0].clone()) {
+                    log::error!(
+                        "model {}: unknown loader {kind}; only its elements are drawn",
+                        names[0]
+                    );
+                }
+                None
+            }
+            None => None,
+        };
         let mut textures = BTreeMap::<String, Material>::new();
         let mut unresolved_textures = BTreeSet::<String>::new();
+        // Every slot on a walk keeps its own copy of the material it reaches: charged before the
+        // first copy is made.
+        let walk_cost = |path: &[&str], material: &Material| -> usize {
+            path.iter()
+                .map(|name| 2 * ENTRY_COST + name.len() + material.sprite.len())
+                .sum()
+        };
         for start in slots.keys() {
             let mut current = start.as_str();
             let mut seen = BTreeSet::new();
             let mut path = Vec::new();
             let material = loop {
                 if let Some(material) = textures.get(current) {
-                    break Some(material.clone());
+                    if path.is_empty() {
+                        break Some(None);
+                    }
+                    charge(work, walk_cost(&path, material))?;
+                    break Some(Some(material.clone()));
                 }
                 if unresolved_textures.contains(current) || !seen.insert(current) {
                     break None;
@@ -242,15 +467,23 @@ impl ModelLibrary {
                 path.push(current);
                 match slot {
                     TextureSlot::Reference(target) => current = target,
-                    TextureSlot::Material(material) => break Some(material.clone()),
+                    TextureSlot::Material(material) => {
+                        charge(work, walk_cost(&path, material))?;
+                        break Some(Some(material.clone()));
+                    }
                 }
             };
             // Cache the entire walk, including failures, so long alias chains
             // and cycles are traversed once rather than once per referencing slot.
             match material {
-                Some(material) => {
-                    for name in path {
-                        textures.insert(name.to_owned(), material.clone());
+                // `start` was already resolved by an earlier walk.
+                Some(None) => {}
+                Some(Some(material)) => {
+                    if let Some((last, rest)) = path.split_last() {
+                        for name in rest {
+                            textures.insert((*name).to_owned(), material.clone());
+                        }
+                        textures.insert((*last).to_owned(), material);
                     }
                 }
                 None => {
@@ -264,12 +497,84 @@ impl ModelLibrary {
             display,
             textures,
             unresolved_textures,
+            render_type,
             geometry,
             generated,
+            loader,
+        })
+    }
+    /// A registered loader's quads for `config`, asked once per library.
+    fn loader_quads(
+        &self,
+        model: &str,
+        kind: &str,
+        config: &Arc<serde_json::Value>,
+    ) -> Arc<[LoaderQuad]> {
+        let key = (model.to_owned(), Arc::as_ptr(config) as usize);
+        let cache = self.loader_quads.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = cache.get(&key) {
+            return Arc::clone(found);
+        }
+        drop(cache);
+        let quads: Arc<[LoaderQuad]> = match &self.loaders {
+            Some(loaders) => loaders.quads(kind, model, config).into(),
+            None => Arc::new([]),
+        };
+        self.loader_quads
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, Arc::clone(&quads));
+        quads
+    }
+    /// Parse an obj and its materials once; a failure warns once and yields no geometry.
+    fn load_obj(&self, label: &str, model: &str, mtl: Option<&str>) -> Option<Arc<ObjModel>> {
+        let key = (model.to_owned(), mtl.map(str::to_owned));
+        let mut cache = self.objs.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(found) = cache.get(&key) {
+            return found.clone();
+        }
+        let loaded = self.read_obj(model, mtl);
+        if let Err(message) = &loaded {
+            log::warn!("Horizon: obj model {label} ({model}): {message}");
+        }
+        let loaded = loaded.ok().map(Arc::new);
+        cache.insert(key, loaded.clone());
+        loaded
+    }
+    fn read_obj(&self, model: &str, mtl: Option<&str>) -> std::result::Result<ObjModel, String> {
+        let assets = self.assets.as_ref().ok_or("no asset source")?;
+        let text = assets.read_text(model).ok_or("file not found")?;
+        let parsed = parse_obj(&text)?;
+        let mtl = match (mtl, &parsed.mtllib) {
+            (Some(location), _) => Some(location.to_owned()),
+            (None, Some(file)) if file.contains(':') => Some(file.clone()),
+            (None, Some(file)) => {
+                let (namespace, path) = model.split_once(':').unwrap_or(("minecraft", model));
+                let directory = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+                Some(if directory.is_empty() {
+                    format!("{namespace}:{file}")
+                } else {
+                    format!("{namespace}:{directory}/{file}")
+                })
+            }
+            (None, None) => None,
+        };
+        let materials = match mtl {
+            Some(location) => match assets.read_text(&location) {
+                Some(text) => parse_mtl(&text),
+                None => {
+                    log::warn!("Horizon: obj material file {location} not found");
+                    BTreeMap::new()
+                }
+            },
+            None => BTreeMap::new(),
+        };
+        Ok(ObjModel {
+            faces: parsed.faces,
+            materials,
         })
     }
 }
-
 /// The native missing-model cube uses slot names without a leading '#'.
 pub fn missing_model() -> CuboidModel {
     let faces = Direction::ALL
@@ -283,12 +588,15 @@ pub fn missing_model() -> CuboidModel {
                     texture: "missingno".to_owned(),
                     uv: Some([0.0, 0.0, 16.0, 16.0]),
                     rotation: 0,
+                    light_emission: None,
+                    neoforge_data: None,
                 }),
             )
         })
         .collect();
     CuboidModel {
         parent: None,
+        loader: None,
         ambient_occlusion: None,
         gui_light: None,
         elements: Some(vec![Some(Element {
@@ -298,10 +606,12 @@ pub fn missing_model() -> CuboidModel {
             rotation: None,
             shade_direction_override: None,
             light_emission: 0,
+            neoforge_data: None,
         })]),
         display: Some(ItemTransforms {
             contexts: std::array::from_fn(|_| DisplayTransform::Inherit),
         }),
+        render_type: None,
         textures: BTreeMap::from([
             (
                 "particle".to_owned(),
@@ -315,6 +625,7 @@ pub fn missing_model() -> CuboidModel {
                 }),
             ),
         ]),
+        visibility: BTreeMap::new(),
     }
 }
 
@@ -531,6 +842,42 @@ mod tests {
         assert!(base.overlaid(twins).is_err());
     }
     #[test]
+    fn aliases_that_copy_a_long_sprite_past_the_budget_are_an_error() {
+        // Every alias of `all` holds its own copy of the 64 KiB sprite once resolved.
+        let model = |aliases: usize| {
+            let mut textures = vec![format!(r#""all":"block/{}""#, "a".repeat(64 << 10))];
+            textures.extend((0..aliases).map(|i| format!(r##""a{i}":"#all""##)));
+            format!(r#"{{"textures":{{{}}}}}"#, textures.join(","))
+        };
+        let few = model(4);
+        let many = model(32);
+        let library = library(&[("block/few", &few), ("block/many", &many)]);
+        assert_eq!(library.resolve("block/few").unwrap().textures.len(), 5);
+        assert!(library.resolve("block/many").is_err());
+    }
+    #[test]
+    fn composite_children_copying_a_long_render_type_past_the_budget_are_an_error() {
+        // Every child of `kind`'s children resolves its own copy of the 64 KiB render type.
+        let kind = format!(r#"{{"render_type":"{}"}}"#, "c".repeat(64 << 10));
+        let composite = |children: usize| {
+            let children: Vec<String> = (0..children)
+                .map(|c| format!(r#""c{c}":{{"parent":"block/kind"}}"#))
+                .collect();
+            format!(
+                r#"{{"loader":"neoforge:composite","children":{{{}}}}}"#,
+                children.join(",")
+            )
+        };
+        let (few, many) = (composite(4), composite(32));
+        let library = library(&[
+            ("block/kind", &kind),
+            ("block/few", &few),
+            ("block/many", &many),
+        ]);
+        assert!(library.resolve("block/few").is_ok());
+        assert!(library.resolve("block/many").is_err());
+    }
+    #[test]
     fn absent_parents_fall_back_but_cycles_invalidate_descendants() {
         let a = CuboidModel::from_json(r#"{"parent":"horizon:b"}"#).unwrap();
         let b = CuboidModel::from_json(r#"{"parent":"horizon:a"}"#).unwrap();
@@ -567,5 +914,114 @@ mod tests {
         assert!(!library.resolves("item/orphan"));
         assert!(!library.resolves("item/a"));
         assert!(!library.resolves("Item/Stick"));
+    }
+    const LIGHTS: &str = r##"{"textures":{"a":"block/a"},"render_type":"minecraft:cutout","elements":[
+        {"from":[0,0,0],"to":[16,16,16],"light_emission":4,"neoforge_data":{"block_light":9,"color":-65536,"ambient_occlusion":false},
+         "faces":{"north":{"texture":"#a","neoforge_data":{"block_light":2,"sky_light":15,"unknown":1}},
+                  "south":{"texture":"#a","light_emission":11},
+                  "up":{"texture":"#a"}}}]}"##;
+    #[test]
+    fn neoforge_data_of_a_face_overrides_its_element_key_by_key() {
+        use crate::bake::bake_block_model;
+        let library = library(&[("block/lights", LIGHTS)]);
+        let model = library.resolve("block/lights").unwrap();
+        let quads =
+            bake_block_model(&model, crate::bake::BlockModelTransform::new([0; 3], false)).unwrap();
+        let by = |d| quads.iter().find(|q| q.facing == d).unwrap();
+        let north = by(Direction::North);
+        assert_eq!(north.light, [4, 15]);
+        assert_eq!(north.color, Some(-65536));
+        assert_eq!(north.ambient_occlusion, Some(false));
+        assert_eq!(by(Direction::South).light, [11, 11]);
+        assert_eq!(by(Direction::South).light_emission, 11);
+        assert_eq!(by(Direction::Up).light, [9, 4]);
+        assert!(
+            quads
+                .iter()
+                .all(|q| q.render_type == Some(crate::bake::RenderType::Cutout))
+        );
+    }
+    #[test]
+    fn vanilla_models_bake_without_extra_face_data() {
+        use crate::bake::bake_block_model;
+        let library = library(&[(
+            "block/plain",
+            r##"{"textures":{"a":"block/a"},"elements":[{"from":[0,0,0],"to":[16,16,16],"light_emission":6,"faces":{"up":{"texture":"#a"}}}]}"##,
+        )]);
+        let model = library.resolve("block/plain").unwrap();
+        let quad = &bake_block_model(&model, crate::bake::BlockModelTransform::new([0; 3], false))
+            .unwrap()[0];
+        assert_eq!((quad.light, quad.light_emission), ([6, 6], 6));
+        assert_eq!(
+            (quad.color, quad.ambient_occlusion, quad.render_type),
+            (None, None, None)
+        );
+    }
+    #[test]
+    fn an_unknown_declared_render_type_remains_distinct_from_absent() {
+        let json = LIGHTS.replace("minecraft:cutout", "fixture:custom_material");
+        let library = library(&[("block/custom", &json)]);
+        let model = library.resolve("block/custom").unwrap();
+        let quads = crate::bake::bake_block_model(
+            &model,
+            crate::bake::BlockModelTransform::new([0; 3], false),
+        )
+        .unwrap();
+        assert!(!quads.is_empty());
+        assert!(
+            quads
+                .iter()
+                .all(|q| q.render_type == Some(crate::bake::RenderType::Unsupported))
+        );
+    }
+    #[test]
+    fn render_type_comes_from_the_leaf_most_model_and_loses_its_prefix() {
+        let library = library(&[
+            ("block/base", r#"{"render_type":"translucent"}"#),
+            ("block/mid", r#"{"parent":"block/base"}"#),
+            (
+                "block/leaf",
+                r#"{"parent":"block/mid","render_type":"minecraft:cutout_mipped"}"#,
+            ),
+            ("block/bare", r#"{"parent":"block/mid"}"#),
+        ]);
+        let render = |name| library.resolve(name).unwrap().render_type;
+        assert_eq!(render("block/leaf").as_deref(), Some("cutout_mipped"));
+        assert_eq!(render("block/bare").as_deref(), Some("translucent"));
+        assert_eq!(render("block/absent"), None);
+        assert_eq!(
+            crate::bake::RenderType::by_name("minecraft:tripwire"),
+            Some(crate::bake::RenderType::Tripwire)
+        );
+        assert_eq!(crate::bake::RenderType::by_name("mod:glow"), None);
+    }
+    #[test]
+    fn neoforge_data_colour_and_legacy_emission_spellings() {
+        let model = CuboidModel::from_json(
+            r##"{"elements":[{"from":[0,0,0],"to":[1,1,1],"faces":{
+                "up":{"texture":"#a","neoforge_data":{"color":"#80FF0000","light_emission":7}},
+                "down":{"texture":"#a","neoforge_data":{"color":4294967295,"block_light":99}}}}]}"##,
+        )
+        .unwrap();
+        let elements = model.elements.unwrap();
+        let faces = &elements[0].as_ref().unwrap().faces;
+        let up = faces[&Direction::Up]
+            .as_ref()
+            .unwrap()
+            .neoforge_data
+            .unwrap();
+        assert_eq!(
+            (up.color, up.block_light, up.sky_light),
+            (Some(0x80FF0000u32 as i32), Some(7), Some(7))
+        );
+        let down = faces[&Direction::Down]
+            .as_ref()
+            .unwrap()
+            .neoforge_data
+            .unwrap();
+        assert_eq!(
+            (down.color, down.block_light, down.sky_light),
+            (Some(-1), Some(15), None)
+        );
     }
 }

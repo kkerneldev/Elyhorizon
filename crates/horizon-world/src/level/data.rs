@@ -1,6 +1,6 @@
 //! Behaviour tables built once from the pinned client resources.
 use super::{
-    Behaviours, GameplayStateSource,
+    Behaviours, GameplayStateSource, HotTags,
     classes::{Class, ClassSet, Interface},
     states::{BlockId, PropKey, StateTable},
 };
@@ -11,15 +11,10 @@ use crate::{
     registry::{BlockRegistry, BlockStateId, BlockTableFile},
     worldgen::tags::TagDefinitions,
 };
+pub(crate) use cache::keyed as keyed_snapshots;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 use serde_json::Value;
-use std::{
-    collections::HashMap,
-    fs::{self, File},
-    io,
-    path::Path,
-    sync::Arc,
-};
+use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
 #[path = "data/cache.rs"]
 mod cache;
 pub(super) use cache::set_dir as set_cache_dir;
@@ -55,7 +50,7 @@ pub enum PushReaction {
     IgnoreEntity,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct StateFacts {
     pub flags: u32,
     /// isFaceSturdy bits: support type (FULL, CENTER, RIGID) * 6 + direction.
@@ -67,7 +62,9 @@ pub struct StateFacts {
     pub emission: u8,
     pub dampening: u8,
     pub hardness: f32,
+    /// Original properties reaction, retained when a reload removes an override.
     pub push: PushReaction,
+    pub(crate) resolved_push: super::piston_reactions::CachedReaction,
     pub instrument: u8,
     /// Index into `Behaviours::shapes`, or -1 for an uncached (dynamic) shape.
     pub shape: i32,
@@ -209,6 +206,10 @@ pub struct BlockData {
     pub feature: Option<Arc<str>>,
     pub grow_probability: f64,
     pub growth_direction: Direction,
+    /// Declared head/body pair for a custom growing-plant family.
+    pub growing_plant_head: Option<BlockId>,
+    pub growing_plant_body: Option<BlockId>,
+    pub growing_plant_kelp: bool,
     pub schedule_fluid_ticks: bool,
     pub weather: u8,
     pub ignite_odds: i32,
@@ -349,7 +350,6 @@ named_blocks! {
     torchflower = "torchflower",
     pitcher_plant = "pitcher_plant",
     pitcher_crop = "pitcher_crop",
-    moss_block = "moss_block",
     short_grass = "short_grass",
     tall_grass = "tall_grass",
     fern = "fern",
@@ -424,9 +424,6 @@ tags! {
     sand = "sand",
     ice = "ice",
     snow = "snow",
-    infiniburn_overworld = "infiniburn_overworld",
-    infiniburn_nether = "infiniburn_nether",
-    infiniburn_end = "infiniburn_end",
     soul_fire_base_blocks = "soul_fire_base_blocks",
     washed_away_by_fluids = "washed_away_by_fluids",
     blocks_fluid_flow = "blocks_fluid_flow",
@@ -625,9 +622,21 @@ fn set_type(value: &Value, cache: &mut HashMap<String, Arc<str>>) -> Option<SetT
 }
 
 /// Build the block-state registry from the resources' `facts.json` (the
-/// same source the native client uses), streamed.
+/// same source the native client uses): the cache folder's snapshot when it
+/// matches the file and this build, the streamed JSON otherwise.
 pub fn load_registry(root: &Path) -> io::Result<BlockRegistry> {
-    BlockRegistry::from_facts_json(File::open(root.join("facts.json"))?)
+    Ok(load_registry_with_flags(root)?.0)
+}
+
+/// [`load_registry`] with each state's `(air, fluid)` columns.
+pub fn load_registry_with_flags(root: &Path) -> io::Result<(BlockRegistry, Vec<(bool, bool)>)> {
+    if let Some(cached) = cache::load_registry(root) {
+        return Ok(cached);
+    }
+    // Read whole, then parsed from the slice: see `BlockRegistry::from_facts_json_bytes`.
+    let loaded = BlockRegistry::from_facts_json_bytes(&fs::read(root.join("facts.json"))?)?;
+    cache::store_registry(root, &loaded.0, &loaded.1);
+    Ok(loaded)
 }
 
 pub(super) fn load(registry: &BlockRegistry, root: &Path) -> io::Result<Behaviours> {
@@ -725,6 +734,8 @@ fn build_with_gameplay<G: GameplayStateSource>(
         return Err(fail("fluid registry order differs from Horizon's"));
     }
 
+    let fluid_state_definitions = crate::fluid_definitions::load(behaviour, &fluids)?;
+
     // Tags.
     let bundle = read_json(&root.join("block-tags.json"))?;
     let mut definitions = TagDefinitions::default();
@@ -755,6 +766,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         all_tags.insert(name.clone(), Arc::new(set));
     }
     let tags = Tags::resolve(&all_tags);
+    let hot_tags = HotTags::resolve(&all_tags);
     let tag = |name: &str| -> Option<Arc<BlockSet>> {
         all_tags
             .get(name.strip_prefix('#').unwrap_or(name))
@@ -803,7 +815,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             .map_err(|e| invalid(e.to_string()))?;
     }
     let fluid_built = fluid_definitions
-        .build(|name, _| FluidKind::from_name(name).map(|kind| kind as u8))
+        .build(|name, _| FluidKind::from_name(name).and_then(FluidKind::vanilla_index))
         .map_err(|e| invalid(e.to_string()))?;
     let fluid_mask = |name: &str| -> u8 {
         fluid_built
@@ -857,7 +869,21 @@ fn build_with_gameplay<G: GameplayStateSource>(
             int(3) as u8,
             row.get(4).and_then(Value::as_bool).unwrap_or(false),
         );
+        let fluid = registry
+            .state(BlockStateId(id as u32))
+            .map(crate::fluid::mod_fluid_of_block)
+            .transpose()?
+            .flatten()
+            .unwrap_or(fluid);
+        let push = match game.text("push") {
+            "PUSH" => PushReaction::Push,
+            "POPPED" => PushReaction::Popped,
+            "IMMOVEABLE" => PushReaction::Immoveable,
+            "IGNORE_ENTITY" => PushReaction::IgnoreEntity,
+            _ => PushReaction::PushPull,
+        };
         facts.push(StateFacts {
+            resolved_push: super::piston_reactions::CachedReaction::new(push),
             flags,
             sturdy: int(0) as u32,
             weak: int(5) as u32,
@@ -866,13 +892,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
             emission: game.unsigned("emission") as u8,
             dampening: game.unsigned("dampening") as u8,
             hardness: game.number("hardness") as f32,
-            push: match game.text("push") {
-                "PUSH" => PushReaction::Push,
-                "POPPED" => PushReaction::Popped,
-                "IMMOVEABLE" => PushReaction::Immoveable,
-                "IGNORE_ENTITY" => PushReaction::IgnoreEntity,
-                _ => PushReaction::PushPull,
-            },
+            push,
             instrument: instrument_index(row.get(8).and_then(Value::as_str).unwrap_or("HARP")),
             shape: shape_ids[id],
         });
@@ -974,9 +994,14 @@ fn build_with_gameplay<G: GameplayStateSource>(
             })
             .map(|s| interned(&mut strings, s));
         let growth_direction = match field("growthDirection").and_then(Value::as_str) {
-            Some("DOWN") => Direction::Down,
+            Some("DOWN" | "down") => Direction::Down,
             _ => Direction::Up,
         };
+        let growing_plant_head = block_field("growingPlantHead");
+        let growing_plant_body = block_field("growingPlantBody");
+        let growing_plant_kelp = field("growingPlantKelp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let default = table.default_state(block);
         let sound = &gameplay_states[default.0 as usize];
         let sounds = Arc::new(Sounds {
@@ -1009,6 +1034,9 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0),
             growth_direction,
+            growing_plant_head,
+            growing_plant_body,
+            growing_plant_kelp,
             schedule_fluid_ticks: field("scheduleFluidTicks")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
@@ -1110,10 +1138,12 @@ fn build_with_gameplay<G: GameplayStateSource>(
         named,
         tags,
         all_tags,
+        hot_tags,
         facts,
         shapes,
         shape_info,
         fluid_tags,
+        fluid_definitions: fluid_state_definitions,
         blocks,
         items,
         potted_by_content,
@@ -1121,6 +1151,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         dynamic,
         occlusion_cache: Default::default(),
         growth: Default::default(),
+        block_maps: Default::default(),
     })
 }
 

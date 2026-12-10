@@ -45,6 +45,19 @@ impl ParsingContext<'_> {
         terminator: &mut Option<usize>,
         is_inside_loop: bool,
     ) -> Result<Option<Span>> {
+        let meta = self.expect_peek(frontend)?.meta;
+        frontend.with_nesting(meta, |frontend| {
+            self.parse_statement_inner(frontend, ctx, terminator, is_inside_loop)
+        })
+    }
+
+    fn parse_statement_inner(
+        &mut self,
+        frontend: &mut Frontend,
+        ctx: &mut Context,
+        terminator: &mut Option<usize>,
+        is_inside_loop: bool,
+    ) -> Result<Option<Span>> {
         // Type qualifiers always identify a declaration statement
         if self.peek_type_qualifier(frontend) {
             return self.parse_declaration(frontend, ctx, false, is_inside_loop);
@@ -626,9 +639,21 @@ impl ParsingContext<'_> {
             return Ok(());
         }
 
+        // A precision qualifier (`highp vec2 p`), before or after the parameter qualifier:
+        // it changes nothing here, as in every other declaration.
+        let skip_precision = |parser: &mut Self, frontend: &mut Frontend| {
+            while parser
+                .peek(frontend)
+                .is_some_and(|t| matches!(t.value, TokenValue::PrecisionQualifier(_)))
+            {
+                let _ = parser.bump(frontend);
+            }
+        };
         loop {
+            skip_precision(self, frontend);
             if self.peek_type_name(frontend) || self.peek_parameter_qualifier(frontend) {
                 let qualifier = self.parse_parameter_qualifier(frontend);
+                skip_precision(self, frontend);
                 let mut ty = self.parse_type_non_void(frontend, ctx)?.0;
 
                 match self.expect_peek(frontend)?.value {

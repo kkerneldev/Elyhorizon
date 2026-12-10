@@ -3,9 +3,10 @@
 //! does, then meshes every section of the inner columns on this one thread, so a
 //! change to generation or meshing shows as time per column and per section.
 //!
-//!     cargo run --release -p horizon-client --example chunk_load_bench -- \
+//!     cargo run --release -p horizon-client-lib --example chunk_load_bench -- \
 //!         .local/horizon-client/26.3 [--seed 1234] [--center CX CZ] [--radius 8]
-//!         [--threads N] [--rounds 3] [--mesh-threads N] [--json out.json]
+//!         [--threads N] [--rounds 3] [--mesh-threads N]
+//!         [--leaf-culling off|hidden|solid|solid-aggressive|hollow] [--json out.json]
 //!
 //! The default centre is the village of `tools/perf_bench.py`. The generation
 //! figure is wall time with N workers (the game's own pool); the mesh figure is
@@ -16,6 +17,8 @@
 //! meshes (vertices and visibility) shows that an A/B pair of builds made the
 //! same ones.
 extern crate horizon_client_lib as horizon_client;
+#[path = "../src/test_resources.rs"]
+mod test_resources;
 use horizon_client::{
     assets::Assets,
     biome::Biomes,
@@ -31,6 +34,7 @@ use horizon_client::{
     world::World,
 };
 use horizon_core::biome::{BiomeZoom, obfuscate_seed};
+use horizon_world::native_load_context::DataLoadOrigin;
 use horizon_world::registry::BlockStateId;
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
@@ -63,6 +67,27 @@ fn main() -> Result<(), Error> {
         "--threads",
         thread::available_parallelism().map_or(2, |n| n.get()),
     );
+    let leaf_culling = match args.iter().position(|a| a == "--leaf-culling") {
+        Some(i) => {
+            let value = args
+                .get(i + 1)
+                .ok_or("--leaf-culling expects off|hidden|solid|solid-aggressive|hollow")?;
+            match value.as_str() {
+                "off" => LeafCullingMode::Off,
+                "hidden" => LeafCullingMode::Hidden,
+                "solid" => LeafCullingMode::Solid,
+                "solid-aggressive" | "solid_aggressive" => LeafCullingMode::SolidAggressive,
+                "hollow" => LeafCullingMode::Hollow,
+                other => {
+                    return Err(format!(
+                        "unknown --leaf-culling mode '{other}' (expected off|hidden|solid|solid-aggressive|hollow)"
+                    )
+                    .into());
+                }
+            }
+        }
+        None => LeafCullingMode::Off,
+    };
     let center = args
         .iter()
         .position(|a| a == "--center")
@@ -76,18 +101,34 @@ fn main() -> Result<(), Error> {
         .unwrap_or((-60, 10));
 
     let assets = Arc::new(Assets::load(&root)?);
-    let render = Arc::new(assets.reload(&root)?);
+    let render = Arc::new(assets.reload(
+        &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+    )?);
     let facts = BlockFacts::load(&root, assets.registry)?;
     let visibility = models::load_visibility(&root, assets.registry)?;
-    let biomes = Arc::new(Biomes::load(&root)?);
+    let biomes = Arc::new(Biomes::load(
+        &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+    )?);
     let context = Arc::new(WorkerContext {
-        tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility)?),
+        tables: Arc::new(MeshTables::new(&assets, &render, &facts, visibility, None)?),
         light: Arc::new(LightTables::load(&root, assets.registry, &facts)?),
         biomes: biomes.clone(),
         assets: assets.clone(),
         render,
+        hidden_states: Arc::from([]),
+        part_tables: Default::default(),
     });
-    let terrain = VanillaTerrain::new(&root.join("worldgen"), assets.registry, &biomes, seed)?;
+    let item_data = test_resources::item_data(&root, DataLoadOrigin::ServerDataLoad)?;
+    let terrain = VanillaTerrain::new(
+        horizon_client::vanillagen::TerrainResources {
+            data: None,
+            dir: &root.join("worldgen"),
+            registry: assets.registry,
+            biomes: &biomes,
+            item_data: &item_data,
+        },
+        seed,
+    )?;
 
     // Generation and light, on the game's worker pool (`threads` workers).
     // Meshing is left out here and measured on its own below.
@@ -138,7 +179,7 @@ fn main() -> Result<(), Error> {
         })
         .flat_map(|region| (0..HEIGHT / 16).map(move |sy| (region.clone(), sy)))
         .collect();
-    let one = mesh_rounds(&context, seed, &regions, rounds)?;
+    let one = mesh_rounds(&context, seed, &regions, rounds, leaf_culling)?;
     let mut sorted = one.per_section.clone();
     sorted.sort_unstable();
     let pct = |p: f64| {
@@ -177,7 +218,7 @@ fn main() -> Result<(), Error> {
     // Every worker meshing at once: the throughput a world being explored gets,
     // memory bandwidth and the allocator included.
     let mesh_threads: usize = flag(&args, "--mesh-threads", threads);
-    let parallel = mesh_parallel(&context, seed, &regions, mesh_threads)?;
+    let parallel = mesh_parallel(&context, seed, &regions, mesh_threads, leaf_culling)?;
     println!(
         "{mesh_threads} threads meshed {} sections in {:.1} ms of wall time: {:.0} sections/s",
         regions.len(),
@@ -215,17 +256,22 @@ fn main() -> Result<(), Error> {
     Ok(())
 }
 
-fn mesher<'a>(context: &'a WorkerContext, seed: i64) -> Mesher<'a> {
+fn mesher<'a>(context: &'a WorkerContext, seed: i64, leaf_culling: LeafCullingMode) -> Mesher<'a> {
     Mesher {
         nether_shading: false,
         shader_pack_lighting: false,
         separate_ao: false,
+        shader_pack: false,
+        looks: false,
         zoom: BiomeZoom::new(obfuscate_seed(seed)),
         blend_radius: 2,
         smooth_lighting: true,
         cutout_leaves: true,
+        opaque_ice: false,
         translucent_layers: &[],
-        leaf_culling: LeafCullingMode::Off,
+        leaf_culling,
+        hidden_states: &[],
+        part_tables: Default::default(),
         assets: &context.assets,
         render: &context.render,
         tables: &context.tables,
@@ -250,8 +296,9 @@ fn mesh_rounds(
     seed: i64,
     regions: &[(Region, i32)],
     rounds: usize,
+    leaf_culling: LeafCullingMode,
 ) -> Result<Rounds, Error> {
-    let mut mesher = mesher(context, seed);
+    let mut mesher = mesher(context, seed, leaf_culling);
     let mut scratch = MeshScratch::default();
     let mut recycled = SectionMesh::default();
     let mut per_section = vec![Duration::MAX; regions.len()];
@@ -288,13 +335,14 @@ fn mesh_parallel(
     seed: i64,
     regions: &[(Region, i32)],
     threads: usize,
+    leaf_culling: LeafCullingMode,
 ) -> Result<Duration, Error> {
     let next = AtomicUsize::new(0);
     let started = Instant::now();
     thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {
-                let mut mesher = mesher(context, seed);
+                let mut mesher = mesher(context, seed, leaf_culling);
                 let mut scratch = MeshScratch::default();
                 let mut recycled = SectionMesh::default();
                 loop {

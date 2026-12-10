@@ -6,6 +6,8 @@ use std::collections::BTreeMap;
 
 use horizon_shaders::{BufferObject, CustomImage, Format, Kind};
 
+use super::frame_targets;
+
 pub(super) struct PackImage {
     pub(super) def: CustomImage,
     pub(super) format: wgpu::TextureFormat,
@@ -23,6 +25,13 @@ pub(super) struct PackImage {
 }
 
 impl PackImage {
+    pub(super) fn reset_history(&mut self) {
+        self.view = None;
+        self.copy = None;
+        self.before = None;
+        self.made_for = [0; 2];
+    }
+
     pub(super) fn sample_type(&self, features: wgpu::Features) -> wgpu::TextureSampleType {
         self.format
             .sample_type(None, Some(features))
@@ -30,12 +39,15 @@ impl PackImage {
     }
 }
 
-/// The images `image.*` declares.
-pub(super) fn images(defs: Vec<CustomImage>) -> Vec<PackImage> {
+/// The images `image.*` declares; `packed_float`: this device stores into `Rg11b10Ufloat`
+/// (`format`).
+pub(super) fn images(defs: Vec<CustomImage>, packed_float: bool) -> Vec<PackImage> {
     defs.into_iter()
         .map(|def| PackImage {
-            format: format(def.format),
-            dimension: if def.is_3d() {
+            format: format(def.format, packed_float),
+            dimension: if def.is_1d() {
+                wgpu::TextureViewDimension::D1
+            } else if def.is_3d() {
                 wgpu::TextureViewDimension::D3
             } else {
                 wgpu::TextureViewDimension::D2
@@ -51,8 +63,20 @@ pub(super) fn images(defs: Vec<CustomImage>) -> Vec<PackImage> {
         .collect()
 }
 
+/// The texture dimension a view of `view` needs.
+fn texture_dimension(view: wgpu::TextureViewDimension) -> wgpu::TextureDimension {
+    match view {
+        wgpu::TextureViewDimension::D1 => wgpu::TextureDimension::D1,
+        wgpu::TextureViewDimension::D3 => wgpu::TextureDimension::D3,
+        _ => wgpu::TextureDimension::D2,
+    }
+}
+
 /// The wgpu format of an image's internal format: a storage format of the same channels.
-pub(super) fn format(f: Format) -> wgpu::TextureFormat {
+/// `R11F_G11F_B10F` is itself where the device stores into it (`packed_float`): no alpha, so it
+/// reads 1 there, as Iris 1.11.7 read it with a probe pack of ours (#10490); elsewhere an
+/// `Rgba16Float` stand-in, which keeps an alpha.
+pub(super) fn format(f: Format, packed_float: bool) -> wgpu::TextureFormat {
     use wgpu::TextureFormat as T;
     let pick = |r, rg, rgba| match f.channels {
         1 => r,
@@ -60,6 +84,9 @@ pub(super) fn format(f: Format) -> wgpu::TextureFormat {
         _ => rgba,
     };
     match (f.kind, f.bits) {
+        (Kind::Unorm, 10) => T::Rgb10a2Unorm,
+        (Kind::Uint, 10) => T::Rgb10a2Uint,
+        (Kind::Snorm, 16) => pick(T::R16Snorm, T::Rg16Snorm, T::Rgba16Snorm),
         (Kind::Int, 8) => pick(T::R8Sint, T::Rg8Sint, T::Rgba8Sint),
         (Kind::Int, 16) => pick(T::R16Sint, T::Rg16Sint, T::Rgba16Sint),
         (Kind::Int, _) => pick(T::R32Sint, T::Rg32Sint, T::Rgba32Sint),
@@ -67,6 +94,7 @@ pub(super) fn format(f: Format) -> wgpu::TextureFormat {
         (Kind::Uint, 16) => pick(T::R16Uint, T::Rg16Uint, T::Rgba16Uint),
         (Kind::Uint, _) => pick(T::R32Uint, T::Rg32Uint, T::Rgba32Uint),
         (Kind::Float, 32) => pick(T::R32Float, T::Rg32Float, T::Rgba32Float),
+        (Kind::Float, 11) if packed_float => T::Rg11b10Ufloat,
         (Kind::Float, _) => pick(T::R16Float, T::Rg16Float, T::Rgba16Float),
         (Kind::Snorm, _) => pick(T::R8Snorm, T::Rg8Snorm, T::Rgba8Snorm),
         (Kind::Unorm, 16) => pick(T::R16Unorm, T::Rg16Unorm, T::Rgba16Unorm),
@@ -76,8 +104,12 @@ pub(super) fn format(f: Format) -> wgpu::TextureFormat {
 
 /// Whether this device can make `def`: its format's features, and a size in pixels within the
 /// device's limits.
-pub(super) fn makeable(device: &wgpu::Device, def: &CustomImage) -> Result<(), String> {
-    let format = format(def.format);
+pub(super) fn makeable(
+    device: &wgpu::Device,
+    def: &CustomImage,
+    packed_float: bool,
+) -> Result<(), String> {
+    let format = format(def.format, packed_float);
     let missing = format.required_features() - device.features();
     if !missing.is_empty() {
         return Err(format!(
@@ -85,7 +117,9 @@ pub(super) fn makeable(device: &wgpu::Device, def: &CustomImage) -> Result<(), S
         ));
     }
     let limits = device.limits();
-    let largest = if def.is_3d() {
+    let largest = if def.is_1d() {
+        limits.max_texture_dimension_1d
+    } else if def.is_3d() {
         limits.max_texture_dimension_3d
     } else {
         limits.max_texture_dimension_2d
@@ -100,12 +134,28 @@ pub(super) fn makeable(device: &wgpu::Device, def: &CustomImage) -> Result<(), S
     Ok(())
 }
 
+/// Lets go of the images sized for another render size than `size`, which `resize_images` then
+/// makes again; whether there were any.
+pub(super) fn release_resized(images: &mut [PackImage], size: [u32; 2]) -> bool {
+    let mut released = false;
+    for image in images {
+        let relative = matches!(image.def.size, horizon_shaders::ImageSize::Relative(_));
+        if relative && image.view.is_some() && image.made_for != size {
+            image.reset_history();
+            released = true;
+        }
+    }
+    released
+}
+
 /// Makes the images that are missing or sized for another render size; whether it made any.
+/// `None` where video memory had no room for one (#13624): it is left without its textures, and
+/// made on the next frame.
 pub(super) fn resize_images(
     device: &wgpu::Device,
     images: &mut [PackImage],
     size: [u32; 2],
-) -> bool {
+) -> Option<bool> {
     let largest = device.limits().max_texture_dimension_2d;
     let mut made = false;
     for image in images {
@@ -128,11 +178,7 @@ pub(super) fn resize_images(
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: if image.dimension == wgpu::TextureViewDimension::D3 {
-                        wgpu::TextureDimension::D3
-                    } else {
-                        wgpu::TextureDimension::D2
-                    },
+                    dimension: texture_dimension(image.dimension),
                     format: image.format,
                     usage: wgpu::TextureUsages::TEXTURE_BINDING | usage,
                     view_formats: &[],
@@ -150,21 +196,27 @@ pub(super) fn resize_images(
         } else {
             wgpu::TextureUsages::empty()
         };
-        image.view = Some(make(
-            wgpu::TextureUsages::STORAGE_BINDING
-                | wgpu::TextureUsages::COPY_DST
-                | wgpu::TextureUsages::COPY_SRC
-                | atomic,
-        ));
-        image.copy = image
-            .copied
-            .then(|| make(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::STORAGE_BINDING));
-        image.before = image
-            .snapshotted
-            .then(|| make(wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::STORAGE_BINDING));
+        let side = wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::STORAGE_BINDING;
+        let views = frame_targets::made(device, frame_targets::Kind::Pack, || {
+            (
+                make(
+                    wgpu::TextureUsages::STORAGE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC
+                        | atomic,
+                ),
+                image.copied.then(|| make(side)),
+                image.snapshotted.then(|| make(side)),
+            )
+        });
+        let Some((view, copy, before)) = views else {
+            image.reset_history();
+            return None;
+        };
+        (image.view, image.copy, image.before) = (Some(view), copy, before);
         image.made_for = size;
     }
-    made
+    Some(made)
 }
 
 /// The most images a pack may have.
@@ -298,6 +350,11 @@ impl StandIn {
     }
 }
 
+pub(super) fn reset_stand_ins(device: &wgpu::Device, images: &mut Vec<StandIn>) {
+    let wanted = images.iter().map(|i| (i.format, i.dimension)).collect();
+    *images = stand_ins(device, wanted);
+}
+
 /// One stand-in for each format and dimension of `wanted`.
 pub(super) fn stand_ins(
     device: &wgpu::Device,
@@ -321,11 +378,7 @@ pub(super) fn stand_ins(
                     },
                     mip_level_count: 1,
                     sample_count: 1,
-                    dimension: if dimension == wgpu::TextureViewDimension::D3 {
-                        wgpu::TextureDimension::D3
-                    } else {
-                        wgpu::TextureDimension::D2
-                    },
+                    dimension: texture_dimension(dimension),
                     format,
                     usage: wgpu::TextureUsages::STORAGE_BINDING
                         | wgpu::TextureUsages::COPY_DST
@@ -378,6 +431,12 @@ pub(super) struct Buffers {
 }
 
 impl Buffers {
+    pub(super) fn reset_history(&mut self) {
+        self.group = None;
+        self.buffers.clear();
+        self.made_for = [0; 2];
+    }
+
     /// The layout of `objects`, bound in `stages`; each buffer is at least its entry in
     /// `minimums` long.
     pub(super) fn new(
@@ -413,68 +472,122 @@ impl Buffers {
         }
     }
 
+    /// Lets go of the buffers when one depends on the render size and they were made for
+    /// another than `size`: `resize` then makes them again. Whether it did.
+    pub(super) fn release_resized(&mut self, size: [u32; 2]) -> bool {
+        let relative = self
+            .objects
+            .values()
+            .any(|o| matches!(o, BufferObject::PerPixel { .. }));
+        let outdated = relative && self.group.is_some() && self.made_for != size;
+        if outdated {
+            self.reset_history();
+        }
+        outdated
+    }
+
     /// Makes the buffers (again, when one depends on the render size and it changed): their
-    /// contents start zeroed and persist across frames.
-    pub(super) fn resize(&mut self, device: &wgpu::Device, size: [u32; 2]) {
+    /// contents start zeroed and persist across frames. `false` where video memory had no room
+    /// for them (#13624): none is kept, and they are made on the next frame.
+    pub(super) fn resize(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        size: [u32; 2],
+    ) -> bool {
         let relative = self
             .objects
             .values()
             .any(|o| matches!(o, BufferObject::PerPixel { .. }));
         if self.group.is_some() && (!relative || self.made_for == size) {
-            return;
+            return true;
         }
         let limits = device.limits();
         let largest = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size)
             & !3;
-        self.buffers = self
-            .objects
-            .iter()
-            .map(|(binding, o)| {
-                let least = self.minimums.get(binding).copied().unwrap_or(0);
-                let wanted = buffer_size(*o, size, least);
-                if wanted > largest {
-                    log::warn!(
-                        "shader pack: bufferObject.{binding} wants {wanted} bytes, this device \
-                         binds at most {largest}"
-                    );
-                }
-                device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("Shader pack buffer"),
-                    size: wanted.min(largest),
-                    usage: wgpu::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
+        let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC;
+        let made = frame_targets::made(device, frame_targets::Kind::Pack, || {
+            let buffers: Vec<_> = self
+                .objects
+                .iter()
+                .map(|(binding, o)| {
+                    let least = self.minimums.get(binding).copied().unwrap_or(0);
+                    let wanted = buffer_size(o, size, least);
+                    if wanted > largest {
+                        log::warn!(
+                            "shader pack: bufferObject.{binding} wants {wanted} bytes, this \
+                             device binds at most {largest}"
+                        );
+                    }
+                    let size = wanted.min(largest);
+                    let data = o.initial_data();
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Shader pack buffer"),
+                        size,
+                        usage: match data {
+                            Some(_) => usage | wgpu::BufferUsages::COPY_DST,
+                            None => usage,
+                        },
+                        mapped_at_creation: false,
+                    });
+                    // A buffer the pack initializes from a file starts with the file's bytes,
+                    // the rest of it zero as wgpu makes it: written through the queue, as a
+                    // buffer mapped at creation fails before a scope can see it had no room.
+                    // Only the file's bytes are staged, padded to the copy's 4.
+                    if let Some(data) = data.filter(|d| !d.is_empty()) {
+                        let mut contents = data[..data.len().min(size as usize)].to_vec();
+                        contents.resize(contents.len().next_multiple_of(4), 0);
+                        queue.write_buffer(&buffer, 0, &contents);
+                    }
+                    buffer
                 })
-            })
-            .collect();
-        let entries: Vec<_> = self
-            .objects
-            .keys()
-            .zip(&self.buffers)
-            .map(|(&binding, b)| wgpu::BindGroupEntry {
-                binding,
-                resource: b.as_entire_binding(),
-            })
-            .collect();
-        self.group = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("Shader pack buffers"),
-            layout: &self.layout,
-            entries: &entries,
-        }));
+                .collect();
+            let entries: Vec<_> = self
+                .objects
+                .keys()
+                .zip(&buffers)
+                .map(|(&binding, b)| wgpu::BindGroupEntry {
+                    binding,
+                    resource: b.as_entire_binding(),
+                })
+                .collect();
+            let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("Shader pack buffers"),
+                layout: &self.layout,
+                entries: &entries,
+            });
+            (buffers, group)
+        });
+        let Some((buffers, group)) = made else {
+            self.reset_history();
+            return false;
+        };
+        self.buffers = buffers;
+        self.group = Some(group);
         self.made_for = size;
+        true
     }
 
     /// Whether the pack declares buffer `binding`.
     pub(super) fn has(&self, binding: u32) -> bool {
         self.objects.contains_key(&binding)
     }
+
+    /// A complete indirect argument range in the currently allocated buffer. Re-resolve
+    /// after resize/reset rather than retaining a handle to an earlier allocation.
+    pub(super) fn indirect_source(&self, binding: u32, offset: u64) -> Option<&wgpu::Buffer> {
+        let index = self.objects.keys().position(|&b| b == binding)?;
+        let buffer = self.buffers.get(index)?;
+        (offset.is_multiple_of(4) && offset.checked_add(12)? <= buffer.size()).then_some(buffer)
+    }
 }
 
 /// The bytes a storage buffer is made with for a render size of `render`: what the pack
 /// declares, or more when a shader binds it as a larger block (`least`), which wgpu needs where
 /// OpenGL binds the smaller buffer; a multiple of 4.
-fn buffer_size(object: BufferObject, render: [u32; 2], least: u64) -> u64 {
+fn buffer_size(object: &BufferObject, render: [u32; 2], least: u64) -> u64 {
     object.size(render).max(least).next_multiple_of(4)
 }
 
@@ -577,18 +690,18 @@ mod tests {
     /// bound as a 48-byte block failed wgpu's validation, #7178); a larger one keeps its size.
     #[test]
     fn a_buffer_is_at_least_its_shaders_block() {
-        assert_eq!(buffer_size(BufferObject::Bytes(40), [1, 1], 48), 48);
+        assert_eq!(buffer_size(&BufferObject::Bytes(40), [1, 1], 48), 48);
         assert_eq!(
-            buffer_size(BufferObject::Bytes(40980), [1, 1], 40992),
+            buffer_size(&BufferObject::Bytes(40980), [1, 1], 40992),
             40992
         );
-        assert_eq!(buffer_size(BufferObject::Bytes(100), [1, 1], 48), 100);
-        assert_eq!(buffer_size(BufferObject::Bytes(41), [1, 1], 0), 44);
+        assert_eq!(buffer_size(&BufferObject::Bytes(100), [1, 1], 48), 100);
+        assert_eq!(buffer_size(&BufferObject::Bytes(41), [1, 1], 0), 44);
         let per_pixel = BufferObject::PerPixel {
             bytes: 4,
             scale: [0.5, 0.5],
         };
-        assert_eq!(buffer_size(per_pixel, [10, 10], 64), 100);
-        assert_eq!(buffer_size(per_pixel, [4, 4], 64), 64);
+        assert_eq!(buffer_size(&per_pixel, [10, 10], 64), 100);
+        assert_eq!(buffer_size(&per_pixel, [4, 4], 64), 64);
     }
 }

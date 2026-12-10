@@ -15,6 +15,11 @@ the worker's number is left out). In a world without structures (`generate-struc
 finds none) and how many of the saved chunks hold structure starts or references (none:
 ChunkStatusTasks.generateStructureStarts does nothing).
 
+`--bonusChest` (Main.createNewWorldData: `WorldOptions.withBonusChest`, hardcore or not) saves `bonus_chest: 1b`
+and MinecraftServer.setInitialSpawn places the spawn bonus chest; compared is how many chests with its loot table
+the saved chunks hold (where it stands comes from the level's unseeded random). On a world that already exists the
+flag does nothing: that case starts the server once without it, then again with it.
+
 Horizon generates the normal, flat, amplified, large-biome and single-biome presets:
 `debug_all_block_states` isn't tested.
 """
@@ -29,10 +34,11 @@ import sys
 import time
 
 try:
-    from . import anvil_dump, lab, test_rust_parity as base
+    from . import anvil_dump, fast_bins, lab, test_rust_parity as base
     from .test_dedicated_server_parity import Server, free_port
 except ImportError:
     import anvil_dump
+    import fast_bins
     import lab
     import test_rust_parity as base
     from test_dedicated_server_parity import Server, free_port
@@ -65,7 +71,14 @@ CASES = {
     'large-biomes': {'level-type': 'minecraft:large_biomes', 'level-seed': '2'},
     'single-biome': {'level-type': 'minecraft:single_biome_surface', 'level-seed': '3'},
     'unknown': {'level-type': 'Some Type', 'level-seed': '42'},
+    'bonus-chest': {'level-seed': '5', 'hardcore': 'true'},
+    'bonus-chest-existing': {'level-seed': '6'},
 }
+# Server arguments after `nogui`, per case.
+ARGS = {'bonus-chest': ['--bonusChest'], 'bonus-chest-existing': ['--bonusChest']}
+# Cases whose world is made by a first start without ARGS.
+EXISTING = {'bonus-chest-existing'}
+BONUS_LOOT = 'minecraft:chests/spawn_bonus_chest'
 WORKER = re.compile(r'\[Worker-Main-\d+/(WARN|ERROR)\]: (.*)')
 LOCATE = ['locate structure #minecraft:village', 'locate structure minecraft:mineshaft']
 REPLY = re.compile(r'\]: (?:System chat: )?((?:Could not find|The nearest|Unknown|Incorrect).*)')
@@ -95,6 +108,16 @@ def structure_chunks(world):
     return f'chunks with structure starts: {starts}, with references: {references}'
 
 
+def bonus_chests(world):
+    """How many chests in the saved overworld chunks hold the spawn bonus chest's loot table."""
+    count = 0
+    for region in sorted((world / 'dimensions/minecraft/overworld/region').glob('*.mca')):
+        for chunk in anvil_dump.region_chunks(region).values():
+            for entity in anvil_dump.plain(chunk, True).get('block_entities', []):
+                count += entity.get('id') == 'minecraft:chest' and entity.get('LootTable') == BONUS_LOOT
+    return f'spawn bonus chests: {count}'
+
+
 def escape(value):
     """java.util.Properties.store's escaping of a value."""
     return value.replace('\\', '\\\\').replace(':', '\\:').replace('=', '\\=').replace('#', '\\#')
@@ -109,7 +132,13 @@ def run_case(label, command, build, case):
     (directory / 'server.properties').write_text(''.join(f'{k}={escape(v)}\n' for k, v in props.items()),
                                                  encoding='iso-8859-1')
     (directory / 'eula.txt').write_text('eula=true\n')
-    server = Server(command, directory, f'{label}-{case}')
+    if case in EXISTING:
+        first = Server(command, directory, f'{label}-{case}-first')
+        try:
+            first.wait_for(r'Done \(')
+        finally:
+            first.stop()
+    server = Server([*command, *ARGS.get(case, [])], directory, f'{label}-{case}')
     replies = []
     try:
         server.wait_for(r'Done \(')
@@ -120,6 +149,8 @@ def run_case(label, command, build, case):
     out = [f'# {case}', *replies]
     if replies:
         out.append(structure_chunks(directory / 'world'))
+    if case in ARGS:
+        out.append(bonus_chests(directory / 'world'))
     out += [f'{m.group(1)}: {m.group(2)}' for l in server.lines if (m := WORKER.search(l))]
     settings = anvil_dump.plain(anvil_dump.read_dat(directory / 'world/data/minecraft/world_gen_settings.dat'),
                                 True, typed=True)
@@ -133,7 +164,7 @@ def main():
     build.mkdir(parents=True, exist_ok=True)
     report = build / 'report.json'
     report.unlink(missing_ok=True)
-    subprocess.run(['cargo', 'build', '--profile', 'fast', '-p', 'horizon-client', '--bin', 'horizon-client'], cwd=lab.ROOT,
+    subprocess.run(fast_bins.command('horizon-client'), cwd=lab.ROOT,
                    check=True, capture_output=True)
     metadata = json.loads(subprocess.check_output(['cargo', 'metadata', '--no-deps', '--format-version', '1'],
                                                   cwd=lab.ROOT, text=True))
@@ -141,7 +172,7 @@ def main():
     dependencies = os.pathsep.join(map(str, [jars['server'], *libraries]))
     vanilla_server = ['java', '-Xmx2g', '-Duser.timezone=UTC', '-cp', dependencies, 'net.minecraft.server.Main',
                       'nogui']
-    horizon_server = [binary, '--resources', lab.LOCAL / 'horizon-client/26.3', '--dedicated', '--nogui']
+    horizon_server = [binary, '--resources', lab.RESOURCES, '--dedicated', '--nogui']
     vanilla, horizon = [], []
     for case in CASES:
         vanilla += run_case('vanilla', vanilla_server, build, case)
@@ -154,14 +185,17 @@ def main():
         raise AssertionError(f'world settings differ (see {build}/vanilla.txt and horizon.txt):\n' + diff[:6000])
     if not any('minecraft:flat' in l for l in vanilla) or not any(l.startswith('ERROR: ') for l in vanilla):
         raise AssertionError(f'vanilla made no flat world or logged no error (see {build})')
+    if 'spawn bonus chests: 0' not in vanilla or 'spawn bonus chests: 1' not in vanilla:
+        raise AssertionError(f'vanilla placed no bonus chest, or one on a world that existed (see {build})')
     lab.write_json(report, dict(
         schema=1, minecraft=lock['minecraft']['version'], platform=platform.platform(),
         java=subprocess.check_output(['java', '--version'], text=True).splitlines()[0],
         cases=list(CASES), lines=len(vanilla), output_sha256=lab.digest(build / 'horizon.txt', 'sha256'),
         scope='a new dedicated-server world: level-type (flat, normal, amplified, large_biomes, '
-              'single_biome_surface, unknown), a flat world\'s generator-settings, generate-structures, as '
-              'world_gen_settings.dat and the lines logged; without structures, locate structure\'s replies and '
-              'the saved chunks\' structure starts and references.'))
+              'single_biome_surface, unknown), a flat world\'s generator-settings, generate-structures, '
+              '--bonusChest on a new (hardcore) world and on one that exists, as world_gen_settings.dat and the '
+              'lines logged; without structures, locate structure\'s replies and the saved chunks\' structure '
+              'starts and references; with --bonusChest, the saved spawn bonus chests.'))
     print(f'server world gen: {len(CASES)} cases, {len(vanilla)} lines identical')
 
 

@@ -77,10 +77,12 @@ fn permanent_errors_and_long_retry_after_do_not_retry_early() {
         (503, "Content-Length: 0\r\nRetry-After: 120\r\n"),
     ] {
         let (url, server) = server(vec![response(status, headers, "")]);
-        assert!(bytes_with(&url, || request(&url, None), &|_| panic!(
-            "unexpected retry"
-        ))
-        .is_err());
+        assert!(
+            bytes_with(&url, || request(&url, None), &|_| panic!(
+                "unexpected retry"
+            ))
+            .is_err()
+        );
         assert_eq!(server.join().unwrap().len(), 1);
     }
 }
@@ -152,7 +154,16 @@ fn an_interrupted_archive_resumes_only_with_the_etag_and_expected_range() {
     // Independent SHA-256 of the eight-byte payload, computed by sha2 rather than the download's signer.
     use sha2::{Digest, Sha256};
     let digest = format!("{:x}", Sha256::digest(b"complete"));
-    download_with(&url, 8, &digest, &to, &|_| {}, &|_| {}).unwrap();
+    download_with(
+        &crate::backend::agent(&url),
+        &url,
+        (8, &digest),
+        &to,
+        &|_| {},
+        &|| Ok(()),
+        &|_| {},
+    )
+    .unwrap();
     assert_eq!(fs::read(&to).unwrap(), b"complete");
     let requests = server.join().unwrap();
     assert!(requests[1].to_lowercase().contains("range: bytes=3-"));
@@ -170,11 +181,31 @@ fn ignored_ranges_restart_and_invalid_hashes_never_replace_existing_files() {
         response(200, "Content-Length: 8\r\n", "complete"),
     ]);
     let to = target();
-    download_with(&url, 8, &digest, &to, &|_| {}, &|_| {}).unwrap();
+    download_with(
+        &crate::backend::agent(&url),
+        &url,
+        (8, &digest),
+        &to,
+        &|_| {},
+        &|| Ok(()),
+        &|_| {},
+    )
+    .unwrap();
     assert_eq!(fs::read(&to).unwrap(), b"complete");
     server.join().unwrap();
     let (url, worker) = self::server(vec![response(200, "Content-Length: 8\r\n", "corrupt!")]);
-    assert!(download_with(&url, 8, &digest, &to, &|_| {}, &|_| {}).is_err());
+    assert!(
+        download_with(
+            &crate::backend::agent(&url),
+            &url,
+            (8, &digest),
+            &to,
+            &|_| {},
+            &|| Ok(()),
+            &|_| {}
+        )
+        .is_err()
+    );
     assert_eq!(fs::read(&to).unwrap(), b"complete");
     worker.join().unwrap();
     assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 1);
@@ -193,9 +224,19 @@ fn wrong_content_ranges_are_rejected_and_partial_archives_are_removed() {
         ),
     ]);
     let to = target();
-    assert!(download_with(&url, 8, "unused", &to, &|_| {}, &|_| {})
+    assert!(
+        download_with(
+            &crate::backend::agent(&url),
+            &url,
+            (8, "unused"),
+            &to,
+            &|_| {},
+            &|| Ok(()),
+            &|_| {}
+        )
         .unwrap_err()
-        .contains("invalid resume response"));
+        .contains("invalid resume response")
+    );
     assert!(!to.exists());
     assert_eq!(fs::read_dir(to.parent().unwrap()).unwrap().count(), 0);
     worker.join().unwrap();
@@ -210,9 +251,11 @@ fn http_date_retry_after_does_not_get_retried_before_the_server_allows() {
         &format!("Content-Length: 0\r\nRetry-After: {date}\r\n"),
         "",
     )]);
-    assert!(bytes_with(&url, || request(&url, None), &|_| panic!(
-        "retried too early"
-    ))
-    .is_err());
+    assert!(
+        bytes_with(&url, || request(&url, None), &|_| panic!(
+            "retried too early"
+        ))
+        .is_err()
+    );
     assert_eq!(worker.join().unwrap().len(), 1);
 }

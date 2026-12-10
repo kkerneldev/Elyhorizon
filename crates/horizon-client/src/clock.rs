@@ -2,6 +2,18 @@
 //! milliseconds turn into game ticks, partial ticks and real-time deltas, and
 //! the `/tick` freeze, step and sprint state.
 
+/// `HORIZON_STILL=1`, read once (`FixedStep::still`).
+fn still_requested() -> bool {
+    static STILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STILL.get_or_init(|| {
+        let on = std::env::var("HORIZON_STILL").is_ok_and(|v| v == "1");
+        if on {
+            log::warn!("HORIZON_STILL=1: worlds start frozen (/tick unfreeze), frames follow the world's ticks");
+        }
+        on
+    })
+}
+
 /// `DeltaTracker.Timer`: float arithmetic on integer milliseconds, exactly as
 /// the client does it.
 #[derive(Clone, Debug)]
@@ -248,7 +260,7 @@ impl ServerTickRateManager {
         self.base.set_frozen(self.previous_is_frozen);
         SprintReport {
             ticks_per_second,
-            milliseconds_per_tick: crate::java_text::format_fixed2(per_tick),
+            milliseconds_per_tick: horizon_core::java_number::format_fixed2(per_tick),
         }
     }
     /// `checkShouldSprintThisTick`: whether to run this tick without waiting,
@@ -311,11 +323,23 @@ pub struct FixedStep {
     /// (`ServerTickRateManager.updateStepTicks` broadcasts each one).
     step_changes: u32,
     step_requested: i32,
+    /// `HORIZON_STILL=1`, a dev switch for screenshots that come out the same every run: the
+    /// world starts frozen, and while it is, the camera's partial tick is held at 1 as the
+    /// level's is. With the frame's other time (`Game::visual_ticks`) following the world's
+    /// ticks, a frozen scene draws the same frame every time, and `/tick step` moves it on by
+    /// whole ticks.
+    still: bool,
 }
 
 impl Default for FixedStep {
     fn default() -> Self {
-        Self {
+        Self::new(still_requested())
+    }
+}
+
+impl FixedStep {
+    fn new(still: bool) -> Self {
+        let mut clock = Self {
             timer: Timer::new(20.0, 0),
             manager: ServerTickRateManager::default(),
             now: std::time::Duration::ZERO,
@@ -328,11 +352,16 @@ impl Default for FixedStep {
             client: false,
             step_changes: 0,
             step_requested: 0,
-        }
+            still,
+        };
+        // Frozen before any tick: how many run while the world loads differs between runs.
+        clock.manager.base.set_frozen(still);
+        clock
     }
-}
-
-impl FixedStep {
+    /// `HORIZON_STILL` (`still`).
+    pub fn still(&self) -> bool {
+        self.still
+    }
     /// The clock of a client connected to a server: the `ClientLevel`'s
     /// `TickRateManager`, set by the server's ticking packets.
     pub fn client() -> Self {
@@ -351,9 +380,22 @@ impl FixedStep {
     pub fn tick_duration(&self) -> std::time::Duration {
         std::time::Duration::from_nanos(self.manager.base.nanoseconds_per_tick().max(1) as u64)
     }
-    /// Feed one frame's elapsed time; returns the ticks to run (at most ten,
-    /// or a sprint frame's worth).
-    pub fn advance(&mut self, elapsed: std::time::Duration) -> u32 {
+    /// The milliseconds one tick lasts at the next `advance` (`Minecraft.getTickTargetMillis`
+    /// with the timer's default of 50): the level's tick rate when it runs normally (a server's
+    /// client only ever slows down), else the default.
+    pub fn tick_target_millis(&self) -> f32 {
+        let default = self.timer.ms_per_tick;
+        if !self.manager.base.runs_normally() {
+            return default;
+        }
+        let mspt = self.manager.base.milliseconds_per_tick();
+        if self.client { default.max(mspt) } else { mspt }
+    }
+    /// Feed one frame's elapsed time, with `target_millis` the length of a tick
+    /// (`tick_target_millis`, or what a mod made of it); returns the ticks to run (at most
+    /// ten, or a sprint frame's worth).
+    #[horizon_mod_api_macros::replaceable]
+    pub fn advance(&mut self, elapsed: std::time::Duration, target_millis: f32) -> u32 {
         self.now += elapsed;
         let now_ms = self.now_ms();
         if self.manager.is_sprinting() {
@@ -363,31 +405,44 @@ impl FixedStep {
             // One extra pass lets the sprint finish and report.
             return (remaining + 1).min(SPRINT_PER_FRAME) as u32;
         }
-        let runs = self.manager.base.runs_normally();
-        let mspt = self.manager.base.milliseconds_per_tick();
-        let client = self.client;
-        let ticks = self
-            .timer
-            .advance_game_time(now_ms, |default| match (runs, client) {
-                (true, true) => default.max(mspt),
-                (true, false) => mspt,
-                (false, _) => default,
-            });
+        let ticks = self.timer.advance_game_time(now_ms, |_| target_millis);
         ticks.clamp(0, 10) as u32
+    }
+    /// Install the fixed clock's interpolation phase without re-quantizing its time or
+    /// capping the number of ticks. Keep the wall-clock timer's baseline current too.
+    pub fn advance_set(&mut self, sim: std::time::Duration, ticks: u32, partial: f32) -> u32 {
+        self.now += sim;
+        self.timer.last_ms = self.now_ms();
+        self.timer.delta_ticks = ticks as f32 + partial - self.timer.delta_tick_residual;
+        self.timer.delta_tick_residual = partial;
+        self.timer.paused_delta_tick_residual = partial;
+        ticks
     }
     /// Restart pacing from now (after loading, so no backlog replays).
     pub fn reset(&mut self) {
         self.timer = Timer::new(20.0, self.now_ms());
         self.timer.update_pause_state(self.pause);
     }
+    /// `DeltaTracker.getGameTimeDeltaTicks` for the frame the game is drawing.
+    pub fn game_time_delta_ticks(&self) -> f32 {
+        self.timer.game_time_delta_ticks()
+    }
     /// The partial tick for interpolation (`getGameTimeDeltaPartialTick(false)`).
     pub fn fraction(&self) -> f64 {
         f64::from(self.timer.game_time_delta_partial_tick(false))
     }
+    /// The window's interpolation, unaffected by pause or world freeze.
+    pub fn window_fraction(&self) -> f32 {
+        self.timer.delta_tick_residual
+    }
     /// The camera entity's partial tick (`Camera.getCameraEntityPartialTicks`
     /// for a player, who is never frozen): `getGameTimeDeltaPartialTick(true)`,
-    /// so the view and the hand stay smooth in a frozen level.
+    /// so the view and the hand stay smooth in a frozen level. Under `still`, held at 1 there
+    /// like the level's, so a frame doesn't depend on when it's drawn.
     pub fn camera_fraction(&self) -> f64 {
+        if self.still && !self.runs_normally() {
+            return 1.0;
+        }
         f64::from(self.timer.game_time_delta_partial_tick(true))
     }
     /// After a frame: whether the game is paused by a screen (the residual
@@ -404,14 +459,23 @@ impl FixedStep {
     /// `TickRateManager.tick` for one tick, then whether the world runs
     /// (`runsNormally`). Also the sprint check that opens a sprint tick.
     pub fn world_runs(&mut self) -> bool {
+        self.check_sprint_completion();
+        self.tick_world_runs()
+    }
+    /// Discover natural sprint completion before listeners and the tick-rate decision.
+    pub fn check_sprint_completion(&mut self) {
+        // MinecraftServer checks for a finished sprint before tickServer
+        // asks the tick-rate manager whether the levels should run.
+        if self.manager.is_sprinting() && self.manager.remaining_sprint_ticks() == 0 {
+            self.sprint_report = Some(self.manager.finish_tick_sprint());
+        }
+    }
+    /// Tick-rate decision after the server has dispatched any sprint-completion listener.
+    pub fn tick_world_runs(&mut self) -> bool {
         self.manager.base.tick();
         self.sprint_checked = false;
         if self.manager.is_sprinting() {
-            let (_, report) = self.manager.check_should_sprint_this_tick(self.now_ns());
-            self.sprint_checked = report.is_none();
-            if report.is_some() {
-                self.sprint_report = report;
-            }
+            self.sprint_checked = self.manager.check_should_sprint_this_tick(self.now_ns()).0;
         }
         self.manager.base.runs_normally()
     }
@@ -501,6 +565,11 @@ impl FixedStep {
     pub fn average_nanos(&self) -> u64 {
         (self.aggregated / SAMPLES.min(self.tick_count.max(1) as usize) as i64).max(0) as u64
     }
+    /// `getTickTimesNanos`: the last 100 ticks' durations in nanoseconds, the tick numbered
+    /// `n` at index `n % 100` (0 where none was recorded yet).
+    pub fn tick_times(&self) -> Vec<u64> {
+        self.tick_times.iter().map(|&t| t.max(0) as u64).collect()
+    }
     /// The sorted `getTickTimesNanos` array (always 100 entries).
     pub fn sorted_samples(&self) -> Vec<u64> {
         let mut v: Vec<u64> = self.tick_times.iter().map(|&t| t.max(0) as u64).collect();
@@ -512,6 +581,25 @@ impl FixedStep {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `tick_times` lists the durations by `tick % 100`, not oldest first: the 101st tick
+    /// overwrites index 0.
+    #[test]
+    fn tick_times_hold_durations_by_tick_number_modulo_100() {
+        let mut clock = FixedStep::default();
+        for took in [7, 8, 9] {
+            clock.record(std::time::Duration::from_nanos(took));
+        }
+        let times = clock.tick_times();
+        assert_eq!(times.len(), 100);
+        assert_eq!(times[..4], [7, 8, 9, 0]);
+        for took in 10..=109 {
+            clock.record(std::time::Duration::from_nanos(took));
+        }
+        let times = clock.tick_times();
+        assert_eq!(times[..4], [107, 108, 109, 10]);
+        assert_eq!(times[99], 106);
+    }
 
     #[test]
     fn timer_carries_fractions_and_caps_nothing_itself() {
@@ -545,14 +633,89 @@ mod tests {
         assert!(!m.base.runs_normally());
     }
     #[test]
+    fn the_tick_length_given_paces_the_clock() {
+        let mut clock = FixedStep::client();
+        assert_eq!(clock.tick_target_millis(), 50.0);
+        // 200 ms of frames: four 50 ms ticks, or eight when a tick lasts 25 ms.
+        assert_eq!(
+            clock.advance(std::time::Duration::from_millis(200), 50.0),
+            4
+        );
+        assert_eq!(
+            clock.advance(std::time::Duration::from_millis(200), 25.0),
+            8
+        );
+        assert_eq!(
+            clock.advance(std::time::Duration::from_millis(5000), 25.0),
+            10,
+            "ten a frame at most"
+        );
+        // A frozen level paces at the default length, whatever its rate.
+        clock.set_rate(10.0);
+        clock.set_frozen(true);
+        clock.world_runs();
+        assert_eq!(clock.tick_target_millis(), 50.0);
+    }
+
+    #[test]
+    fn a_fixed_frame_sets_exact_time_and_interpolation_past_the_wall_clock_cap() {
+        let mut clock = FixedStep::client();
+        let elapsed = std::time::Duration::from_nanos(625_000_321);
+        let partial = 0.500_006_44;
+        assert_eq!(clock.advance_set(elapsed, 12, partial), 12);
+        assert_eq!(clock.now, elapsed);
+        assert_eq!(clock.window_fraction(), partial);
+        assert_eq!(clock.advance(std::time::Duration::ZERO, 50.0), 0);
+        assert_eq!(clock.window_fraction(), partial);
+    }
+
+    #[test]
+    fn a_finished_sprint_restores_freeze_before_the_next_world_tick() {
+        for was_frozen in [false, true] {
+            let mut clock = FixedStep::default();
+            clock.set_frozen(was_frozen);
+            assert_eq!(clock.world_runs(), !was_frozen);
+
+            assert!(!clock.start_sprint(1));
+            assert!(clock.world_runs());
+            assert!(!clock.frozen());
+            assert!(clock.take_sprint_report().is_none());
+
+            assert_eq!(clock.world_runs(), !was_frozen);
+            assert_eq!(clock.frozen(), was_frozen);
+            assert!(clock.take_sprint_report().is_some());
+            assert_eq!(clock.world_runs(), !was_frozen);
+            assert!(clock.take_sprint_report().is_none());
+        }
+    }
+    #[test]
     fn the_camera_keeps_interpolating_in_a_frozen_level() {
         let mut clock = FixedStep::default();
         clock.set_frozen(true);
         clock.world_runs();
-        clock.advance(std::time::Duration::from_millis(25));
+        let target = clock.tick_target_millis();
+        clock.advance(std::time::Duration::from_millis(25), target);
         clock.end_frame(false);
         assert_eq!(clock.fraction(), 1.0, "frozen entities stay put");
         assert_eq!(clock.camera_fraction(), 0.5, "the player does not");
+    }
+    #[test]
+    fn a_still_clock_starts_frozen_and_holds_the_camera_too() {
+        let mut clock = FixedStep::new(true);
+        clock.world_runs();
+        assert!(!clock.runs_normally(), "frozen before the first tick");
+        let target = clock.tick_target_millis();
+        clock.advance(std::time::Duration::from_millis(25), target);
+        clock.end_frame(false);
+        assert_eq!(clock.fraction(), 1.0);
+        assert_eq!(clock.camera_fraction(), 1.0);
+        // `/tick unfreeze`: the world runs as without the switch.
+        clock.set_frozen(false);
+        assert!(clock.world_runs());
+        assert!(
+            FixedStep::new(false).world_runs(),
+            "without the switch, unfrozen"
+        );
     }
     #[test]
     fn only_a_started_or_stopped_step_is_broadcast() {
@@ -613,16 +776,38 @@ mod tests {
         let quarter = std::time::Duration::from_millis(250);
         let mut client = FixedStep::client();
         client.set_rate(40.0);
-        assert_eq!(client.advance(quarter), 5, "still 20 a second");
+        let target = client.tick_target_millis();
+        assert_eq!(client.advance(quarter, target), 5, "still 20 a second");
         let mut slow = FixedStep::client();
         slow.set_rate(10.0);
-        assert_eq!(slow.advance(quarter * 2), 5, "10 a second");
+        let target = slow.tick_target_millis();
+        assert_eq!(slow.advance(quarter * 2, target), 5, "10 a second");
         let mut local = FixedStep::default();
         local.set_rate(40.0);
+        let target = local.tick_target_millis();
         assert_eq!(
-            local.advance(quarter),
+            local.advance(quarter, target),
             10,
             "the integrated loop runs at the rate"
         );
+    }
+
+    /// While a window is hidden, the loop's own frames keep coming at the
+    /// limiter's pace (`FramerateLimitTracker`'s 10 when minimised): the ticks
+    /// stay even, and returning to the window has no backlog to burst into one
+    /// frame's move packets (#16735's kick for running too fast).
+    #[test]
+    fn paced_frames_while_hidden_keep_the_tick_stream_even() {
+        let mut clock = FixedStep::default();
+        let mut total = 0u32;
+        let mut widest = 0u32;
+        // Five seconds of minimised play: a 10 FPS frame every 100 ms.
+        for _ in 0..50 {
+            let got = clock.advance(std::time::Duration::from_millis(100), 50.0);
+            widest = widest.max(got);
+            total += got;
+        }
+        assert_eq!(total, 100, "five seconds at 20 ticks a second");
+        assert_eq!(widest, 2, "a paced frame never bursts the backlog");
     }
 }

@@ -18,13 +18,28 @@ impl Traveller {
     /// `Entity.setAsInsidePortal`: the entity is in the gateway and goes
     /// through it on the next tick.
     pub fn enter(&mut self, gateway: BlockPos) {
-        self.state.set_inside(gateway, ENTITY_DELAY);
+        self.enter_with_delay(gateway, ENTITY_DELAY);
+    }
+
+    /// Enter with the traveller's `Entity.getDimensionChangingDelay`.
+    pub fn enter_with_delay(&mut self, gateway: BlockPos, delay: i32) {
+        self.state.set_inside(gateway, delay);
     }
 
     /// `Entity.handlePortal`: the entity goes through the gateway it entered
     /// (the End gateway has no transition time), or stays where it is.
     pub fn travel(&mut self, allowed: bool) -> Option<BlockPos> {
-        self.state.handle(allowed, 0, ENTITY_DELAY)
+        self.travel_with_delay(allowed, ENTITY_DELAY)
+    }
+
+    /// Travel with the entity-specific portal cooldown.
+    pub fn travel_with_delay(&mut self, allowed: bool, delay: i32) -> Option<BlockPos> {
+        self.state.handle(allowed, 0, delay)
+    }
+
+    /// `Entity.load` updates its counter without replacing the portal process.
+    pub fn set_cooldown(&mut self, cooldown: i32) {
+        self.state.cooldown = cooldown;
     }
 
     /// Whether the entity's travel is over: it has no portal process left and
@@ -37,6 +52,41 @@ impl Traveller {
     pub fn cooldown(&self) -> i32 {
         self.state.cooldown
     }
+}
+
+/// `EndPortalBlock.entityInside` and `EndGatewayBlock.entityInside` for one
+/// move (`Entity.checkInsideBlocks`): whether the `width` by `height` box at
+/// `to` is inside an End portal (its entity-inside shape), and the End gateway
+/// block the box swept from `from` to `to` through. Neither block has a
+/// dimension test, so a gateway outside the End takes an entity in too.
+pub fn end_portals_inside<N: std::ops::Deref<Target = str>>(
+    from: Vec3,
+    to: Vec3,
+    width: f64,
+    height: f64,
+    mut block_name: impl FnMut(BlockPos) -> N,
+) -> (bool, Option<BlockPos>) {
+    let w = width / 2.0;
+    let lo = [to.x - w, to.y, to.z - w];
+    let hi = [to.x + w, to.y + height, to.z + w];
+    let mut portal = false;
+    for x in lo[0].floor() as i32..=hi[0].floor() as i32 {
+        for y in lo[1].floor() as i32..=hi[1].floor() as i32 {
+            for z in lo[2].floor() as i32..=hi[2].floor() as i32 {
+                // EndPortalBlock entity-inside shape: y 6/16..12/16.
+                if &*block_name(BlockPos::new(x, y, z)) == "minecraft:end_portal"
+                    && lo[1] < f64::from(y) + 0.75
+                    && hi[1] > f64::from(y) + 0.375
+                {
+                    portal = true;
+                }
+            }
+        }
+    }
+    let gateway = swept_gateway(from, to, width as f32, height as f32, |p| {
+        &*block_name(p) == "minecraft:end_gateway"
+    });
+    (portal, gateway)
 }
 
 /// The End gateway block an entity's box swept through
@@ -169,6 +219,27 @@ mod tests {
         // Its portal cooldown keeps it from going back at once.
         assert_eq!(traveller.cooldown(), ENTITY_DELAY);
         assert!(!traveller.is_done());
+    }
+
+    #[test]
+    fn entity_specific_cooldowns_refresh_then_expire_outside_the_gateway() {
+        let gateway = BlockPos::new(702, 100, 0);
+        for delay in [2, 10, 300] {
+            let mut traveller = Traveller::default();
+            traveller.enter_with_delay(gateway, delay);
+            assert_eq!(traveller.travel_with_delay(true, delay), Some(gateway));
+            assert_eq!(traveller.cooldown(), delay);
+            // Continuing contact refreshes the counter, without another trip.
+            traveller.enter_with_delay(gateway, delay);
+            assert_eq!(traveller.travel_with_delay(true, delay), None);
+            assert_eq!(traveller.cooldown(), delay - 1);
+            for _ in 1..delay {
+                assert_eq!(traveller.travel_with_delay(true, delay), None);
+            }
+            assert!(traveller.is_done());
+            traveller.enter_with_delay(gateway, delay);
+            assert_eq!(traveller.travel_with_delay(true, delay), Some(gateway));
+        }
     }
 
     #[test]

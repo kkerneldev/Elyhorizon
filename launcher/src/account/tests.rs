@@ -17,6 +17,10 @@ struct Mock {
     no_profile: bool,
     /// What `launcher/login` answers instead of a token (an older service, an outage).
     launcher_login_refused: Option<u16>,
+    /// Mojang's session server refuses `join` (the token was revoked since it was renewed).
+    join_refused: bool,
+    /// Rejects this `Authorization` header with 401 on `mcstore` / `profile`.
+    reject_token: Option<String>,
     /// Every request: method, path and body.
     log: Vec<(String, String, String)>,
 }
@@ -63,10 +67,12 @@ fn route(mock: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (
         },
         ("POST", "/xbl") => {
             let v: Value = serde_json::from_str(body).unwrap();
-            assert!(v["Properties"]["RpsTicket"]
-                .as_str()
-                .unwrap()
-                .starts_with("d=ms-access-"));
+            assert!(
+                v["Properties"]["RpsTicket"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("d=ms-access-")
+            );
             assert_eq!(v["RelyingParty"], "http://auth.xboxlive.com");
             reply(
                 200,
@@ -109,6 +115,9 @@ fn route(mock: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (
             )
         }
         ("GET", "/mc/entitlements/mcstore") => {
+            if mock.reject_token.as_deref() == Some(auth) {
+                return reply(401, json!({"error": "Unauthorized"}));
+            }
             assert_eq!(auth, "Bearer mc-token");
             let items = if mock.owns_game {
                 json!([{"name": "product_minecraft", "signature": "x"}, {"name": "game_minecraft", "signature": "x"}])
@@ -130,6 +139,18 @@ fn route(mock: &mut Mock, method: &str, path: &str, auth: &str, body: &str) -> (
                           {"id": "c2", "state": "ACTIVE", "url": "http://textures.minecraft.net/texture/cape2", "alias": "Vanilla"}],
             }),
         ),
+        ("POST", "/session/session/minecraft/join") => {
+            let v: Value = serde_json::from_str(body).unwrap();
+            if mock.join_refused {
+                return reply(403, json!({"error": "ForbiddenOperationException"}));
+            }
+            assert_eq!(v["accessToken"], "mc-token");
+            assert_eq!(
+                (v["selectedProfile"].as_str(), v["serverId"].as_str()),
+                (Some(UUID), Some("svc-42"))
+            );
+            (204, String::new())
+        }
         _ => reply(404, json!({"error": "NotFound"})),
     }
 }
@@ -321,11 +342,12 @@ fn secrets(token: &str, owns: bool) -> Secrets {
 
 /// Nothing listens there: every request fails as with no network.
 fn offline() -> Endpoints {
+    let port = refused_port();
     Endpoints {
-        microsoft: "http://127.0.0.1:9/ms".into(),
-        xbox_user: "http://127.0.0.1:9/xbl".into(),
-        xsts: "http://127.0.0.1:9/xsts".into(),
-        minecraft: "http://127.0.0.1:9/mc".into(),
+        microsoft: format!("http://127.0.0.1:{port}/ms"),
+        xbox_user: format!("http://127.0.0.1:{port}/xbl"),
+        xsts: format!("http://127.0.0.1:{port}/xsts"),
+        minecraft: format!("http://127.0.0.1:{port}/mc"),
     }
 }
 
@@ -390,6 +412,154 @@ fn nowhere() -> PathBuf {
 
 fn kept(store: &MemoryStore) -> Secrets {
     secrets_in(store, UUID).unwrap()
+}
+
+#[test]
+fn splitscreen_gets_the_other_accounts_that_still_hold() {
+    let store = MemoryStore::default();
+    let mut accounts = signed_in(&store, &secrets("mc-token", true));
+    let other = |name: &str, uuid: &str| Account {
+        uuid: uuid.into(),
+        name: name.into(),
+        skin: None,
+        cape: None,
+    };
+    let expired = Secrets {
+        minecraft_expires_at: 0,
+        ..secrets("old", true)
+    };
+    for (name, uuid, s) in [
+        ("Bea", "b", secrets("bea-token", true)),
+        ("Cal", "c", expired),
+        ("Dan", "d", secrets("dan-token", false)),
+    ] {
+        accounts.add(&store, other(name, uuid), &s).unwrap();
+    }
+    accounts.selected = Some(UUID.into());
+    let dir = std::env::temp_dir().join(format!("hz-split-sessions-{}", std::process::id()));
+    // No network: Cal can't be renewed and Dan doesn't own the game; neither stops the launch.
+    let env = account_sessions(&offline(), Some("test-client"), &store, &dir, &mut accounts);
+    let (key, json) = &env[0];
+    assert_eq!(*key, "HORIZON_ACCOUNT_SESSIONS");
+    let list: Vec<Value> = serde_json::from_str(json).unwrap();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[0]["name"], "Bea");
+    assert_eq!(list[1]["name"], "Cal");
+    assert!(
+        list[1]["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("Sign in again")
+    );
+    assert!(list[1].get("file").is_none());
+    assert_eq!(list[2]["name"], "Dan");
+    assert!(list[2]["skipped"].as_str().unwrap().contains("ownership"));
+    assert!(!json.contains("access_token") && !json.contains("dan-token"));
+    let path = PathBuf::from(list[0]["file"].as_str().unwrap());
+    let file = std::fs::read_to_string(&path).unwrap();
+    assert!(file.contains("bea-token") && !file.contains("mc-token"));
+    // Only the Minecraft token goes: the refresh token stays in the keychain.
+    assert!(!file.contains("ms-refresh-1"));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600, "only the player reads it");
+        assert_eq!(mode(&dir), 0o700, "nor lists the folder");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    // Alone: nothing.
+    let mut alone = signed_in(&store, &secrets("mc-token", true));
+    let env = account_sessions(&offline(), Some("test-client"), &store, &dir, &mut alone);
+    assert!(env.is_empty());
+    // Only for a game whose Splitscreen setting is on.
+    std::fs::create_dir_all(&dir).unwrap();
+    assert!(!splitscreen_on(&dir));
+    std::fs::write(
+        dir.join("horizon-extras.txt"),
+        "zoom:false\nsplitscreen:false\n",
+    )
+    .unwrap();
+    assert!(!splitscreen_on(&dir));
+    std::fs::write(
+        dir.join("horizon-extras.txt"),
+        "zoom:false\nsplitscreen:true\n",
+    )
+    .unwrap();
+    assert!(splitscreen_on(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn splitscreen_never_hands_over_an_account_sent_back_to_sign_in() {
+    let store = MemoryStore::default();
+    let mut accounts = signed_in(&store, &secrets("mc-token", true));
+    // A token with hours left, for an account the services sent back to sign-in (a refused
+    // refresh, or a token that now names another profile).
+    let refused = Secrets {
+        sign_in_required: true,
+        ..secrets("other-profile-token", true)
+    };
+    let eve = Account {
+        uuid: "e".into(),
+        name: "Eve".into(),
+        skin: None,
+        cape: None,
+    };
+    accounts.add(&store, eve, &refused).unwrap();
+    accounts.selected = Some(UUID.into());
+    let dir = std::env::temp_dir().join(format!("hz-split-refused-{}", std::process::id()));
+    // With time to renew, and out of time: never offered either way.
+    for deadline in [
+        std::time::Instant::now() + std::time::Duration::from_secs(10),
+        std::time::Instant::now(),
+    ] {
+        let env = account_sessions_until(
+            &offline(),
+            Some("test-client"),
+            &store,
+            &dir,
+            &mut accounts,
+            deadline,
+        );
+        let list: Vec<Value> = serde_json::from_str(&env[0].1).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0]["name"], "Eve");
+        assert!(list[0].get("file").is_none());
+        assert!(
+            list[0]["skipped"]
+                .as_str()
+                .unwrap()
+                .contains("Sign in again")
+        );
+    }
+    let written = std::fs::read_dir(&dir).map_or(0, |d| d.count());
+    assert_eq!(written, 0, "no session file for it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unread_session_files_go_once_the_game_would_refuse_them() {
+    let dir = std::env::temp_dir().join(format!("hz-session-reap-{}", std::process::id()));
+    let secrets = secrets("not-a-real-token", true);
+    let waiting = write_session_file(&dir, &notch(), &secrets).unwrap();
+    let stale = write_session_file(&dir, &notch(), &secrets).unwrap();
+    let read = write_session_file(&dir, &notch(), &secrets).unwrap();
+    // A game that never started: its file is past the age the game takes.
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(SystemTime::now() - Duration::from_secs(300))
+        .unwrap();
+    // A game that started took its file (and deleted it).
+    std::fs::remove_file(&read).unwrap();
+    let mut unread = vec![waiting.clone(), stale.clone(), read];
+    reap(&mut unread, SESSION_FILE_LIFE);
+    assert!(waiting.exists(), "a game may still take it");
+    assert!(!stale.exists(), "no token left behind");
+    assert_eq!(unread, std::slice::from_ref(&waiting));
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -471,6 +641,10 @@ fn a_no_from_the_services_blocks_at_once() {
         NoOwner::default().to_string(),
         "Sign in with a Microsoft account that owns Minecraft: Java Edition to play."
     );
+    assert_eq!(
+        NoOwner::default().in_window(),
+        "Sign in with a Microsoft account that owns Minecraft: Java Edition to play. Open Settings and sign in under Account."
+    );
 }
 
 #[test]
@@ -515,12 +689,13 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
     accounts.selected = Some("other".into());
     let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
     assert!(pass.session.is_none());
-    assert!(pass
-        .offline
-        .unwrap()
-        .starts_with("Alex is no longer signed in"));
+    assert!(
+        pass.offline
+            .unwrap()
+            .starts_with("Alex is no longer signed in")
+    );
     assert_eq!(pass.owner.unwrap().0.name, "Notch");
-    // An offline name plays: Notch is asked, and no session goes to the game.
+    // Nobody selected (a download's gate): Notch is asked, and no session comes back.
     accounts.selected = None;
     m.lock().unwrap().log.clear();
     let pass = launch(&ep, Some("test-client"), &store, &mut accounts).unwrap();
@@ -531,71 +706,77 @@ fn any_owner_opens_the_gate_and_the_one_who_plays_brings_the_session() {
 }
 
 #[test]
-fn offline_names_play_only_beside_an_owner() {
+fn the_game_plays_only_as_an_account_that_owns_it() {
     let store = MemoryStore::default();
-    let mut accounts = Accounts::default();
-    let refused = accounts.play_as(&store, Player::Offline("Builder_1".into()));
-    assert_eq!(refused.unwrap_err(), OFFLINE_NEEDS_OWNER);
-    assert!(accounts.offline.is_empty());
-    let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    accounts
-        .play_as(&store, Player::Offline("Builder_1".into()))
-        .unwrap();
-    // Signing the last owner out keeps the name, which no longer plays.
-    accounts.remove(&store, UUID).unwrap();
-    assert_eq!(accounts.offline, ["Builder_1"]);
-    assert_eq!(accounts.player(), Player::Offline("Builder_1".into()));
-    assert!(!accounts.has_owner(&store));
     let (_, ep) = mock(|_| {});
-    assert!(launch(&ep, Some("test-client"), &store, &mut accounts).is_err());
-    assert!(accounts
-        .play_as(&store, Player::Offline("Builder_2".into()))
-        .is_err());
-}
-
-#[test]
-fn the_developer_option_off_is_the_owner_gate() {
-    let store = MemoryStore::default();
-    let mut accounts = Accounts::default();
-    let refused = accounts.play_as_with(&store, Player::Offline("Builder_1".into()), false);
-    assert_eq!(refused.unwrap_err(), OFFLINE_NEEDS_OWNER);
-    assert_eq!(accounts, Accounts::default());
-    let (_, ep) = mock(|m| m.owns_game = false);
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false);
+    // No account: no game.
+    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut Accounts::default());
     assert_eq!(refused.unwrap_err(), NoOwner::default());
+    // An owner, none selected: it plays, with its session.
     let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, false);
+    accounts.selected = None;
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert_eq!(pass.session.unwrap().0.name, "Notch");
+    assert_eq!(accounts.selected.as_deref(), Some(UUID));
+    // Another account plays: Notch owning the game doesn't let it play under a name of its own.
+    accounts.accounts.push(Account {
+        uuid: "other".into(),
+        name: "Alex".into(),
+        skin: None,
+        cape: None,
+    });
+    accounts.play_as("other").unwrap();
+    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap_err();
+    assert!(
+        refused
+            .to_string()
+            .starts_with("Alex is no longer signed in")
+    );
+    // The services say the account that plays doesn't own the game.
+    let (_, ep) = mock(|m| m.owns_game = false);
+    let mut accounts = signed_in(&store, &secrets("mc-token", true));
+    let refused = launch_for_game(&ep, Some("test-client"), &store, &mut accounts);
     assert_eq!(refused.unwrap_err(), NoOwner::default());
 }
 
 #[test]
-fn the_developer_option_plays_offline_names_without_an_owner() {
+fn files_from_launchers_with_offline_names_load_and_lose_them_on_save() {
+    let dir = std::env::temp_dir().join(format!("horizon-old-offline-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("skins")).unwrap();
     let store = MemoryStore::default();
-    let mut accounts = Accounts::default();
-    accounts
-        .play_as_with(&store, Player::Offline("Builder_1".into()), true)
-        .unwrap();
-    assert_eq!(accounts.player(), Player::Offline("Builder_1".into()));
-    assert_eq!(accounts.name_arg(), Some("Builder_1"));
-    // The game starts offline: no request, no session, and no owner to download the game for.
-    let (m, ep) = mock(|_| {});
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, true).unwrap();
-    assert!(pass.session.is_none() && pass.owner.is_none() && pass.offline.is_none());
-    assert!(m.lock().unwrap().log.is_empty());
-    // Beside an account the services say doesn't own the game: the same, still no owner.
-    let (_, ep) = mock(|m| m.owns_game = false);
-    let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    accounts
-        .play_as_with(&store, Player::Offline("Builder_1".into()), true)
-        .unwrap();
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, true).unwrap();
-    assert!(pass.session.is_none() && pass.owner.is_none());
-    assert!(!accounts.has_owner(&store));
-    // A real owner is still found and brings what it brings without the option.
+    let mut old = serde_json::to_value(signed_in(&store, &secrets("mc-token", true))).unwrap();
+    old["selected"] = serde_json::Value::Null;
+    old["offline"] = serde_json::json!(["Builder_1"]);
+    old["offline_selected"] = serde_json::json!("Builder_1");
+    old["looks"] =
+        serde_json::json!({ "builder_1": { "skin": true, "cape": true, "model": "slim" } });
+    let path = dir.join("accounts.json");
+    std::fs::write(&path, old.to_string()).unwrap();
+    for file in ["builder_1.png", "builder_1.cape.png"] {
+        std::fs::write(dir.join("skins").join(file), b"png").unwrap();
+    }
+    let mut accounts = Accounts::load_from(&path);
+    assert_eq!(accounts.accounts, vec![notch()]);
+    assert!(accounts.selected().is_none());
+    // The account plays, and the save drops the names, their looks and their files.
     let (_, ep) = mock(|_| {});
-    let mut accounts = signed_in(&store, &secrets("mc-token", true));
-    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts, true).unwrap();
-    assert_eq!(pass.owner.unwrap().0.name, "Notch");
+    let pass = launch_for_game(&ep, Some("test-client"), &store, &mut accounts).unwrap();
+    assert_eq!(pass.session.unwrap().0.uuid, UUID);
+    accounts.save_to(&path).unwrap();
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved,
+        serde_json::json!({ "accounts": accounts.accounts, "selected": UUID })
+    );
+    assert!(!dir.join("skins").exists());
+    // The developer option of 0.2.58 reads as nothing and is not written back.
+    let settings = crate::backend::Settings::parse(r#"{"dev_offline": true, "keep_versions": 3}"#);
+    let saved = serde_json::to_value(&settings).unwrap();
+    assert!(saved.get("dev_offline").is_none(), "{saved}");
+    assert_eq!(saved["keep_versions"], 3);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -605,27 +786,38 @@ fn refusals_have_messages() {
         refresh: "r".into(),
     };
     let (_, ep) = mock(|m| m.xerr = Some(2148916233));
-    assert!(finish_sign_in(&ep, tokens())
-        .unwrap_err()
-        .contains("no Xbox profile"));
+    assert!(
+        finish_sign_in(&ep, tokens())
+            .unwrap_err()
+            .contains("no Xbox profile")
+    );
     let (_, ep) = mock(|m| m.xerr = Some(2148916238));
-    assert!(finish_sign_in(&ep, tokens())
-        .unwrap_err()
-        .contains("child account"));
+    assert!(
+        finish_sign_in(&ep, tokens())
+            .unwrap_err()
+            .contains("child account")
+    );
     let (_, ep) = mock(|m| m.owns_game = false);
     assert_eq!(finish_sign_in(&ep, tokens()).unwrap_err(), DOES_NOT_OWN);
     let (_, ep) = mock(|m| m.no_profile = true);
-    assert!(finish_sign_in(&ep, tokens())
-        .unwrap_err()
-        .contains("no Minecraft profile"));
+    assert!(
+        finish_sign_in(&ep, tokens())
+            .unwrap_err()
+            .contains("no Minecraft profile")
+    );
     assert_eq!(
         oauth_error(&json!({"error": "authorization_declined"})),
         "Sign-in was declined in the browser."
     );
-    // Nothing listening: a message, not a URL.
+    // Nothing listening: a message with the kind of failure, not a URL.
+    let refused = refused_port();
+    let closed = Endpoints {
+        microsoft: format!("http://127.0.0.1:{refused}/ms"),
+        ..offline()
+    };
     assert_eq!(
-        device_code(&offline(), "x").unwrap_err(),
-        "Could not reach Microsoft. Check your internet connection."
+        device_code(&closed, "x").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
     );
 }
 
@@ -1015,11 +1207,7 @@ fn client_id_is_configuration() {
 }
 
 #[test]
-fn offline_names_switch_with_accounts() {
-    let store = MemoryStore::default();
-    store
-        .set("abc", &serde_json::to_string(&secrets("t", true)).unwrap())
-        .unwrap();
+fn play_as_picks_a_signed_in_account() {
     let mut a = Accounts {
         accounts: vec![Account {
             uuid: "abc".into(),
@@ -1027,53 +1215,15 @@ fn offline_names_switch_with_accounts() {
             skin: None,
             cape: None,
         }],
-        selected: Some("abc".into()),
         ..Accounts::default()
     };
-    assert_eq!(a.player(), Player::Microsoft("abc".into()));
-    assert_eq!(a.name_arg(), None);
-    a.play_as(&store, Player::Offline("Builder_1".into()))
-        .unwrap();
-    assert_eq!(a.player(), Player::Offline("Builder_1".into()));
-    assert_eq!(a.name_arg(), Some("Builder_1"));
-    // Kept once, as first written, whatever the case.
-    a.play_as(&store, Player::Offline("builder_1".into()))
-        .unwrap();
-    assert_eq!(a.offline, ["Builder_1"]);
-    assert_eq!(a.name_arg(), Some("Builder_1"));
-    assert!(a.add_offline("no spaces").is_err());
-    assert!(a.add_offline("ab").is_err());
-    assert!(a.add_offline("seventeen_letters").is_err());
-    a.play_as(&store, Player::Microsoft("abc".into())).unwrap();
-    assert_eq!(a.name_arg(), None, "an account plays with its own name");
-    assert!(a.play_as(&store, Player::Microsoft("zzz".into())).is_err());
-    a.play_as(&store, Player::Offline("Builder_1".into()))
-        .unwrap();
-    // Forgetting drops the look and the name's skin and cape files too.
-    let dir = std::env::temp_dir().join(format!("horizon-accounts-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let (skin, cape) = crate::skins::files(&dir, "builder_1");
-    std::fs::write(&skin, b"skin").unwrap();
-    std::fs::write(&cape, b"cape").unwrap();
-    a.looks.insert(
-        "builder_1".into(),
-        crate::skins::Look {
-            skin: true,
-            cape: true,
-            ..crate::skins::Look::default()
-        },
-    );
-    a.remove_offline("BUILDER_1", &dir).unwrap();
-    assert_eq!(a.player(), Player::GameName);
-    assert!(a.looks.is_empty() && !skin.exists() && !cape.exists());
-    let _ = std::fs::remove_dir_all(&dir);
-    assert!(a.remove_offline("Builder_1", &dir).is_err());
-    // An accounts.json from before offline names reads as it was, and writes nothing new.
-    let old: Accounts = serde_json::from_str(r#"{"accounts":[],"selected":null}"#).unwrap();
-    assert_eq!(old.player(), Player::GameName);
+    a.play_as("abc").unwrap();
+    assert_eq!(a.selected().unwrap().name, "Ludo");
+    assert!(a.play_as("zzz").is_err());
+    assert_eq!(a.selected.as_deref(), Some("abc"));
+    // An accounts.json written now has nothing but the accounts and who plays.
     assert_eq!(
-        serde_json::to_string(&old).unwrap(),
+        serde_json::to_string(&Accounts::default()).unwrap(),
         r#"{"accounts":[],"selected":null}"#
     );
 }
@@ -1141,9 +1291,11 @@ fn the_secrets_file_keeps_sign_ins_across_starts() {
         (signed_in.minecraft_token, signed_in.refresh_token, true)
     );
     // Never in accounts.json.
-    assert!(!serde_json::to_string(&accounts)
-        .unwrap()
-        .contains("mc-secret"));
+    assert!(
+        !serde_json::to_string(&accounts)
+            .unwrap()
+            .contains("mc-secret")
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1178,7 +1330,7 @@ fn a_broken_secrets_file_is_an_error_that_never_shows_it() {
         "[\"leaked-secret\"]",
     ] {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        let sealed = super::seal(broken.as_bytes(), &store.file_key(true).unwrap()).unwrap();
+        let sealed = store.seal(broken.as_bytes()).unwrap();
         std::fs::write(&path, &sealed).unwrap();
         let said = store.get("a").unwrap_err();
         assert!(!said.contains("leaked-secret"), "{said}");
@@ -1213,6 +1365,58 @@ fn the_secrets_file_is_never_plain_text() {
         assert!(store.set("c", "four").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), other);
     }
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn the_key_takes_the_install_secret_beside_the_file() {
+    let path = secrets_file("install");
+    let store = FileStore::new(path.clone());
+    store.set("a", "kept-secret").unwrap();
+    let secret = path.with_extension("key");
+    assert_eq!(std::fs::read(&secret).unwrap().len(), 32);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&secret).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "only the player reads it");
+    }
+    // The same file in another install's folder, with a secret of its own: unreadable there.
+    let other = secrets_file("install-other");
+    let elsewhere = FileStore::new(other.clone());
+    elsewhere.set("b", "other-secret").unwrap();
+    std::fs::copy(&path, &other).unwrap();
+    let said = elsewhere.get("a").unwrap_err();
+    assert!(said.contains("Remove it and sign in again"), "{said}");
+    // Without its secret, the file can't be read either: no key is left to work out.
+    std::fs::remove_file(&secret).unwrap();
+    assert!(store.get("a").is_err());
+    assert!(!secret.exists(), "a read never makes a new secret");
+    remove_secrets_dir(&path);
+    remove_secrets_dir(&other);
+}
+
+#[test]
+fn a_file_sealed_under_the_old_key_is_read_and_sealed_again() {
+    use chacha20poly1305::{KeyInit, aead::Aead};
+    let path = secrets_file("format1");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    // As launchers before format 2 wrote it.
+    let nonce = [7u8; 12];
+    let sealed = chacha20poly1305::ChaCha20Poly1305::new(&super::file_key_v1())
+        .encrypt(&nonce.into(), &b"{\"a\":\"old-secret\"}"[..])
+        .unwrap();
+    std::fs::write(&path, [b"HZSECv1\n".as_slice(), &nonce, &sealed].concat()).unwrap();
+    let store = FileStore::new(path.clone());
+    assert_eq!(store.get("a").unwrap().as_deref(), Some("old-secret"));
+    // Sealed again at once, under the install's secret, and still read.
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"HZSECv2\n"));
+    assert!(path.with_extension("key").exists());
+    assert_eq!(
+        FileStore::new(path.clone()).get("a").unwrap().as_deref(),
+        Some("old-secret")
+    );
     remove_secrets_dir(&path);
 }
 
@@ -1665,6 +1869,149 @@ fn a_dismissed_prompt_is_asked_once_a_run() {
     remove_secrets_dir(&path);
 }
 
+/// A keyring that never answers until the test lets it go: a stuck Secret Service daemon
+/// (#12179).
+struct Silent {
+    hung: Arc<Mutex<()>>,
+    asked: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Silent {
+    fn answer(&self) {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        drop(self.hung.lock().unwrap());
+    }
+}
+
+impl SecretStore for Silent {
+    fn get(&self, _: &str) -> Result<Option<String>, String> {
+        self.answer();
+        Ok(None)
+    }
+    fn set(&self, _: &str, _: &str) -> Result<(), String> {
+        self.answer();
+        Ok(())
+    }
+    fn delete(&self, _: &str) -> Result<(), String> {
+        self.answer();
+        Ok(())
+    }
+    fn persistent(&self) -> bool {
+        true
+    }
+}
+
+/// How long the tests' keyrings get: short, the behaviour is the same as with [`KEYCHAIN_WAIT`].
+const SILENT_WAIT: Duration = Duration::from_millis(300);
+
+#[test]
+fn a_keyring_that_never_answers_ends_play_with_what_is_wrong() {
+    let path = secrets_file("silent");
+    let hung = Arc::new(Mutex::new(()));
+    let held = hung.lock().unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let keyring = Silent {
+        hung: hung.clone(),
+        asked: asked.clone(),
+    };
+    let store = Arc::new(Layered::new(
+        Box::new(Bounded::new(keyring, SILENT_WAIT)),
+        FileStore::new(path.clone()),
+    ));
+    let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
+    let started = Instant::now();
+    // The window's sign-in check at start-up asks first, and holds the account lock meanwhile.
+    let checking = {
+        let store = store.clone();
+        std::thread::spawn(move || session::status_with_progress(store.as_ref(), UUID, &|_| {}))
+    };
+    while asked.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    // Then Play, behind it.
+    let (done, played) = std::sync::mpsc::channel();
+    {
+        let store = store.clone();
+        std::thread::spawn(move || {
+            let _ = done.send(launch(
+                &offline(),
+                Some("test-client"),
+                store.as_ref(),
+                &mut accounts,
+            ));
+        });
+    }
+    let refused = played
+        .recv_timeout(Duration::from_secs(10))
+        .expect("Play waited on the keyring forever")
+        .unwrap_err();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    let status = checking.join().unwrap();
+    assert_eq!(status.state, session::State::Retry);
+    // Not "sign in with an account that owns Minecraft": the player is signed in.
+    let said = format!("Can't read Notch's sign-in: {KEYCHAIN_AWAY}");
+    assert_eq!(refused.keyring.as_deref(), Some(said.as_str()));
+    assert_eq!(
+        (refused.to_string(), refused.in_window()),
+        (said.clone(), said)
+    );
+    // The next start asks the keyring again, and says it didn't answer.
+    let restarted = Layered::new(
+        Box::new(Bounded::new(
+            Silent {
+                hung: hung.clone(),
+                asked: asked.clone(),
+            },
+            SILENT_WAIT,
+        )),
+        FileStore::new(path.clone()),
+    );
+    let mut accounts = signed_in(&MemoryStore::default(), &secrets("mc-token", true));
+    let refused = launch(&offline(), Some("test-client"), &restarted, &mut accounts).unwrap_err();
+    assert_eq!(
+        refused.keyring,
+        Some(format!(
+            "Can't read Notch's sign-in: {}",
+            keyring_no_answer(SILENT_WAIT)
+        ))
+    );
+    drop(held);
+    remove_secrets_dir(&path);
+}
+
+#[test]
+fn a_keyring_given_up_on_is_not_asked_again_until_it_answers() {
+    let hung = Arc::new(Mutex::new(()));
+    let held = hung.lock().unwrap();
+    let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let keyring = Bounded::new(
+        Silent {
+            hung: hung.clone(),
+            asked: asked.clone(),
+        },
+        SILENT_WAIT,
+    );
+    let started = Instant::now();
+    assert_eq!(keyring.get("A"), Err(keyring_no_answer(SILENT_WAIT)));
+    assert!(started.elapsed() >= SILENT_WAIT);
+    // Still stuck: the next calls fail at once, without a second call piling up behind it.
+    let again = Instant::now();
+    assert_eq!(
+        keyring.set("A", "secret-a"),
+        Err(keyring_no_answer(SILENT_WAIT))
+    );
+    assert!(again.elapsed() < SILENT_WAIT);
+    assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
+    // It answers at last: it is asked again, and its answers come back.
+    drop(held);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while keyring.delete("A").is_err() {
+        assert!(Instant::now() < deadline, "the late answer never counted");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(keyring.get("A"), Ok(None));
+}
+
 #[test]
 fn signing_out_while_the_keychain_is_away_forgets_its_copy() {
     let path = secrets_file("sign-out");
@@ -1813,6 +2160,73 @@ fn a_connection_failure_is_retryable_and_keeps_the_saved_sign_in() {
     assert!(!kept(&store).sign_in_required);
 }
 
+struct Fixed(Vec<SocketAddr>);
+
+impl ureq::Resolver for Fixed {
+    fn resolve(&self, _: &str) -> std::io::Result<Vec<SocketAddr>> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn addresses_alternate_families_starting_with_the_first() {
+    let v6 = |n: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], n));
+    let v4 = |n: u16| SocketAddr::from(([127, 0, 0, 1], n));
+    assert_eq!(
+        interleave(vec![v6(1), v6(2), v6(3), v4(4), v4(5)]),
+        vec![v6(1), v4(4), v6(2), v4(5), v6(3)]
+    );
+    assert_eq!(interleave(vec![v4(1), v6(2)]), vec![v4(1), v6(2)]);
+    assert_eq!(
+        interleave(vec![v4(1), v4(2), v4(3), v6(4), v6(5)]),
+        vec![v4(1), v6(4), v4(2), v6(5), v4(3)]
+    );
+    assert_eq!(interleave(vec![v4(1), v4(2)]), vec![v4(1), v4(2)]);
+    assert_eq!(interleave(vec![v6(1), v6(2)]), vec![v6(1), v6(2)]);
+    assert!(interleave(Vec::new()).is_empty());
+}
+
+#[test]
+fn a_dead_ipv6_address_falls_back_to_ipv4() {
+    // Loopback only: a closed IPv6 port stands for the broken route, a local listener for the host's
+    // IPv4 address. Both IPv6 answers come first, as a resolver lists them.
+    let dead = |p: u16| SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], p));
+    let closed = TcpListener::bind("[::1]:0")
+        .map(|l| l.local_addr().unwrap().port())
+        .unwrap_or(9);
+    let live = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = live.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut conn, _) = live.accept().unwrap();
+        let mut line = String::new();
+        BufReader::new(conn.try_clone().unwrap())
+            .read_line(&mut line)
+            .unwrap();
+        conn.write_all(
+            b"HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok",
+        )
+        .unwrap();
+    });
+    let addrs = vec![
+        dead(closed),
+        dead(closed),
+        SocketAddr::from(([127, 0, 0, 1], port)),
+    ];
+    let agent = builder().resolver(Interleaved(Fixed(addrs))).build();
+    let body = agent
+        .get("http://horizon.test/")
+        .call()
+        .unwrap()
+        .into_string()
+        .unwrap();
+    assert_eq!(body, "ok");
+    server.join().unwrap();
+}
+
 #[test]
 fn a_rotated_microsoft_credential_survives_a_later_service_failure() {
     let store = MemoryStore::default();
@@ -1843,10 +2257,12 @@ fn expiry_is_refreshable_and_a_missing_credential_needs_sign_in() {
         session::State::NeedsRefresh
     );
     let (_, ep) = mock(|_| {});
-    assert!(launch(&ep, Some("test-client"), &store, &mut accounts)
-        .unwrap()
-        .session
-        .is_some());
+    assert!(
+        launch(&ep, Some("test-client"), &store, &mut accounts)
+            .unwrap()
+            .session
+            .is_some()
+    );
     assert_eq!(session::status(&store, UUID).state, session::State::Ready);
 }
 
@@ -1886,9 +2302,11 @@ fn a_damaged_saved_sign_in_is_not_overwritten_or_exposed() {
         store.get(UUID).unwrap().as_deref(),
         Some("damaged-secret-contents")
     );
-    assert!(!serde_json::to_string(&status)
-        .unwrap()
-        .contains("damaged-secret-contents"));
+    assert!(
+        !serde_json::to_string(&status)
+            .unwrap()
+            .contains("damaged-secret-contents")
+    );
 }
 
 #[test]
@@ -1945,7 +2363,7 @@ fn targeted_sign_in_rejects_another_identity_without_writing_or_selecting_it() {
 }
 
 #[test]
-fn targeted_sign_in_preserves_the_selected_account_or_offline_name() {
+fn targeted_sign_in_preserves_the_selected_account() {
     let store = MemoryStore::default();
     let mut accounts = signed_in(&store, &secrets("old", true));
     let mut other = notch();
@@ -1965,20 +2383,6 @@ fn targeted_sign_in_preserves_the_selected_account_or_offline_name() {
     .unwrap();
     assert_eq!(accounts.selected.as_deref(), Some(other.uuid.as_str()));
     assert_eq!(kept(&store).minecraft_token, "renewed");
-    accounts.selected = None;
-    accounts.offline_selected = Some("Builder".into());
-    accept_sign_in(
-        &mut accounts,
-        &store,
-        Some(&notch()),
-        notch(),
-        &secrets("renewed-again", true),
-        &|| false,
-        &|_| {},
-    )
-    .unwrap();
-    assert!(accounts.selected.is_none());
-    assert_eq!(accounts.offline_selected.as_deref(), Some("Builder"));
 }
 
 #[test]
@@ -1986,28 +2390,32 @@ fn cancelled_or_removed_targeted_sign_in_keeps_credentials_unchanged() {
     let store = MemoryStore::default();
     let mut accounts = signed_in(&store, &secrets("original", true));
     let before = store.get(UUID).unwrap();
-    assert!(accept_sign_in(
-        &mut accounts,
-        &store,
-        Some(&notch()),
-        notch(),
-        &secrets("new", true),
-        &|| true,
-        &|_| {}
-    )
-    .is_err());
+    assert!(
+        accept_sign_in(
+            &mut accounts,
+            &store,
+            Some(&notch()),
+            notch(),
+            &secrets("new", true),
+            &|| true,
+            &|_| {}
+        )
+        .is_err()
+    );
     assert_eq!(store.get(UUID).unwrap(), before);
     accounts.accounts.clear();
-    assert!(accept_sign_in(
-        &mut accounts,
-        &store,
-        Some(&notch()),
-        notch(),
-        &secrets("new", true),
-        &|| false,
-        &|_| {}
-    )
-    .is_err());
+    assert!(
+        accept_sign_in(
+            &mut accounts,
+            &store,
+            Some(&notch()),
+            notch(),
+            &secrets("new", true),
+            &|| false,
+            &|_| {}
+        )
+        .is_err()
+    );
     assert_eq!(store.get(UUID).unwrap(), before);
 }
 
@@ -2029,7 +2437,9 @@ fn refresh_reports_real_service_steps_in_order() {
     assert_eq!(status.state, session::State::Ready);
     assert_eq!(
         *phases.borrow(),
-        [Queued, Keychain, Microsoft, Xbox, Minecraft, Ownership, Profile, Saving]
+        [
+            Queued, Keychain, Microsoft, Xbox, Minecraft, Ownership, Profile, Saving
+        ]
     );
     let mut accounts = signed_in(&store, &secrets("old", true));
     let (account, secrets) = finish_sign_in_with_progress(
@@ -2085,32 +2495,641 @@ fn a_launch_as_another_account_leaves_the_selected_one() {
         skin: None,
         cape: None,
     });
-    // This launch plays as Alex: Notch's ownership opens the gate, and it is Alex who is told
-    // to sign in again, so Alex played. Notch is still the one `account select` picked.
-    let pass = launch_as(
-        &offline(),
-        Some("test-client"),
-        &store,
-        &mut accounts,
-        &Player::Microsoft(alex.into()),
-    )
-    .unwrap();
-    assert!(pass.session.is_none());
-    assert!(pass
-        .offline
-        .unwrap()
-        .starts_with("Alex is no longer signed in"));
-    assert_eq!(accounts.player(), Player::Microsoft(UUID.into()));
+    // This launch plays as Alex: it is Alex who is told to sign in again (Notch owning the game
+    // doesn't let Alex play), and Notch is still the one `account select` picked.
+    let refused = launch_as(&offline(), Some("test-client"), &store, &mut accounts, alex);
+    assert!(
+        refused
+            .unwrap_err()
+            .starts_with("Alex is no longer signed in")
+    );
+    assert_eq!(accounts.selected.as_deref(), Some(UUID));
+    // Notch plays with the last answer while the services can't be reached.
+    let pass = launch_as(&offline(), Some("test-client"), &store, &mut accounts, UUID).unwrap();
+    assert!(pass.session.is_none() && pass.offline.is_some());
     // An account that isn't in the launcher is refused, and changes nothing either.
     let gone = launch_as(
         &offline(),
         Some("test-client"),
         &store,
         &mut accounts,
-        &Player::Microsoft("not-signed-in".into()),
+        "not-signed-in",
     );
     assert_eq!(gone.unwrap_err(), "That account isn't signed in.");
-    assert_eq!(accounts.player(), Player::Microsoft(UUID.into()));
+    assert_eq!(accounts.selected.as_deref(), Some(UUID));
+}
+
+#[test]
+fn splitscreen_stops_renewing_other_accounts_once_out_of_time() {
+    // A sign-in service that never answers: any request would hang the test.
+    let silent = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/x", silent.local_addr().unwrap());
+    let ep = Endpoints {
+        microsoft: url.clone(),
+        xbox_user: url.clone(),
+        xsts: url.clone(),
+        minecraft: url,
+    };
+    let store = MemoryStore::default();
+    let mut accounts = signed_in(&store, &secrets("mc-token", true));
+    let expired = Secrets {
+        minecraft_expires_at: 0,
+        ..secrets("old", true)
+    };
+    let cal = Account {
+        uuid: "c".into(),
+        name: "Cal".into(),
+        skin: None,
+        cape: None,
+    };
+    accounts.add(&store, cal, &expired).unwrap();
+    accounts.selected = Some(UUID.into());
+    let dir = std::env::temp_dir().join(format!("hz-split-late-{}", std::process::id()));
+    let start = std::time::Instant::now();
+    let env = account_sessions_until(
+        &ep,
+        Some("test-client"),
+        &store,
+        &dir,
+        &mut accounts,
+        std::time::Instant::now(),
+    );
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(2),
+        "no request started"
+    );
+    let list: Vec<Value> = serde_json::from_str(&env[0].1).unwrap();
+    assert!(
+        list[0]["skipped"]
+            .as_str()
+            .unwrap()
+            .contains("Sign in again")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A service's account check: the launcher renews the account, then tells Mojang's session server
+/// it joins the id the service gave.
+#[test]
+fn joining_a_service_id_tells_mojangs_session_server() {
+    let (m, ep) = mock(|_| {});
+    let session = ep.minecraft.replace("/mc", "/session");
+    let store = MemoryStore::default();
+    signed_in(&store, &secrets("mc-token", true));
+    session::join_server_with(
+        &ep,
+        &session,
+        Some("test-client"),
+        &store,
+        &notch(),
+        &nowhere(),
+        "svc-42",
+    )
+    .unwrap();
+    let log = m.lock().unwrap().log.clone();
+    let joins: Vec<_> = log.iter().filter(|(_, p, _)| p.contains("/join")).collect();
+    assert_eq!(joins.len(), 1);
+    // Mojang refuses: the error says to sign in again.
+    m.lock().unwrap().join_refused = true;
+    let refused = session::join_server_with(
+        &ep,
+        &session,
+        Some("test-client"),
+        &store,
+        &notch(),
+        &nowhere(),
+        "svc-42",
+    );
+    assert!(refused.unwrap_err().contains("Sign in again"));
+}
+
+/// A launch loads the accounts, asks the services for a while, then saves: a sign-in or sign-out
+/// made meanwhile stays, and only the names and skins it renewed are written.
+#[test]
+fn a_launch_saving_late_keeps_sign_ins_and_outs_made_meanwhile() {
+    let store = MemoryStore::default();
+    let dir = std::env::temp_dir().join(format!("horizon-launcher-late-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("accounts.json");
+    let other = |uuid: &str, name: &str| Account {
+        uuid: uuid.into(),
+        name: name.into(),
+        skin: None,
+        cape: None,
+    };
+    let mut before = signed_in(&store, &secrets("mc-token", true));
+    before.accounts.push(other("gone", "Leaving"));
+    before.save_to(&file).unwrap();
+    // The launch's copy, with Notch's new skin.
+    let mut renewed = Accounts::load_from(&file);
+    renewed.accounts[0].skin = Some(("https://textures.example/notch".into(), "classic".into()));
+    // Meanwhile: one account signs out, another signs in.
+    let mut now = Accounts::load_from(&file);
+    now.accounts.retain(|a| a.uuid != "gone");
+    now.accounts.push(other("new", "Arriving"));
+    now.save_to(&file).unwrap();
+    renewed.save_renewed_to(&store, &file).unwrap();
+    let saved = Accounts::load_from(&file);
+    let uuids: Vec<&str> = saved.accounts.iter().map(|a| a.uuid.as_str()).collect();
+    assert_eq!(uuids, [UUID, "new"]);
+    assert!(
+        saved.find(UUID).unwrap().skin.is_some(),
+        "the renewed skin is kept"
+    );
+    assert_eq!(saved.selected.as_deref(), Some(UUID));
+    // Written whole through a new file: nothing else is left beside it.
+    let names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, [std::ffi::OsString::from("accounts.json")]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A listener that answers its one connection with `reply`, stops writing and waits for the
+/// launcher to hang up; then it and its thread end. Its port.
+fn answering(reply: &'static [u8]) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let _ = stream.write_all(reply);
+            let _ = stream.shutdown(std::net::Shutdown::Write);
+            let _ = stream.read_to_end(&mut Vec::new());
+        }
+    });
+    port
+}
+
+/// A listener that answers a TLS handshake with plain HTTP, as a broken proxy or a captive portal
+/// would. Its port.
+fn not_tls() -> u16 {
+    answering(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
+}
+
+/// A loopback port the tests own that nothing listens on: the local end of a connection held open
+/// for the whole run, so no other program can take the port. Connecting to it is refused.
+fn refused_port() -> u16 {
+    static HELD: OnceLock<(std::net::TcpStream, std::net::TcpStream)> = OnceLock::new();
+    let (client, _) = HELD.get_or_init(|| {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    });
+    client.local_addr().unwrap().port()
+}
+
+/// What a secret looks like in the log: as text, or as the decimal bytes ureq prints a cut-off
+/// header line in.
+fn leaks(text: &str) -> bool {
+    text.contains("SECRET") || text.contains("83, 69, 67, 82, 69, 84")
+}
+
+#[test]
+fn a_failed_handshake_says_the_secure_connection_failed() {
+    let url = format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls());
+    assert_eq!(
+        send(
+            request_to("POST", &url),
+            Some(Body::Json(json!({"token": "SECRET"}))),
+            "Xbox Live"
+        )
+        .unwrap_err(),
+        "Could not reach Xbox Live: the secure connection failed. Check your internet connection."
+    );
+}
+
+#[test]
+fn the_card_and_the_log_never_have_the_url() {
+    let refused = refused_port();
+    let urls = [
+        format!("https://127.0.0.1:{}/xsts?code=SECRET", not_tls()),
+        format!("http://127.0.0.1:{refused}/ms/token?code=SECRET"),
+    ];
+    for url in urls {
+        let Err(ureq::Error::Transport(e)) = request_to("GET", &url).inner.call() else {
+            panic!("{url} answered");
+        };
+        let (shown, logged) = transport_failure("Xbox Live", &e);
+        for text in [&shown, &logged] {
+            assert!(
+                !text.contains("SECRET")
+                    && !text.contains("code=")
+                    && !text.contains("/ms")
+                    && !text.contains("/xsts")
+            );
+            assert!(!text.contains("127.0.0.1"), "{text}");
+        }
+        assert!(
+            logged.starts_with("could not reach Xbox Live: "),
+            "{logged}"
+        );
+        assert!(
+            logged.len() > "could not reach Xbox Live: ".len() + 10,
+            "{logged}"
+        );
+    }
+}
+
+#[test]
+fn each_transport_failure_has_its_clause() {
+    use std::io::{Error as IoError, ErrorKind as Io};
+    use ureq::ErrorKind as K;
+    use ureq::rustls::{CertificateError as Cert, Error as Tls};
+    let tls = |e: Tls| IoError::new(Io::InvalidData, e);
+    let cases = [
+        (
+            K::Dns,
+            Some("resolve dns name 'x:443'"),
+            Some(IoError::other("no such host")),
+            Some("the server's address could not be found (DNS)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::ConnectionRefused.into()),
+            Some("the connection was refused"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::ConnectionReset.into()),
+            Some("the connection was reset"),
+        ),
+        (
+            K::Io,
+            None,
+            Some(Io::ConnectionAborted.into()),
+            Some("the connection closed unexpectedly"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(Io::TimedOut.into()),
+            Some("the connection timed out"),
+        ),
+        (
+            K::Io,
+            None,
+            Some(Io::WouldBlock.into()),
+            Some("the connection timed out"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("Connect error"),
+            Some(IoError::other("unreachable")),
+            Some("the connection failed"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(Io::UnexpectedEof.into()),
+            Some("the secure connection was cut off"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::InvalidCertificate(Cert::UnknownIssuer))),
+            Some("the secure connection was refused (certificate not trusted)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::InvalidCertificate(Cert::Expired))),
+            Some("the secure connection was refused (certificate out of date; check your clock)"),
+        ),
+        (
+            K::ConnectionFailed,
+            Some("tls connection init failed"),
+            Some(tls(Tls::DecryptError)),
+            Some("the secure connection failed"),
+        ),
+        (
+            K::ProxyConnect,
+            None,
+            None,
+            Some("the proxy could not connect"),
+        ),
+        (
+            K::ProxyUnauthorized,
+            None,
+            None,
+            Some("the proxy requires authentication or rejected its credentials"),
+        ),
+        (
+            K::InvalidProxyUrl,
+            None,
+            None,
+            Some("the proxy setting is not valid"),
+        ),
+        (K::Io, None, Some(IoError::other("broken")), None),
+        (K::BadStatus, Some("Status line not ASCII"), None, None),
+        (K::TooManyRedirects, None, None, None),
+    ];
+    for (kind, message, io, clause) in cases {
+        let mut causes: Vec<&(dyn std::error::Error + 'static)> = Vec::new();
+        if let Some(io) = &io {
+            causes.push(io);
+            if let Some(inner) = io.get_ref() {
+                causes.push(inner);
+            }
+        }
+        assert_eq!(
+            reason(kind, message, &causes),
+            clause,
+            "{kind:?} {message:?} {io:?}"
+        );
+    }
+}
+
+#[test]
+fn an_untrusted_certificate_reaches_the_card_through_the_io_error() {
+    let io = std::io::Error::new(
+        std::io::ErrorKind::InvalidData,
+        ureq::rustls::Error::InvalidCertificate(ureq::rustls::CertificateError::UnknownIssuer),
+    );
+    let ureq::Error::Transport(e) = ureq::Error::from(io) else {
+        unreachable!()
+    };
+    let (shown, logged) = transport_failure("Xbox Live", &e);
+    assert_eq!(
+        shown,
+        "Could not reach Xbox Live: the secure connection was refused (certificate not trusted). Check your internet connection."
+    );
+    assert_eq!(
+        logged,
+        "could not reach Xbox Live: Io; io=InvalidData; tls=UnknownIssuer"
+    );
+}
+
+/// The transport error a request to `url` through `agent` ends in.
+fn transport_error(agent: &ureq::Agent, url: &str) -> ureq::Transport {
+    match agent.post(url).call() {
+        Err(ureq::Error::Transport(e)) => e,
+        other => panic!("{url}: {other:?}"),
+    }
+}
+
+#[test]
+fn a_cut_off_header_never_reaches_the_log() {
+    // A response that ends inside a header line: ureq quotes the line's bytes in its error.
+    let port = answering(b"HTTP/1.1 302 Found\r\nLocation: https://example.com/?code=SECRET");
+    let e = transport_error(
+        &builder().build(),
+        &format!("http://127.0.0.1:{port}/ms/token"),
+    );
+    let (shown, logged) = transport_failure("Microsoft", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(logged, "could not reach Microsoft: Io; io=InvalidInput");
+}
+
+#[test]
+fn a_certificate_for_another_name_never_reaches_the_log() {
+    use ureq::rustls::pki_types::ServerName;
+    // webpki lists the certificate's names, URI names too, and rustls prints them.
+    let mismatch = ureq::rustls::Error::InvalidCertificate(
+        ureq::rustls::CertificateError::NotValidForNameContext {
+            expected: ServerName::try_from("xsts.auth.xboxlive.com").unwrap(),
+            presented: vec!["https://example.com/?code=SECRET".into()],
+        },
+    );
+    let io = std::io::Error::new(std::io::ErrorKind::InvalidData, mismatch);
+    let ureq::Error::Transport(e) = ureq::Error::from(io) else {
+        unreachable!()
+    };
+    let (shown, logged) = transport_failure("XSTS", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(
+        logged,
+        "could not reach XSTS: Io; io=InvalidData; tls=NotValidForName"
+    );
+}
+
+#[test]
+fn a_proxy_setting_s_query_never_reaches_the_log() {
+    // ureq keeps a port-less proxy address's query in its host, and quotes it when DNS fails.
+    let agent = builder()
+        .proxy(ureq::Proxy::new("http://proxy.invalid?code=SECRET").unwrap())
+        .resolver(|_: &str| -> std::io::Result<Vec<std::net::SocketAddr>> {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .build();
+    let e = transport_error(&agent, "http://example.com/xsts");
+    let (shown, logged) = transport_failure("XSTS", &e);
+    assert!(!leaks(&shown) && !leaks(&logged), "{shown} / {logged}");
+    assert_eq!(
+        shown,
+        "Could not reach XSTS: the server's address could not be found (DNS). Check your internet connection."
+    );
+    assert_eq!(logged, "could not reach XSTS: Dns; io=NotFound");
+}
+
+#[test]
+fn a_closed_stderr_still_gives_the_card() {
+    struct Closed;
+    impl Write for Closed {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+    let refused = refused_port();
+    let url = format!("http://127.0.0.1:{refused}/ms/token");
+    assert_eq!(
+        send_logging_to(&mut Closed, request_to("POST", &url), None, "Microsoft").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn an_unknown_oauth_code_is_never_shown() {
+    let unknown = json!({"error": "SECRET_code", "error_description": "SECRET"});
+    assert_eq!(oauth_error(&unknown), "Microsoft sign-in failed.");
+    // The known codes keep their own messages.
+    assert_eq!(
+        oauth_error(&json!({"error": "expired_token"})),
+        "The sign-in code expired. Start again."
+    );
+}
+
+#[test]
+fn a_service_host_on_this_computer_points_at_the_hosts_file() {
+    // `localhost` resolves to this computer only, as a service host the hosts file sends here.
+    // The system's answer, its IPv4 addresses only: the port is held on 127.0.0.1, and on `::1`
+    // another program may listen on the same number.
+    let url = format!("http://localhost:{}/ms/token", refused_port());
+    let ipv4 = |netloc: &str| -> std::io::Result<Vec<SocketAddr>> {
+        let addrs = ureq::Resolver::resolve(&System, netloc)?;
+        Ok(addrs.into_iter().filter(SocketAddr::is_ipv4).collect())
+    };
+    let file = if cfg!(windows) {
+        r"C:\Windows\System32\drivers\etc\hosts"
+    } else {
+        "/etc/hosts"
+    };
+    assert_eq!(
+        send(request_through(ipv4, None, "POST", &url), None, "Microsoft").unwrap_err(),
+        format!(
+            "Could not reach Microsoft: localhost resolves to this computer. Check the hosts file \
+             ({file}) and any DNS blocker or VPN."
+        )
+    );
+}
+
+/// A resolver that answers every name with `addr` and counts how often it is asked.
+fn counting(addr: SocketAddr) -> (impl ureq::Resolver, Arc<std::sync::atomic::AtomicUsize>) {
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = calls.clone();
+    let resolver = move |_: &str| -> std::io::Result<Vec<SocketAddr>> {
+        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(vec![addr])
+    };
+    (resolver, calls)
+}
+
+#[test]
+fn the_hint_comes_from_the_addresses_the_request_tried() {
+    let here = SocketAddr::from(([127, 0, 0, 1], refused_port()));
+    let (resolver, calls) = counting(here);
+    let request = request_through(resolver, None, "POST", "http://xsts.test/xsts/authorize");
+    assert_eq!(
+        send(request, None, "XSTS").unwrap_err(),
+        format!(
+            "Could not reach XSTS: xsts.test resolves to this computer. Check the hosts file \
+             ({}) and any DNS blocker or VPN.",
+            if cfg!(windows) {
+                r"C:\Windows\System32\drivers\etc\hosts"
+            } else {
+                "/etc/hosts"
+            }
+        )
+    );
+    // The request's own lookup, and none after the failure.
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_request_through_a_proxy_gets_no_hosts_file_hint() {
+    // The proxy is refused; its address is loopback, but the service's name was never looked up.
+    let port = refused_port();
+    let (resolver, _) = counting(SocketAddr::from(([127, 0, 0, 1], port)));
+    let proxy = ureq::Proxy::new(format!("http://127.0.0.1:{port}")).unwrap();
+    let request = request_through(
+        resolver,
+        Some(proxy),
+        "POST",
+        "http://xsts.test/xsts/authorize",
+    );
+    assert_eq!(
+        send(request, None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn only_a_host_name_resolving_here_alone_blames_the_hosts_file() {
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    for here in [
+        ["127.0.0.1"],
+        ["127.5.6.7"],
+        ["::1"],
+        ["0.0.0.0"],
+        ["::"],
+        ["::ffff:127.0.0.1"],
+        ["::ffff:0.0.0.0"],
+    ] {
+        assert!(points_here(&here.map(ip)), "{here:?}");
+    }
+    assert!(points_here(&[ip("127.0.0.1"), ip("::1")]));
+    // A routable address keeps the usual wording, even next to a loopback one.
+    assert!(!points_here(&[ip("20.190.160.1")]));
+    assert!(!points_here(&[ip("127.0.0.1"), ip("20.190.160.1")]));
+    assert!(!points_here(&[]));
+    // An address is used as it is: the hosts file isn't involved.
+    let refused = format!("http://127.0.0.1:{}/ms/token", refused_port());
+    assert_eq!(
+        send(request_to("POST", &refused), None, "Microsoft").unwrap_err(),
+        "Could not reach Microsoft: the connection was refused. Check your internet connection."
+    );
+}
+
+/// A request to `first.test`, whose server redirects to `other.test`; `other` is what the
+/// resolver does with that name.
+fn redirected(
+    other: impl Fn() -> std::io::Result<Vec<SocketAddr>> + Send + Sync + 'static,
+) -> Request {
+    let server = SocketAddr::from((
+        [127, 0, 0, 1],
+        answering(
+            b"HTTP/1.1 302 Found\r\nLocation: http://other.test/x\r\nContent-Length: 0\r\n\r\n",
+        ),
+    ));
+    let resolver = move |netloc: &str| -> std::io::Result<Vec<SocketAddr>> {
+        if netloc.starts_with("first.test:") {
+            Ok(vec![server])
+        } else {
+            other()
+        }
+    };
+    request_through(resolver, None, "GET", "http://first.test/start")
+}
+
+#[test]
+fn a_redirect_to_a_local_host_gives_no_hint_for_the_first() {
+    let refused = SocketAddr::from(([127, 0, 0, 1], refused_port()));
+    assert_eq!(
+        send(redirected(move || Ok(vec![refused])), None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the connection was refused. Check your internet connection."
+    );
+}
+
+#[test]
+fn a_redirect_that_fails_its_lookup_leaves_no_earlier_one() {
+    let missing = || Err(std::io::ErrorKind::NotFound.into());
+    assert_eq!(
+        send(redirected(missing), None, "XSTS").unwrap_err(),
+        "Could not reach XSTS: the server's address could not be found (DNS). Check your internet \
+         connection."
+    );
+}
+
+#[test]
+fn unexpired_token_returning_401_is_refreshed_and_retried() {
+    let (m, ep) = mock(|m| {
+        m.owns_game = true;
+        m.reject_token = Some("Bearer stale-token".into());
+    });
+    let account = Account {
+        uuid: UUID.into(),
+        name: "Notch".into(),
+        skin: None,
+        cape: None,
+    };
+    let secrets = Secrets {
+        refresh_token: "ms-refresh-1".into(),
+        sign_in_required: false,
+        minecraft_token: "stale-token".into(),
+        minecraft_expires_at: now() + 86_400,
+        xuid: Some("xuid-1".into()),
+        owns: true,
+    };
+    let Check::Owns(got, renewed) =
+        check_with(&ep, Some("test-client"), &account, secrets, false, &|_| {})
+    else {
+        panic!("expected Check::Owns after 401 refresh");
+    };
+    assert_eq!(got.uuid, UUID);
+    assert_eq!(renewed.minecraft_token, "mc-token");
+    let log = &m.lock().unwrap().log;
+    assert!(log.iter().any(|(_, p, _)| p == "/ms/token"));
+    assert_eq!(
+        log.iter()
+            .filter(|(_, p, _)| p == "/mc/entitlements/mcstore")
+            .count(),
+        2
+    );
 }
 
 #[test]
@@ -2129,28 +3148,21 @@ fn ely_launch_preserves_identity_without_microsoft_ownership_and_keeps_provider_
     };
     let mut accounts = Accounts::default();
     accounts.add(&store, account.clone(), &credential).unwrap();
-    let pass =
-        launch_for_game_with_refresh(&offline(), None, &store, &mut accounts, false, &|a, s| {
-            Check::Owns(a.clone(), s)
-        })
-        .unwrap();
+    let pass = launch_for_game_with_refresh(&offline(), None, &store, &mut accounts, &|a, s| {
+        Check::Owns(a.clone(), s)
+    })
+    .unwrap();
     assert!(pass.owner.is_none());
     let (played, secret) = pass.session.unwrap();
     assert_eq!(played.uuid, account.uuid);
     assert_eq!(played.name, "ElyPlayer");
     assert!(!secret.owns && secret.ely && secret.minecraft_token == "ely-game-token");
-    let refused = launch_for_game_with_refresh(
-        &offline(),
-        None,
-        &store,
-        &mut accounts,
-        false,
-        &|_, mut s| {
+    let refused =
+        launch_for_game_with_refresh(&offline(), None, &store, &mut accounts, &|_, mut s| {
             s.sign_in_required = true;
             Check::NoAnswer("Ely.by token exchange returned HTTP 401.".into(), s)
-        },
-    )
-    .unwrap_err();
+        })
+        .unwrap_err();
     assert_eq!(
         refused.to_string(),
         "Ely.by token exchange returned HTTP 401."
@@ -2160,14 +3172,22 @@ fn ely_launch_preserves_identity_without_microsoft_ownership_and_keeps_provider_
 
 #[test]
 fn file_store_keys_are_independent_and_legacy_sessions_migrate_without_losing_accounts() {
+    use chacha20poly1305::{KeyInit, aead::Aead};
+
     let path = secrets_file("key-migration");
     let store = FileStore::new(path.clone());
-    let legacy = seal(br#"{"legacy":"kept-token"}"#, &legacy_file_key()).unwrap();
-    let mut legacy_bytes = LEGACY_SEALED.to_vec();
-    legacy_bytes.extend_from_slice(&legacy[SEALED.len()..]);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, legacy_bytes).unwrap();
-    assert_eq!(store.get("legacy").unwrap().as_deref(), Some("kept-token"));
+    let key = store.install_secret(true).unwrap().unwrap();
+    let nonce = [0; 12];
+    for (header, key) in [(SEALED_V1, file_key_v1()), (SEALED, key.into())] {
+        let body = chacha20poly1305::ChaCha20Poly1305::new(&key)
+            .encrypt(&nonce.into(), br#"{"legacy":"kept-token"}"#.as_slice())
+            .unwrap();
+        let old = [header, &nonce, &body].concat();
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(store.get("legacy").unwrap().as_deref(), Some("kept-token"));
+        assert_ne!(std::fs::read(&path).unwrap(), old);
+    }
     store.set("new", "new-token").unwrap();
     assert!(std::fs::read(&path).unwrap().starts_with(SEALED));
     assert_eq!(store.get("legacy").unwrap().as_deref(), Some("kept-token"));

@@ -19,9 +19,10 @@
 //!
 //! Every target keeps GL's rows (row 0 is the bottom edge): the frame is flipped into
 //! the chain's `main` and back, and each pass draws with clip y negated.
+use horizon_assets::resource_source::ResourceSource;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 
 /// `PostChain.MAIN_TARGET_ID`.
 const MAIN: &str = "minecraft:main";
@@ -31,7 +32,7 @@ const BLOCK_BYTES: usize = 128;
 /// more than vanilla writes still binds.
 const UNIFORM_BYTES: u64 = 256;
 
-/// `ResourceLocation.withDefaultNamespace` on an id read from a chain.
+/// `Identifier.withDefaultNamespace` on an id read from a chain.
 fn normalise(id: &str) -> String {
     if id.contains(':') {
         id.to_owned()
@@ -210,7 +211,8 @@ impl Config {
                 let size = |key: &str| -> Result<Option<u32>, String> {
                     match t.get(key) {
                         None => Ok(None),
-                        Some(v) => match v.as_u64() {
+                        // ExtraCodecs.POSITIVE_INT: an int from 1 up.
+                        Some(v) => match v.as_u64().and_then(|n| i32::try_from(n).ok()) {
                             Some(n) if n > 0 => Ok(Some(n as u32)),
                             _ => Err(format!("target {id}: a bad {key}")),
                         },
@@ -384,6 +386,8 @@ enum Block {
     Globals,
     /// One of the pass's `uniforms` groups.
     Custom(wgpu::Buffer),
+    /// A block the request sets every frame (`Extras::blocks`), by name.
+    Dynamic(String, wgpu::Buffer),
 }
 
 /// A pass running the resources' own GLSL, translated by `post_glsl`.
@@ -468,11 +472,22 @@ pub struct Request<'a> {
     /// `GameRenderer.requestedPostEffects`, in order.
     pub effects: &'a [String],
     /// The active resource root (`assets/<namespace>/post_effect/<path>.json`).
-    pub root: &'a Path,
+    pub root: &'a ResourceSource,
     /// `menuBackgroundBlurriness`, the radius of a `box_blur` pass with `Radius` 0.
     pub menu_blur_radius: f32,
     /// What the `Globals` block holds besides the screen size and the blur radius.
     pub globals: Globals,
+    /// What resource packs' Polytone post chains add, when a pack has some.
+    pub extras: Option<&'a Extras>,
+}
+
+/// What resource packs' Polytone post chains add to every chain (#11486, wiki "Shaders"): their
+/// declared targets (`post_targets`), kept between frames, and uniform blocks set every frame.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Extras {
+    pub targets: BTreeMap<String, InternalTarget>,
+    /// Each block's std140 bytes, by its name (`PolyGlobals`, an expression uniform's).
+    pub blocks: BTreeMap<String, Vec<u8>>,
 }
 
 /// `GlobalSettingsUniform.update`'s other values.
@@ -489,7 +504,7 @@ pub struct Globals {
 
 impl Globals {
     /// The std140 block: `ivec3, float, vec3, float, vec2, int, int`.
-    fn bytes(&self, size: [u32; 2], menu_blur_radius: i32) -> [u8; 48] {
+    pub(crate) fn bytes(&self, size: [u32; 2], menu_blur_radius: i32) -> [u8; 48] {
         let mut out = Vec::with_capacity(48);
         for v in self.camera_block_pos {
             out.extend_from_slice(&v.to_le_bytes());
@@ -512,9 +527,10 @@ impl<'a> Request<'a> {
     pub fn none() -> Self {
         Request {
             effects: &[],
-            root: Path::new(""),
+            root: empty_source(),
             menu_blur_radius: 0.0,
             globals: Globals::default(),
+            extras: None,
         }
     }
 }
@@ -530,7 +546,7 @@ pub struct PostEffects {
     chains: HashMap<String, Option<Chain>>,
     /// `GameRenderer.failedPostEffects`.
     failed: HashSet<String>,
-    root: PathBuf,
+    root: ResourceSource,
     /// The frame as the chains see `minecraft:main`.
     work: Option<(wgpu::Texture, wgpu::TextureView)>,
     /// The frame as copied, before it is flipped into `work`.
@@ -539,14 +555,86 @@ pub struct PostEffects {
     blit: Option<Pass>,
     /// The `Globals` block.
     globals: wgpu::Buffer,
+    /// Chains loading on a thread of their own ([`PostEffects::preload`]), for the
+    /// root they load from; `pending` until they arrive.
+    preloading: Option<(ResourceSource, mpsc::Receiver<Preloaded>)>,
+    #[cfg(test)]
+    test_workers: Vec<std::thread::JoinHandle<()>>,
+    pending: HashSet<String>,
+    /// This frame's `Extras::blocks`.
+    extra_blocks: BTreeMap<String, Vec<u8>>,
+    /// The frame's depth with GL's rows, for the passes that read `minecraft:main`'s: the
+    /// pipeline, and the texture at the frame's size.
+    gl_depth: Option<(wgpu::BindGroupLayout, wgpu::RenderPipeline)>,
+    gl_depth_target: Option<(wgpu::Texture, wgpu::TextureView)>,
 }
 
-fn resource_path(root: &Path, id: &str) -> PathBuf {
+#[cfg(test)]
+impl Drop for PostEffects {
+    fn drop(&mut self) {
+        drop(self.preloading.take());
+        let mut panic = None;
+        for worker in self.test_workers.drain(..) {
+            if let Err(error) = worker.join() {
+                panic.get_or_insert(error);
+            }
+        }
+        if !std::thread::panicking()
+            && let Some(error) = panic
+        {
+            std::panic::resume_unwind(error);
+        }
+    }
+}
+
+/// The frame's depth with its rows flipped as the chains' colour is (row 0 at the bottom). Its
+/// values stay: 26.3 keeps reverse-Z depth as Horizon does (the sky is 0), and packs' post
+/// shaders read it so.
+const GL_DEPTH_WGSL: &str = r#"
+@group(0) @binding(0) var depth: texture_depth_2d;
+@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fs(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = textureDimensions(depth);
+    let x = min(u32(at.x), size.x - 1u);
+    let y = size.y - 1u - min(u32(at.y), size.y - 1u);
+    return vec4<f32>(textureLoad(depth, vec2<u32>(x, y), 0), 0.0, 0.0, 1.0);
+}
+"#;
+
+/// A chain [`PostEffects::preload`] loaded, by id.
+type Preloaded = (String, Result<Option<Chain>, String>);
+
+fn empty_source() -> &'static ResourceSource {
+    static EMPTY: std::sync::OnceLock<ResourceSource> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| ResourceSource::indexed(Default::default()))
+}
+
+fn resource_path(id: &str) -> String {
     let (ns, path) = id.split_once(':').unwrap_or(("minecraft", id));
-    root.join("assets")
-        .join(ns)
-        .join("post_effect")
-        .join(format!("{path}.json"))
+    format!("assets/{ns}/post_effect/{path}.json")
+}
+
+fn read_chain(
+    root: &ResourceSource,
+    id: &str,
+    shaders: &crate::spectator_shaders::SpectatorShaders,
+) -> Result<Option<String>, String> {
+    let resource = resource_path(id);
+    match root.read_to_string(&resource) {
+        Ok(text) => Ok(Some(text)),
+        Err(error) => {
+            let entities = shaders.entities_for_chain(id);
+            if entities.is_empty() {
+                return Ok(None);
+            }
+            Err(format!(
+                "Spectator entities {entities:?}, shader {id}, resource {resource}: {error}"
+            ))
+        }
+    }
 }
 
 impl PostEffects {
@@ -612,7 +700,14 @@ impl PostEffects {
             bilinear: make(wgpu::FilterMode::Linear),
             chains: HashMap::new(),
             failed: HashSet::new(),
-            root: PathBuf::new(),
+            preloading: None,
+            #[cfg(test)]
+            test_workers: Vec::new(),
+            pending: HashSet::new(),
+            root: empty_source().clone(),
+            extra_blocks: BTreeMap::new(),
+            gl_depth: None,
+            gl_depth_target: None,
             work: None,
             staging: None,
             blit: None,
@@ -625,13 +720,95 @@ impl PostEffects {
         }
     }
 
-    /// `GameRenderer.reloadPostEffects`-alike: forget chains loaded from another
+    /// `GameRenderer.onResourceManagerReload`-alike: forget chains loaded from another
     /// root, and the failures with them (`shouldResetFailedPostEffects`).
-    fn use_root(&mut self, root: &Path) {
-        if self.root != root {
+    fn use_root(&mut self, root: &ResourceSource) {
+        if !self.root.same_generation(root) {
             self.root = root.to_owned();
             self.chains.clear();
             self.failed.clear();
+            self.preloading = None;
+            self.pending.clear();
+        }
+    }
+
+    /// Loads the `ids` chains (namespaced) not loaded yet and compiles their pipelines for
+    /// `format`, on a thread of their own: `apply` leaves a chain out until it has
+    /// arrived instead of compiling it in the frame that first asks for it.
+    pub fn preload<'a>(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        root: &ResourceSource,
+        ids: impl IntoIterator<Item = &'a str>,
+        format: wgpu::TextureFormat,
+    ) {
+        self.use_root(root);
+        if self.preloading.is_some() {
+            return;
+        }
+        let ids: Vec<String> = ids
+            .into_iter()
+            .filter(|id| !self.chains.contains_key(*id) && !self.failed.contains(*id))
+            .map(normalise)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let (device, queue, root) = (device.clone(), queue.clone(), root.to_owned());
+        let format = format.remove_srgb_suffix();
+        // wgpu validates each pass's module again, and runs its backend, on this thread.
+        let spawned = horizon_shaders::spawn_on_glsl_stack("Post effects", {
+            let ids = ids.clone();
+            move || {
+                for id in ids {
+                    let chain =
+                        Self::load_checked(&root, &device, &queue, &id, &Extras::default(), format);
+                    if tx.send((id, chain)).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        if let Ok(worker) = spawned {
+            #[cfg(test)]
+            self.test_workers.push(worker);
+            #[cfg(not(test))]
+            drop(worker);
+            self.pending.extend(ids);
+            self.preloading = Some((self.root.clone(), rx));
+        }
+    }
+
+    /// Takes the chains `preload` has finished.
+    fn collect_preloaded(&mut self) {
+        let Some((root, rx)) = &self.preloading else {
+            return;
+        };
+        if !root.same_generation(&self.root) {
+            self.preloading = None;
+            self.pending.clear();
+            return;
+        }
+        loop {
+            match rx.try_recv() {
+                Ok((id, loaded)) => {
+                    self.pending.remove(&id);
+                    let loaded = loaded.unwrap_or_else(|e| {
+                        log::warn!("Failed to load post effect {id}: {e}");
+                        self.failed.insert(id.clone());
+                        None
+                    });
+                    self.chains.insert(id, loaded);
+                }
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.preloading = None;
+                    self.pending.clear();
+                    return;
+                }
+            }
         }
     }
 
@@ -677,17 +854,60 @@ impl PostEffects {
             })
     }
 
-    /// `PostChain.load` for the file of `id`: `Ok(None)` when it does not exist.
-    fn load(
-        &self,
+    /// `load`, then the pipelines for `format`, in an error scope of their own: whatever
+    /// the GPU refuses in a pack's chain fails that chain (`failedPostEffects`) instead
+    /// of the frame it was loaded in.
+    fn load_checked(
+        root: &ResourceSource,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         id: &str,
+        extras: &Extras,
+        format: wgpu::TextureFormat,
     ) -> Result<Option<Chain>, String> {
-        let Ok(text) = std::fs::read_to_string(resource_path(&self.root, id)) else {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
+        let mut chain = Self::load(root, device, queue, id, extras);
+        if let Ok(Some(chain)) = &mut chain {
+            for pass in &mut chain.passes {
+                if let Some(translated) = &mut pass.translated {
+                    translated.ensure_pipeline(device, format);
+                }
+            }
+        }
+        match pollster::block_on(scope.pop()) {
+            Some(e) => Err(e.to_string()),
+            None => chain,
+        }
+    }
+
+    /// `PostChain.load` for the file of `id`: `Ok(None)` when it does not exist,
+    /// except registered spectator chains, whose missing resources are diagnosed.
+    fn load(
+        root: &ResourceSource,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: &str,
+        extras: &Extras,
+    ) -> Result<Option<Chain>, String> {
+        let Some(text) = read_chain(root, id, crate::spectator_shaders::table())? else {
             return Ok(None);
         };
-        let config = Config::parse(&text)?;
+        let mut config = Config::parse(&text)?;
+        for (target, t) in &extras.targets {
+            config
+                .targets
+                .entry(target.clone())
+                .or_insert_with(|| t.clone());
+        }
+        // A target the GPU cannot make fails the chain, rather than the frame.
+        let max = device.limits().max_texture_dimension_2d;
+        if let Some((target, _)) = config
+            .targets
+            .iter()
+            .find(|(_, t)| t.width.is_some_and(|w| w > max) || t.height.is_some_and(|h| h > max))
+        {
+            return Err(format!("target {target} is larger than {max} pixels"));
+        }
         // isPostEffectValid / LevelTargetBundle.MAIN_TARGETS: the frame is the one
         // external target Horizon has.
         if let Some(bad) = config.external_targets().into_iter().find(|t| *t != MAIN) {
@@ -711,10 +931,19 @@ impl PostEffects {
         let mut passes = Vec::new();
         for (n, p) in config.passes.iter().enumerate() {
             let output = index(&p.output).ok_or("a target is missing")?;
-            let pass = match self.translated_pass(device, queue, n, p, output, &index, &mut images)
-            {
+            let pass = match Self::translated_pass(
+                root,
+                device,
+                queue,
+                n,
+                p,
+                output,
+                &index,
+                &mut images,
+                extras,
+            ) {
                 Ok(pass) => pass,
-                Err(e) => match self.standin_pass(device, queue, n, p, output, &index) {
+                Err(e) => match Self::standin_pass(device, queue, n, p, output, &index) {
                     Ok(pass) => {
                         log::debug!("post effect {id} pass {n} uses the built-in shaders: {e}");
                         pass
@@ -737,7 +966,7 @@ impl PostEffects {
     /// A pass over the resources' own GLSL (`PostChain.createPass`).
     #[allow(clippy::too_many_arguments)]
     fn translated_pass(
-        &self,
+        root: &ResourceSource,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         n: usize,
@@ -745,8 +974,9 @@ impl PostEffects {
         output: usize,
         index: &dyn Fn(&str) -> Option<usize>,
         images: &mut Vec<(wgpu::Texture, wgpu::TextureView, [u32; 2])>,
+        extras: &Extras,
     ) -> Result<Pass, String> {
-        let program = crate::post_glsl::translate(&self.root, &p.vertex, &p.fragment)?;
+        let program = crate::post_glsl::translate(root, &p.vertex, &p.fragment)?;
         let mut refs = Vec::new();
         for input in &p.inputs {
             let src = match &input.source {
@@ -761,7 +991,7 @@ impl PostEffects {
                     }
                 }
                 Source::Texture { location } => {
-                    images.push(self.image(device, queue, location)?);
+                    images.push(Self::image(root, device, queue, location)?);
                     Src::Image(images.len() - 1)
                 }
             };
@@ -777,6 +1007,15 @@ impl PostEffects {
             let block = match name.as_str() {
                 "SamplerInfo" => Block::Info,
                 "Globals" => Block::Globals,
+                other if !p.uniforms.contains_key(other) && extras.blocks.contains_key(other) => {
+                    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("Post effect pack uniforms"),
+                        size: UNIFORM_BYTES,
+                        usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    Block::Dynamic(other.to_owned(), buffer)
+                }
                 other => {
                     let values = p
                         .uniforms
@@ -859,7 +1098,6 @@ impl PostEffects {
 
     /// A pass over Horizon's WGSL stand-ins for the vanilla post shaders.
     fn standin_pass(
-        &self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         n: usize,
@@ -909,28 +1147,9 @@ impl PostEffects {
         Ok(pass)
     }
 
-    /// `textures/effect/<location>.png` as a texture (`PostChain.createPass`'s `TextureInput`).
-    fn image(
-        &self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        location: &str,
-    ) -> Result<(wgpu::Texture, wgpu::TextureView, [u32; 2]), String> {
-        let (ns, path) = location.split_once(':').unwrap_or(("minecraft", location));
-        let file = self
-            .root
-            .join("assets")
-            .join(ns)
-            .join("textures/effect")
-            .join(format!("{path}.png"));
-        let mut decoder = png::Decoder::new(std::io::BufReader::new(
-            std::fs::File::open(&file).map_err(|e| format!("{}: {e}", file.display()))?,
-        ));
-        // As the other resource-pack images: stb_image never checks chunk CRCs.
-        decoder.ignore_checksums(true);
-        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-        let mut reader = decoder.read_info().map_err(|e| e.to_string())?;
-        let mut data = vec![0; reader.output_buffer_size().ok_or("a huge image")?];
+    /// A post effect image's PNG `bytes` as its frame and RGBA pixels.
+    fn decode_image(bytes: Vec<u8>) -> Result<(png::OutputInfo, Vec<u8>), String> {
+        let (mut reader, mut data) = crate::hud::read_png(bytes)?;
         let info = reader.next_frame(&mut data).map_err(|e| e.to_string())?;
         let rgba: Vec<u8> = match info.color_type {
             png::ColorType::Rgba => data[..info.buffer_size()].to_vec(),
@@ -952,6 +1171,27 @@ impl PostEffects {
                 .collect(),
             png::ColorType::Indexed => return Err("an indexed image".into()),
         };
+        Ok((info, rgba))
+    }
+
+    /// `textures/effect/<location>.png` as a texture (`PostChain.createPass`'s `TextureInput`).
+    fn image(
+        root: &ResourceSource,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        location: &str,
+    ) -> Result<(wgpu::Texture, wgpu::TextureView, [u32; 2]), String> {
+        let (ns, path) = location.split_once(':').unwrap_or(("minecraft", location));
+        let file = format!("assets/{ns}/textures/effect/{path}.png");
+        let bytes = root.read(&file).map_err(|e| format!("{file}: {e}"))?;
+        let (info, rgba) = Self::decode_image(bytes)?;
+        let max = device.limits().max_texture_dimension_2d;
+        if info.width == 0 || info.height == 0 || info.width > max || info.height > max {
+            return Err(format!(
+                "{file}: {}x{} is not a size the GPU can make",
+                info.width, info.height
+            ));
+        }
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("Post effect image"),
             size: wgpu::Extent3d {
@@ -1029,21 +1269,28 @@ impl PostEffects {
         mut timing: Option<&mut crate::gfx::pack_timing::PassTiming>,
     ) -> bool {
         self.use_root(req.root);
+        self.collect_preloaded();
+        self.extra_blocks = req.extras.map(|e| e.blocks.clone()).unwrap_or_default();
+        let format = frame.format().remove_srgb_suffix();
         let mut applied = Vec::new();
         for effect in req.effects {
             let id = normalise(effect);
-            if self.failed.contains(&id) || applied.contains(&id) {
+            // A chain still compiling on `preload`'s thread waits for it.
+            if self.failed.contains(&id) || applied.contains(&id) || self.pending.contains(&id) {
                 continue;
             }
             if !self.chains.contains_key(&id) {
-                let loaded = match self.load(device, queue, &id) {
-                    Ok(chain) => chain,
-                    Err(e) => {
-                        log::warn!("Failed to load post effect {id}: {e}");
-                        self.failed.insert(id.clone());
-                        None
-                    }
-                };
+                let empty = Extras::default();
+                let extras = req.extras.unwrap_or(&empty);
+                let loaded =
+                    match Self::load_checked(&self.root, device, queue, &id, extras, format) {
+                        Ok(chain) => chain,
+                        Err(e) => {
+                            log::warn!("Failed to load post effect {id}: {e}");
+                            self.failed.insert(id.clone());
+                            None
+                        }
+                    };
                 self.chains.insert(id.clone(), loaded);
             }
             if matches!(self.chains.get(&id), Some(Some(_))) {
@@ -1053,7 +1300,6 @@ impl PostEffects {
         if applied.is_empty() {
             return false;
         }
-        let format = frame.format().remove_srgb_suffix();
         if self.work.as_ref().is_none_or(|(t, _)| {
             t.size().width != size[0] || t.size().height != size[1] || t.format() != format
         }) {
@@ -1105,6 +1351,11 @@ impl PostEffects {
             timing.as_deref_mut(),
         );
         self.staging = Some(staging);
+        if let Some(view) = depth {
+            self.gl_depth(device, encoder, view, size);
+        }
+        let gl_depth = self.gl_depth_target.take();
+        let depth = depth.and(gl_depth.as_ref().map(|(_, v)| v));
         for id in &applied {
             let mut chain = self.chains.remove(id).flatten().expect("loaded above");
             self.run_chain(
@@ -1135,7 +1386,115 @@ impl PostEffects {
         );
         self.blit = Some(blit);
         self.work = Some(work);
+        self.gl_depth_target = gl_depth;
         true
+    }
+
+    /// Copies `depth` (the frame's) into `gl_depth_target` with GL's rows, at `size`.
+    fn gl_depth(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth: &wgpu::TextureView,
+        size: [u32; 2],
+    ) {
+        let (layout, pipeline) = self.gl_depth.get_or_insert_with(|| {
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("Post effect GL depth"),
+                source: wgpu::ShaderSource::Wgsl(GL_DEPTH_WGSL.into()),
+            });
+            let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Post effect GL depth"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                }],
+            });
+            let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("Post effect GL depth"),
+                bind_group_layouts: &[Some(&layout)],
+                immediate_size: 0,
+            });
+            let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("Post effect GL depth"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(wgpu::TextureFormat::R32Float.into())],
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+            (layout, pipeline)
+        });
+        if self
+            .gl_depth_target
+            .as_ref()
+            .is_none_or(|(t, _)| t.size().width != size[0] || t.size().height != size[1])
+        {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("Post effect GL depth"),
+                size: wgpu::Extent3d {
+                    width: size[0],
+                    height: size[1],
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R32Float,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING
+                    | wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            });
+            let view = texture.create_view(&Default::default());
+            self.gl_depth_target = Some((texture, view));
+        }
+        let (_, target) = self.gl_depth_target.as_ref().expect("made above");
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Post effect GL depth"),
+            layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(depth),
+            }],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Post effect GL depth"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1336,6 +1695,13 @@ impl PostEffects {
                 Block::Info => &pass.info,
                 Block::Globals => &self.globals,
                 Block::Custom(buffer) => buffer,
+                Block::Dynamic(name, buffer) => {
+                    if let Some(bytes) = self.extra_blocks.get(name) {
+                        let n = bytes.len().min(UNIFORM_BYTES as usize) & !3;
+                        queue.write_buffer(buffer, 0, &bytes[..n]);
+                    }
+                    buffer
+                }
             };
             entries.push(wgpu::BindGroupEntry {
                 binding: *binding,
@@ -1506,6 +1872,7 @@ impl Pass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::{Path, PathBuf};
 
     const INVERT_THEN_BLIT: &str = r#"{
         "targets": { "swap": {} },
@@ -1574,6 +1941,8 @@ mod tests {
         // 0x81FF0000: alpha 129, red 255.
         assert_eq!(t.clear, [1.0, 0.0, 0.0, 129.0 / 255.0]);
         assert!(Config::parse(r#"{"targets":{"a":{"width":0}}}"#).is_err());
+        // Past an int: refused, not wrapped round to 0.
+        assert!(Config::parse(r#"{"targets":{"a":{"width":4294967296}}}"#).is_err());
     }
 
     #[test]
@@ -1659,9 +2028,33 @@ mod tests {
     }
 
     fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        device_where(|_| true)
+    }
+
+    /// A device for a chain that reads the frame's depth. On GL the depth is copied into an
+    /// `R32Float` target first, which an adapter without `EXT_color_buffer_float` (Mesa's llvmpipe)
+    /// cannot render to: skip there, as the other GPU tests skip a missing capability.
+    fn depth_device() -> Option<(wgpu::Device, wgpu::Queue)> {
+        device_where(|adapter| {
+            crate::gfx::test_gpu::supports_texture_usage(
+                adapter,
+                wgpu::TextureFormat::R32Float,
+                wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            )
+        })
+    }
+
+    fn device_where(
+        supported: impl Fn(&wgpu::Adapter) -> bool,
+    ) -> Option<(wgpu::Device, wgpu::Queue)> {
         let instance = crate::gfx::test_gpu::instance();
         let adapter = pollster::block_on(instance.request_adapter(&Default::default())).ok()?;
-        pollster::block_on(adapter.request_device(&Default::default())).ok()
+        if !supported(&adapter) {
+            return None;
+        }
+        let pair = pollster::block_on(adapter.request_device(&Default::default())).ok()?;
+        eprintln!("post-effect GPU: {:?}", adapter.get_info());
+        Some(pair)
     }
 
     fn scratch(name: &str, json: &str) -> PathBuf {
@@ -1677,7 +2070,7 @@ mod tests {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         effects: &mut PostEffects,
-        root: &Path,
+        root: &ResourceSource,
         names: &[String],
     ) -> (bool, [u8; 4]) {
         let frame = device.create_texture(&wgpu::TextureDescriptor {
@@ -1729,6 +2122,7 @@ mod tests {
                 root,
                 menu_blur_radius: 5.0,
                 globals: Globals::default(),
+                extras: None,
             },
             None,
         );
@@ -1747,13 +2141,15 @@ mod tests {
     /// `swap`, then a blit modulated by (1, 0, 0.5, 1) back onto the frame.
     #[test]
     fn a_chain_draws_onto_the_frame() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };
         let root = scratch("invert_then_blit", INVERT_THEN_BLIT);
+        let source = ResourceSource::directory(root.clone());
         let mut effects = PostEffects::new(&device);
         let names = ["minecraft:invert_then_blit".to_owned()];
-        let (ran, px) = run(&device, &queue, &mut effects, &root, &names);
+        let (ran, px) = run(&device, &queue, &mut effects, &source, &names);
         assert!(ran);
         // (0.8, 0.6, 0.4) * (1, 0, 0.5): 204, 0, 51.
         let near = |a: u8, b: u8| a.abs_diff(b) <= 2;
@@ -1762,14 +2158,14 @@ mod tests {
             "{px:?}"
         );
         // A second frame is the same (the chain and its targets are reused).
-        let (_, again) = run(&device, &queue, &mut effects, &root, &names);
+        let (_, again) = run(&device, &queue, &mut effects, &source, &names);
         assert_eq!(again, px);
         // Missing chains and a chain that does not load change nothing.
         let (ran, px) = run(
             &device,
             &queue,
             &mut effects,
-            &root,
+            &source,
             &["minecraft:nothing".to_owned()],
         );
         assert!(!ran);
@@ -1782,6 +2178,7 @@ mod tests {
 
     #[test]
     fn a_chain_naming_an_unknown_shader_fails_once() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };
@@ -1790,9 +2187,10 @@ mod tests {
             r#"{"passes":[{"vertex_shader":"minecraft:core/screenquad","fragment_shader":"minecraft:post/nope",
                 "inputs":[{"sampler_name":"In","target":"minecraft:main"}],"output":"minecraft:main"}]}"#,
         );
+        let source = ResourceSource::directory(root.clone());
         let mut effects = PostEffects::new(&device);
         let names = ["minecraft:unknown".to_owned()];
-        assert!(!run(&device, &queue, &mut effects, &root, &names).0);
+        assert!(!run(&device, &queue, &mut effects, &source, &names).0);
         assert!(effects.failed.contains("minecraft:unknown"));
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -1805,7 +2203,7 @@ mod tests {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         effects: &mut PostEffects,
-        root: &Path,
+        root: &ResourceSource,
         names: &[String],
     ) -> [[u8; 4]; 2] {
         let frame = device.create_texture(&wgpu::TextureDescriptor {
@@ -1860,6 +2258,7 @@ mod tests {
                 root,
                 menu_blur_radius: 0.0,
                 globals: Globals::default(),
+                extras: None,
             },
             None,
         ));
@@ -1881,6 +2280,7 @@ mod tests {
     /// Frame orientation survives a chain through an intermediate target.
     #[test]
     fn a_chain_keeps_the_frame_upright() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };
@@ -1894,12 +2294,13 @@ mod tests {
              "inputs":[{"sampler_name":"In","target":"swap"}],"output":"minecraft:main",
              "uniforms":{"BlitConfig":[{"name":"ColorModulate","type":"vec4","value":[1.0,1.0,1.0,1.0]}]}}]}"#,
         );
+        let source = ResourceSource::directory(root.clone());
         let mut effects = PostEffects::new(&device);
         let [top, bottom] = run_halves(
             &device,
             &queue,
             &mut effects,
-            &root,
+            &source,
             &["minecraft:upright".to_owned()],
         );
         assert_eq!(top, [255, 0, 0, 255]);
@@ -1911,7 +2312,8 @@ mod tests {
     /// `textures/effect` image: nothing here is one of vanilla's shaders.
     #[test]
     fn a_chain_runs_its_own_glsl() {
-        let Some((device, queue)) = device() else {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = depth_device() else {
             return;
         };
         let root = scratch(
@@ -1930,6 +2332,121 @@ mod tests {
              "output":"minecraft:main",
              "uniforms":{"MineConfig":[{"name":"Scale","type":"float","value":1.0}]}}]}"#,
         );
+        let source = ResourceSource::directory(root.clone());
+        own_glsl(&root);
+        let mut effects = PostEffects::new(&device);
+        let [top, bottom] = run_halves(
+            &device,
+            &queue,
+            &mut effects,
+            &source,
+            &["minecraft:custom".to_owned()],
+        );
+        // Red (1, 0, 0) * the image (0.5, 1, 1) * 0.5 * depth 1, then again * 1: 0.125.
+        let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
+        assert!(near(top[0], 32) && top[1] == 0 && top[3] == 255, "{top:?}");
+        // Green stays below it: 0.5 * 1 * 1.
+        assert!(bottom[0] == 0 && near(bottom[1], 128), "{bottom:?}");
+        assert!(effects.failed.is_empty());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The frame's depth reaches a pass as 26.3 keeps it, reverse-Z (the sky 0, a near pixel
+    /// close to 1), not as GL's window depth.
+    #[test]
+    fn a_pass_reads_the_frame_depth_as_it_is() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = depth_device() else {
+            return;
+        };
+        let root = scratch(
+            "depth",
+            r#"{"passes":[{"vertex_shader":"minecraft:core/quad","fragment_shader":"minecraft:post/depth",
+             "inputs":[{"sampler_name":"Depth","target":"minecraft:main","use_depth_buffer":true}],
+             "output":"minecraft:main"}]}"#,
+        );
+        own_glsl(&root);
+        std::fs::write(
+            root.join("assets/minecraft/shaders/post/depth.fsh"),
+            "#version 330\nuniform sampler2D DepthSampler;\nlayout(location = 0) in vec2 texCoord;\n\
+             layout(location = 0) out vec4 fragColor;\n\
+             void main() { fragColor = vec4(texture(DepthSampler, texCoord).r, 0.0, 0.0, 1.0); }\n",
+        )
+        .unwrap();
+        let size = wgpu::Extent3d {
+            width: 8,
+            height: 4,
+            depth_or_array_layers: 1,
+        };
+        let texture = |format, usage| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage,
+                view_formats: &[],
+            })
+        };
+        let frame = texture(
+            wgpu::TextureFormat::Rgba8Unorm,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        );
+        let depth = texture(
+            wgpu::TextureFormat::Depth32Float,
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        );
+        let (view, depth_view) = (
+            frame.create_view(&Default::default()),
+            depth.create_view(&Default::default()),
+        );
+        let mut encoder = device.create_command_encoder(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[],
+            depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                view: &depth_view,
+                depth_ops: Some(wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(0.25),
+                    store: wgpu::StoreOp::Store,
+                }),
+                stencil_ops: None,
+            }),
+            ..Default::default()
+        });
+        let mut effects = PostEffects::new(&device);
+        let ran = effects.apply(
+            &device,
+            &queue,
+            &mut encoder,
+            &frame,
+            &view,
+            [8, 4],
+            Some(&depth_view),
+            &Request {
+                effects: &["minecraft:depth".to_owned()],
+                root: &horizon_assets::resource_source::ResourceSource::directory(root.clone()),
+                menu_blur_radius: 0.0,
+                globals: Globals::default(),
+                extras: None,
+            },
+            None,
+        );
+        let buffer = crate::gfx::copy_frame(&device, &mut encoder, &frame, [8, 4]);
+        queue.submit([encoder.finish()]);
+        buffer.map_async(wgpu::MapMode::Read, .., |r| r.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let red = buffer.get_mapped_range(..).unwrap()[0];
+        assert!(ran);
+        // 0.25 of 255, not 0.75.
+        assert!(red.abs_diff(64) <= 1, "{red}");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// `core/quad.vsh`, `post/mine.fsh` and the `tint` image of `a_chain_runs_its_own_glsl`.
+    fn own_glsl(root: &Path) {
         let shaders = root.join("assets/minecraft/shaders");
         std::fs::create_dir_all(shaders.join("core")).unwrap();
         std::fs::create_dir_all(shaders.join("post")).unwrap();
@@ -1960,20 +2477,81 @@ mod tests {
             writer.write_image_data(&[128, 255, 255, 255]).unwrap();
         }
         std::fs::write(effect.join("tint.png"), png_bytes).unwrap();
+    }
+
+    /// A chain `preload` loaded arrives with its pipelines compiled on the loading
+    /// thread, and runs as one loaded in its frame does.
+    #[test]
+    fn a_preloaded_archive_chain_arrives_compiled() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, queue)) = depth_device() else {
+            return;
+        };
+        let root = scratch(
+            "preloaded",
+            r#"{"targets":{"half":{"width":4,"height":2}},"passes":[
+            {"vertex_shader":"minecraft:core/quad","fragment_shader":"minecraft:post/mine",
+             "inputs":[{"sampler_name":"In","target":"minecraft:main","bilinear":true},
+                       {"sampler_name":"Depth","target":"minecraft:main","use_depth_buffer":true},
+                       {"sampler_name":"Tint","location":"tint","width":1,"height":1}],
+             "output":"half",
+             "uniforms":{"MineConfig":[{"name":"Scale","type":"float","value":0.5}]}},
+            {"vertex_shader":"minecraft:core/quad","fragment_shader":"minecraft:post/mine",
+             "inputs":[{"sampler_name":"In","target":"half"},
+                       {"sampler_name":"Depth","target":"half","use_depth_buffer":true},
+                       {"sampler_name":"Tint","location":"tint","width":1,"height":1}],
+             "output":"minecraft:main",
+             "uniforms":{"MineConfig":[{"name":"Scale","type":"float","value":1.0}]}}]}"#,
+        );
+        let source = ResourceSource::directory(root.clone());
+        own_glsl(&root);
+        use std::io::Write;
+        let jar = root.join("selected.jar");
+        let mut writer = zip::ZipWriter::new(std::fs::File::create(&jar).unwrap());
+        for name in source.list("assets/") {
+            writer
+                .start_file(&name, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            writer.write_all(&source.read(&name).unwrap()).unwrap();
+        }
+        writer.finish().unwrap();
+        let source = ResourceSource::archive(&jar).unwrap();
+        std::fs::remove_dir_all(root.join("assets")).unwrap();
         let mut effects = PostEffects::new(&device);
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        effects.preload(&device, &queue, &source, ["minecraft:preloaded"], format);
+        assert!(effects.pending.contains("minecraft:preloaded"));
+        let started = std::time::Instant::now();
+        while !effects.pending.is_empty() {
+            assert!(started.elapsed().as_secs() < 60, "the chain never arrived");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            effects.collect_preloaded();
+        }
+        let chain = effects.chains["minecraft:preloaded"]
+            .as_ref()
+            .expect("loaded");
+        assert!(chain.passes.iter().all(|pass| {
+            pass.translated
+                .as_ref()
+                .is_some_and(|t| t.pipelines.contains_key(&format))
+        }));
         let [top, bottom] = run_halves(
             &device,
             &queue,
             &mut effects,
-            &root,
-            &["minecraft:custom".to_owned()],
+            &source,
+            &["minecraft:preloaded".to_owned()],
         );
-        // Red (1, 0, 0) * the image (0.5, 1, 1) * 0.5 * depth 1, then again * 1: 0.125.
         let near = |a: u8, b: u8| a.abs_diff(b) <= 3;
         assert!(near(top[0], 32) && top[1] == 0 && top[3] == 255, "{top:?}");
-        // Green stays below it: 0.5 * 1 * 1.
         assert!(bottom[0] == 0 && near(bottom[1], 128), "{bottom:?}");
-        assert!(effects.failed.is_empty());
+        effects.use_root(&source.clone());
+        assert!(effects.chains.contains_key("minecraft:preloaded"));
+        // Reopening the same pack creates a new generation, even at the same path.
+        effects.use_root(&ResourceSource::archive(&jar).unwrap());
+        assert!(effects.chains.is_empty());
+        assert!(effects.pending.is_empty());
+        assert!(!root.join("assets").exists());
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1981,10 +2559,12 @@ mod tests {
     /// without the prepared resources).
     #[test]
     fn vanilla_chains_run() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")
             .exists()
@@ -1997,7 +2577,7 @@ mod tests {
                 &device,
                 &queue,
                 &mut effects,
-                &root,
+                &source,
                 &[format!("minecraft:{name}")],
             );
             assert!(effects.failed.is_empty(), "{name}");
@@ -2014,30 +2594,85 @@ mod tests {
 
     #[test]
     fn vanilla_chains_load() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue)) = device() else {
             return;
         };
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../.local/horizon-client/26.3");
+        let source = ResourceSource::directory(root.clone());
         if !root
             .join("assets/minecraft/post_effect/invert.json")
             .exists()
         {
             return;
         }
-        let mut effects = PostEffects::new(&device);
-        effects.use_root(&root);
         for name in ["blur", "creeper", "invert", "spider"] {
             let id = format!("minecraft:{name}");
             assert!(
-                effects.load(&device, &queue, &id).unwrap().is_some(),
+                PostEffects::load(&source, &device, &queue, &id, &Extras::default())
+                    .unwrap()
+                    .is_some(),
                 "{id}"
             );
         }
         // entity_outline needs targets and shaders the world pass has of its own.
         assert!(
-            effects
-                .load(&device, &queue, "minecraft:entity_outline")
-                .is_err()
+            PostEffects::load(
+                &source,
+                &device,
+                &queue,
+                "minecraft:entity_outline",
+                &Extras::default()
+            )
+            .is_err()
         );
+    }
+}
+
+#[cfg(test)]
+mod effect_image_size_tests {
+    /// A post effect image whose header claims more pixels than a full atlas fails the chain as
+    /// an undecodable one does, before memory for its pixels is reserved.
+    #[test]
+    fn an_effect_image_claiming_a_huge_size_is_refused() {
+        let png = crate::hud::claimed_size_png(16_385, 16_384);
+        let error = super::PostEffects::decode_image(png).unwrap_err();
+        assert!(error.contains("16385x16384 PNG is larger"), "{error}");
+    }
+
+    #[test]
+    fn an_effect_image_still_decodes() {
+        let (info, rgba) = super::PostEffects::decode_image(crate::hud::grey_png(4, 2)).unwrap();
+        assert_eq!((info.width, info.height), (4, 2));
+        assert_eq!(rgba, [128, 128, 128, 255].repeat(8));
+    }
+}
+
+#[cfg(test)]
+mod missing_resource_test {
+    #[test]
+    fn an_unregistered_missing_chain_stays_optional() {
+        let source = super::ResourceSource::indexed(Default::default());
+        let shaders = crate::spectator_shaders::SpectatorShaders::default();
+        assert_eq!(
+            super::read_chain(&source, "example:optional", &shaders),
+            Ok(None)
+        );
+        assert!(super::read_chain(&source, "minecraft:creeper", &shaders).is_err());
+    }
+
+    #[test]
+    fn missing_registered_resource_is_diagnosed() {
+        let source = super::ResourceSource::indexed(Default::default());
+        let shaders =
+            crate::spectator_shaders::SpectatorShaders::new(vec![mod_api::EntitySpectatorShader {
+                entity: "minecraft:cow".into(),
+                shader: "example:cow_vison".into(),
+            }]);
+        let error = super::read_chain(&source, shaders.chain("minecraft:cow").unwrap(), &shaders)
+            .unwrap_err();
+        assert!(error.contains("minecraft:cow"));
+        assert!(error.contains("example:cow_vison"));
+        assert!(error.contains("assets/example/post_effect/cow_vison.json"));
     }
 }

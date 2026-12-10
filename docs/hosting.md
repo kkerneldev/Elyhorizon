@@ -3,14 +3,14 @@
 `horizon-server` hosts a Minecraft Java Edition 26.3 server with Horizon's own game as the engine: one native
 program, no Java, one settings file, a command line, and a web panel. Vanilla 26.3 clients and Horizon clients
 can join it. This page covers what works on `main` today and says plainly what doesn't yet. The design and the
-plan are in [docs/server.md](https://github.com/horizon-rust/horizon/blob/main/docs/server.md).
+plan are in [server.md](server.md).
 
 ## Before you start
 
 - **Online mode checks accounts** (release v2026.10.17.07 and newer). With `online_mode = true`, the
   default, every player joins with their own account, as on a vanilla server: vanilla players signed in with
   the official Minecraft launcher, Horizon players with the Microsoft account they signed in with in Horizon's
-  launcher ([docs/microsoft-account.md](https://github.com/horizon-rust/horizon/blob/main/docs/microsoft-account.md)).
+  launcher ([microsoft-account.md](microsoft-account.md)).
 - **Names you add are accounts** (release v2026.10.17.14 and newer). `init --player`, `horizon-server
   whitelist add` and `op`, and the console's `whitelist add`, `op` and `ban` look a name up the way vanilla
   does: players already seen (kept in `usercache.json`), then Mojang's profile service. In online mode a name
@@ -20,7 +20,7 @@ plan are in [docs/server.md](https://github.com/horizon-rust/horizon/blob/main/d
   takes the account's UUID when someone owns that name, as vanilla does, and that player is then refused.
 - **An offline server** (`online_mode = false`) never checks accounts: anyone who reaches it can join under
   any name. Keep it on your LAN or a tailnet (Tailscale, ZeroTier), or share it only with friends you trust.
-  A Horizon player under an offline name can join only such a server.
+  A Horizon game started without a session (no network at Play) can join only such a server.
 - **Secure chat** works as on vanilla's server: in online mode, vanilla clients and Horizon's (Nightly
   2026-11-01 and newer) sign their chat, and with `enforce-secure-profile=true` (the default) unsigned chat is
   refused. On an offline server, or for a player without a chat session, chat stays unsigned and shows as not
@@ -40,20 +40,23 @@ plan are in [docs/server.md](https://github.com/horizon-rust/horizon/blob/main/d
 
 ## 1. Install
 
-Linux (x86-64) and macOS (Apple Silicon; Intel from the next Nightly):
+Linux (x86-64) and macOS (Apple Silicon or Intel):
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.sh | sh
+curl -fsSL https://dl.playhorizon.dev/install/install.sh | sh
 ```
 
-Windows (x64), in PowerShell:
+Windows (x64 or ARM64), in PowerShell:
 
 ```powershell
-irm https://raw.githubusercontent.com/horizon-rust/horizon/main/packaging/server/install.ps1 | iex
+irm https://dl.playhorizon.dev/install/install.ps1 | iex
 ```
 
-The script downloads the current Horizon Nightly for your computer from GitHub (the only build Horizon ships;
-`--version` picks another), checks it against the SHA-256 GitHub publishes, and never asks for sudo or administrator rights. It installs:
+The script picks the machine's x64 or ARM64 archive, including when PowerShell runs under x64 emulation. It installs
+the newest Horizon Nightly that Horizon's signed releases list offers (`--version` picks another listed build),
+downloaded from dl.playhorizon.dev and checked against the SHA-256 the list pins. It needs OpenSSL 3 to check the
+list's signature (on Windows, Git for Windows includes it; on macOS, `brew install openssl@3`) and installs nothing
+without it. It never asks for sudo or administrator rights. It installs:
 
 - the release in `~/.local/share/horizon/releases/<version>` (Windows: `%LOCALAPPDATA%\Horizon`), with
   `current` pointing at the one in use;
@@ -61,8 +64,11 @@ The script downloads the current Horizon Nightly for your computer from GitHub (
 - a `game-files` folder for the files you prepare, kept across updates.
 
 Options: `--version vX.Y.Z`, `--dir FOLDER`, `--bin FOLDER` (Windows: `-Version`, `-Dir`). Other systems,
-such as Linux on ARM, build from source: `cargo build --release -p horizon-client --bin horizon-client -p
+such as Linux on ARM, build from source: `cargo build --release -p horizon-game --bin horizon-client -p
 horizon-server` and keep both programs in one folder.
+
+On Nix and NixOS, the repository's flake builds `horizon-server` from source and has a
+`services.horizon-server` module: [nix.md](nix.md).
 
 The Horizon launcher also installs releases. Every release folder holds `horizon-server`, so you can run it
 from there too.
@@ -81,7 +87,8 @@ Add `--minecraft-dir PATH` if your launcher keeps the game elsewhere. The prepar
 `game-files`, which updates keep.
 
 **On a headless machine** (a VPS, a home server), prepare on your own computer instead, with the launcher or
-`horizon-prepare`, and copy the prepared `26.3` folder to the server: into
+`horizon-prepare`, and copy the prepared `26.3` folder to the server with `horizon-server import-resources DIR` (it checks the
+folder and its version first), or by hand: into
 `~/.local/share/horizon/game-files/horizon-client/26.3`, or into `resources/` in the server folder, or anywhere
 `[engine] resources` in `server.toml` names. A folder copied this way needs release v2026.10.17.07 or
 newer: older ones don't keep `registries.json` and `commands.json` with the prepared files, and the
@@ -112,7 +119,10 @@ horizon-server init --eula --world survival --seed 12345 --port 25565 --whitelis
 
 `--no-whitelist` turns the whitelist off, and `--offline` turns online mode off (see "Before you start").
 The players you add are looked up as Minecraft accounts in online mode, and get offline UUIDs on an offline
-server, as vanilla does.
+server, as vanilla does. A lookup Mojang's services don't answer (they rate-limit busy addresses, often a host's,
+with HTTP 429) is tried three times, 750 ms apart, as vanilla's bulk lookup does; if it still fails, `init` says
+so ("Couldn't look up Alex: Mojang's services are rate-limiting this address...") rather than that the player
+doesn't exist. The same goes for `op`, `whitelist add` and `ban` while the server is stopped.
 
 Start the server in the foreground, with the console on your terminal (Ctrl-C stops it cleanly):
 
@@ -142,6 +152,11 @@ command takes `--dir FOLDER` to work on a server folder from elsewhere.
 You edit one file. The server writes vanilla's `server.properties` from it before every start, so the game
 reads exactly what a vanilla server reads, and a vanilla server folder works as it is.
 
+Unlike vanilla's `Settings.loadFromFile`, the dedicated game treats `server.properties` as empty only
+when it is missing. If the file cannot be read for another reason, the game stops startup (including
+`--initSettings`) or skips saving a runtime setting instead of replacing the file with defaults. The
+error names the path so you can check the file and its permissions.
+
 ```toml
 [server]
 motd = "A Minecraft Server"
@@ -154,7 +169,12 @@ enforce_whitelist = false
 view_distance = 10
 simulation_distance = 10
 max_view_distance = 0        # past view_distance, saved chunks only, up to this (0: off)
+max_viewed_loaded_chunks = 2048             # see "Other levels a mod shows a player" below
+max_viewed_ticking_chunks = 441
+max_viewed_loaded_chunks_per_level = 16384
+max_viewed_ticking_chunks_per_level = 3528
 admin_feedback_to_ops = true # operators see each other's commands ([name: ...]); false: only the log
+accept_older_clients = false # true: 26.2 clients join too (see below; work in progress)
 
 [world]
 name = "world"
@@ -162,6 +182,9 @@ seed = ""                    # empty: a random seed on the first start
 game_mode = "survival"
 difficulty = "easy"
 hardcore = false
+level_type = "minecraft:normal"  # a new world's preset: minecraft:flat, large_biomes, amplified, single_biome_surface
+generator_settings = "{}"    # a JSON object; minecraft:flat reads its layers and biome from it
+generate_structures = true
 
 # Any other server.properties key, spelled as vanilla spells it:
 [properties]
@@ -174,10 +197,14 @@ path = ""                    # the game program; empty: the one beside horizon-s
 resources = ""               # the prepared game files; empty: resources/ here, else the usual places
 restart_on_crash = true
 low_memory = false           # true: less memory, slightly slower ticks (see below)
+parallel_tick = false        # true: the tick shares its work among helper threads (see below)
 
 [backups]
 every = "6h"                 # 30m, 6h, 1d...; "0" turns automatic backups off
 keep = 12                    # automatic backups kept; backups made by hand are never deleted
+
+[updates]
+keep = 1                     # other releases kept by updates, besides the one in use and the one rollback goes to
 
 [panel]
 bind = "127.0.0.1:8130"      # this computer only, or a tailnet address (100.x); "" turns it off
@@ -201,10 +228,22 @@ the other operators read `[name: ...]` in gray, and the console logs it. Players
 either way. `false` keeps it to the console's log (`logs/latest.log`): nobody in game sees an operator's commands,
 while each operator still reads their own command's answer.
 
+### Older clients: `accept_older_clients`
+
+Off by default, a Horizon setting with no vanilla equivalent: a vanilla server, and Horizon's, turn away a client of
+any other release. With `accept_older_clients = true` a 26.2 client may join too. Horizon renumbers its packets and
+the blocks, items, entities, particles and sounds in them both ways, with no proxy in between; what 26.3 added and
+26.2 lacks is shown as the nearest thing 26.2 has (a poplar log as a birch log, a wool slab as a stone slab), and
+what has no such thing (a cushion) isn't shown. The server list shows the server as joinable for 26.2.
+
+This is work in progress (#10404): the packets whose layout changed between 26.2 and 26.3 aren't translated yet,
+so for now a 26.2 player gets through the login and is then told that 26.2 can't be translated yet, before the
+server sends anything it would misread. 26.3 clients are served exactly as before, whatever the setting.
+
 ### Seeing further: `max_view_distance`
 
 Off by default (0), a Horizon setting with no vanilla equivalent. Past `view_distance`, up to
-`max_view_distance` (at most 32), each player is also sent the chunks the world has already saved, as far
+`max_view_distance` (no upper bound: the server owner decides), each player is also sent the chunks the world has already saved, as far
 as their own render distance goes. Those chunks are only read and sent: the server never generates them,
 keeps them loaded or ticks them, so what lies out there stands still (no mobs, no growing crops, no
 redstone) until a player comes within `view_distance`. A chunk the world hasn't saved yet stays empty on
@@ -214,9 +253,43 @@ the player's screen. To fill the ring, generate the world ahead of the players w
 
 The far ring goes after everything else: its chunks wait behind the ones inside `view_distance`, are paced
 by how fast each player's game takes them, and aren't read while the world's saves are behind. When the
-average tick goes over 40 ms, the ring pulls in by two chunks a second, never inside `view_distance`; after
-30 s of ticks under 25 ms, it grows back by one chunk every 5 s. What it sent is kept in memory for 5
+average tick goes over 50 ms, the ring pulls in by two chunks a second, never inside `view_distance`; after
+30 s of ticks under 45 ms, it grows back by one chunk every 5 s. What it sent is kept in memory for 5
 minutes (96 MB at most), so a player walking back isn't sent the save again.
+
+### Other levels a mod shows a player: `max_viewed_*`
+
+A server mod (a portal mod, for example) can ask for areas of chunks in other levels for one player
+(`PlayerRef::set_chunk_areas`). The server keeps them loaded and sends them to a Horizon client that can
+keep other levels; a vanilla client is sent nothing. An area either only keeps its chunks loaded (nothing
+ticks there because of it) or ticks them as a player standing there would. An area counts as no player:
+no mobs spawn around it, it doesn't count for sleeping, raids or spawners. Terrain generated for it is
+saved like any other.
+
+The four caps limit what mods can ask for, counted per level:
+
+| Setting | Default | Range | What it counts |
+|---|---|---|---|
+| `max_viewed_loaded_chunks` | 2048 | 0 to 65536 | Chunks kept loaded for one player in one level, the loading ring around each area included. A client keeps at most 4489 columns of a viewed level: a higher value is lowered to 4489 at startup, with a warning in the log. A client of an older Horizon (before revision 4 of viewed levels) gets at most 2048 |
+| `max_viewed_ticking_chunks` | 441 | 0 to 65536 | Of them, the ticking ones: 441 is one player's simulation area at distance 10 |
+| `max_viewed_loaded_chunks_per_level` | 16384 | 0 to 1048576 | Loaded chunks of every player together in one level |
+| `max_viewed_ticking_chunks_per_level` | 3528 | 0 to 1048576 | Ticking chunks of every player together in one level |
+
+0 refuses every area of that kind. A request over a cap is refused whole, and the mod is told which cap and
+its value. Areas end when the player leaves.
+
+### Levels a mod opens: `horizon-max-runtime-levels`
+
+A mod can open levels of its own while the server runs ([runtime levels](modding/src/how-to/world/runtime-levels.md)).
+The server keeps at most 64 of them open at once, for all mods together; the 65th request is refused
+with `CapReached`. Set another number under `[properties]` in `server.toml`:
+
+```toml
+[properties]
+horizon-max-runtime-levels = 128
+```
+
+A level frees its place when its mod unloads or deletes it (a delete also removes its folder from `dimensions/`). After 300 ticks with nobody in it, it leaves memory, as any level does, but keeps its place: it opens again when someone enters it.
 
 Already have a vanilla server? Run `horizon-server init` in its folder, or `horizon-server import
 server.properties` to write `server.toml` from it. The world, `ops.json`, `whitelist.json` and the ban lists
@@ -226,7 +299,7 @@ keep vanilla's names and formats, so going back to vanilla works too.
 
 A native-mods build exports a standalone engine
 (`horizon-launcher native-build FOLDER --server-output DIR --version TAG --trust-native-code`;
-see [Native mods](native-mods.md#standalone-server-export)). Point the server at it:
+see [Native mods](modding/src/how-to/native-mods/12-standalone-server-export.md)). Point the server at it:
 
     horizon-server --dir SERVER config set engine.path=/absolute/export/horizon-engine
     horizon-server --dir SERVER restart
@@ -253,6 +326,12 @@ through the proxy is refused, and so is a login signed with another secret. With
 `online_mode = true` the file is ignored (with a warning), and an empty file stops the start, because an empty
 secret could be signed by anyone. How the exchange works: [velocity-forwarding.md](velocity-forwarding.md).
 
+Bedrock players that join through Geyser and Floodgate arrive with a Floodgate UUID (`00000000-0000-0000-0009-` and
+the Xbox id), which is never on `whitelist.json`. With `white-list=true`, list that prefix in a file
+`whitelist-bypass.txt` beside server.properties (one UUID prefix per line, `#` comments, at least 8 characters) and
+everyone whose UUID starts with it passes the whitelist. Bans and the player limit still apply. The log says
+`whitelist-bypass.txt: 1 UUID prefix(es) skip the whitelist`.
+
 ## 5. Commands
 
 ```text
@@ -275,21 +354,45 @@ horizon-server ban-ip ADDRESS|NAME [REASON]
 horizon-server pardon-ip ADDRESS
 horizon-server backup [NAME]             back up now
 horizon-server backups [--json]          list the backups
-horizon-server restore BACKUP [--yes]
+horizon-server restore BACKUP [--dimension ID] [--yes]
 horizon-server service install|uninstall|print [--system]
 horizon-server panel                     a one-time login link for the web panel
 horizon-server import FILE               server.toml from a vanilla server.properties
+horizon-server import-resources DIR      copy prepared game files into place (step 2)
 horizon-server config [--json]           the settings in server.toml
-horizon-server config set KEY=VALUE...   change settings, checked first (below)
-horizon-server update [--check]          install the newest release and restart on it (below)
-horizon-server rollback                  back to the release before
+horizon-server config set KEY=VALUE... [--json]
+                                         change settings, checked first (below)
+horizon-server update [--check [--json]] [--version TAG] [--timeout SECONDS]
+                                         install the newest release and restart on it (below);
+                                         --archive FILE --version NAME installs an archive you have
+horizon-server rollback [--timeout SECONDS]
+                                         back to the release used before
 ```
 
 While the server runs, `op`, `whitelist` and `cmd` go to the game's console, so they act exactly as vanilla's
-console commands do. While it's stopped, they edit vanilla's files directly. `kick`, `ban`, `pardon`, `ban-ip`
-and `pardon-ip` run the vanilla command on the running server, through its control API; `players` reads the
+console commands do. While it's stopped, they edit vanilla's files directly. `kick` runs the vanilla command
+on the running server, through its control API; `ban`, `pardon`, `ban-ip` and `pardon-ip` do the same while it
+is running and edit the vanilla files directly while it is stopped. `players` reads the
 lists from the files when the server is stopped. Any console command works through
 `cmd`: `horizon-server cmd ban Griefer`, `horizon-server cmd say Restarting in 5 minutes`.
+#### Temporary bans
+
+`tempban PLAYER DURATION [REASON]` is a Horizon extra for dedicated servers (vanilla has only `ban`, which is
+permanent). Operators of level 3 (`/ban`'s level) run it in game as `/tempban`; the console takes the same words
+without the slash, and `horizon-server cmd tempban Griefer 12h griefing` runs it through the control API. The
+duration is a whole number and `s`, `m`, `h`, `d` or `w`: `30m`, `12h`, `7d`. It writes an entry with `expires` set
+to `banned-players.json`, the way vanilla writes a ban, so it
+survives a restart, `banlist` shows it, `pardon` lifts it and the entry goes away once it has ended. A player who
+is online is kicked with the reason and the time the ban ends, and the same message is what they read when they
+try to join. A player who is already banned (and whose ban has not ended) is left as they are: `pardon` first to
+change a ban. The player may be offline if the server has seen them. The console logs it as
+`[tempban] <operator> banned <player> for <duration>`, and the event stream (`GET /api/v1/events`) gets a `ban`
+event with `reason`, `by` and `until`. `tempbanlist` lists the bans that end by themselves, soonest first, with
+who banned, the time left, the end and the reason. Both are in operators' command tree (level 3 and above), so
+their clients complete them, as they do the [mute commands](mutes.md) (`mute`, `tempmute`, `mutelist`,
+`unmute`). Horizon filters no chat: to refuse slurs and spam, install the `chat_guard` server mod
+([mutes](mutes.md#filtering-chat)).
+
 To generate the world around spawn ahead of the players, Horizon has its own `pregen` command, off until
 `server.toml` has `horizon-pregen = true` under `[properties]`: `horizon-server cmd pregen start 2500`
 ([pregeneration](pregeneration.md)).
@@ -303,37 +406,121 @@ Horizon clients can get their far terrain (Video Settings → LOD Distance) from
 `horizon-lod-distance` under `[properties]` to how far, in chunks (1024 at most), and the server samples the
 tiles each player's client asks for out to there. It is off (0) by default: far tiles show the world's terrain
 far past the view distance, which helps players find the seed. A player's own LOD Distance applies when it is
-shorter. Each player may have 8 tiles waiting and ask for 64 a second on average, and one background thread
-samples them for everyone in turn, behind the ticks, so far terrain never slows the server down; a tile past the
+shorter. Each player may have 8 tiles waiting and ask for 64 a second on average, and a few background threads
+(a sixth of the logical CPUs, 1 to 3; `HORIZON_FAR_WORKERS` sets the number) sample them for everyone in turn, behind the
+ticks, so far terrain never slows the server down; a tile past the
 distance or over a player's limits is refused, and a client that keeps breaking the limits is disconnected.
-Tiles are sampled again for each player who asks (there is no cache yet). Vanilla clients never hear of it.
+A tile is the same for every player in its level, so the server keeps the tiles it sampled in memory (up to
+32 MiB, about 4,000 tiles; the least recently asked for go first) and answers the next player who asks for one
+with it: players looking at the same land cost one sample, even when they ask while it is being sampled. Vanilla clients never hear of it. Start the server with
+`HORIZON_FAR_TIMING=1` and it logs a `[far]` line every 10 seconds while tiles are served: tiles sent, how long
+they waited in the queue, took to sample, and waited for the tick that sends them, and how busy each thread was.
 
-`horizon-server report` records the running server for 60 seconds (`report 300` for five minutes, up to 600),
-then prints a short summary and saves it in `reports/`: `perf-<time>.txt` and `perf-<time>.json`. They say where
-the ticks' time went, phase by phase (mobs, block ticks, block entities, the network and the chunks it
-sends, saving...), the slowest ticks, how many entities of each type, chunks, players, memory, CPU, and the
-settings that matter (view and simulation distance, max players). They hold no names, UUIDs or addresses, so you
-can attach them to an issue as they are. On the console it is `horizon-report [SECONDS]`.
+`horizon-server report` records the running server for 60 seconds (`report 300` for five minutes, up to 600) into
+`reports/profile-<time>Z.hzperf`, a capture the performance tools read ([perf-platform.md](perf-platform.md)), and
+prints a short summary (TPS, MSPT, CPU, memory, players and the heaviest tick phases) and where it went. On the console it is `horizon-report [SECONDS]`; `horizon-report stop` ends it now and
+`horizon-report status` says how far it is. Nothing restarts: the report runs beside the game.
 
-Between reports, the log keeps the spikes: a tick slower than 250 ms writes a `Horizon: slow tick` line with
-its phases (`HORIZON_SPIKES=MS` in the engine's environment sets another threshold), and a server more than
-two seconds behind says `Can't keep up!` as vanilla's does, at most every 15 seconds.
+The capture holds the settings, the machine, the Horizon switches and the few game rules that change what a tick
+costs, the health history from before it (TPS and MSPT over the last 10 minutes to 7 days), a sample each second,
+the counters and the slow ticks with their steps. It says where the ticks' time went, phase by phase (mobs, block
+ticks, block entities, the network and the chunks it sends, saving...), in blocks of five seconds and as totals,
+with each dimension's share of the tick (`level_*`) and the 16 slowest ticks with their whole step tree. It counts
+the chunks, entities and block entities of each dimension at the start and at the end, and gives what each mob type
+costs per dimension (one tick in four times every mob: ms a tick, mobs, µs a mob), the chunk workers' CPU by job
+(load, generate, decorate, finish, light), the bytes each player sends and receives in each block, and what recording
+cost the tick (measured, usually well under 1 % of MSPT). It holds no names, UUIDs or addresses (players are
+numbered in the order they joined), no seed and no world name, so you can attach it to an issue as it is. Past 30
+files or 1 GiB the oldest `profile-*.hzperf` is deleted; a file you renamed is never touched. On Linux the tick thread is also sampled 250 times a second (about 0.05 % of the tick thread), and the capture
+holds where the CPU time went, by function and by what the server was doing (step, entity type, block, dimension,
+chunk); `--no-samples` leaves that out. Finishing the file after the window can take a few seconds and does not stall
+ticks. The old `perf-<time>.json` and `.txt` files are no
+longer written; the ones already in `reports/` stay.
+
+`python3 tools/server_bench.py --profile` records each Horizon run's measure window this way (`--profile=--no-samples`
+passes flags to `horizon-report`) and adds the run's record, MSPT, RSS, CPU and chunk figures, to the capture with
+`horizon-perf attach FILE --name NAME --body JSONFILE`, which keeps whatever else the file holds. Build
+`-p horizon-perf` beside the server first; the capture's path is the run's `profile` in the report.
+
+To see a slow stretch tick by tick, `horizon-trace [SECONDS]` (30 by default, up to 600) writes a capture with every
+thread's timed steps to `reports/profile-<time>Z.hzperf`, one row per thread. `horizon-trace stop` ends it early, and
+`horizon-report --timeline` adds the same steps to a report. The steps are recorded for the first 60 seconds of a
+capture, or until they pass 256 MiB; the capture then says when they stopped. `HORIZON_TRACE=FILE` in the server's
+environment writes such a capture to FILE from the first tick. It holds step names and times only.
+
+To profile your server from a game, join it as an operator of level 4 and run `horizon-ctl profile server start` (or `profile start`, which captures your game and the server in one file). Another operator level is refused and nothing is written. One server capture runs at a time. The server writes its copy to its own `reports/`, logs who started it and when, and sends the file to your game in the background, at most 256 KiB a second and after gameplay packets; the game says where it saved it. Open a capture with `horizon-perf` ([perf-platform.md](perf-platform.md)), which you build from this repository (`cargo build --release -p horizon-perf`).
+
+Between reports, the server keeps its last 256 slow ticks in memory, each with its eight largest steps. A tick
+counts as slow from 250 ms (`HORIZON_SPIKES=MS` in the engine's environment sets another threshold), and every
+capture carries the ring as it stood at its start and adds the slow ticks of its own window. The log no longer has a
+line for them: `horizon-perf query spans --slow` says which steps they spent their time in, and `query ticks --worst 5`
+lists the five worst with their step trees (the newest capture, or name a file last). When a slow tick spent 10 ms or more on one player's packets or one event, the log says so in a `Horizon: … ms tick was busy with:` line with the player's name; the capture never holds names. A server more than two seconds behind still says `Can't keep up!` as
+vanilla's does, at most every 15 seconds.
 
 `config set` changes `server.toml` without opening it: `horizon-server config set world.difficulty=hard
 server.max_players=10`. Each key is a section and a name from the file (`properties.spawn-protection=0` for any
 other vanilla key). The values are checked as the server checks them, and nothing is written if one is wrong.
-A running server takes the difficulty, the default game mode, the whitelist and the backup settings at once;
-the rest applies at its next start, and `config set` says which. `--json` prints that as `saved`, `applied`
+A running server takes the difficulty, the default game mode, the whitelist, the message of the day, the
+player limit and the backup settings at once; the rest applies at its next start, and `config set` says which. `--json` prints that as `saved`, `applied`
 and `restart`.
+
+**`/restart`** saves and stops the game as `/stop` does, and the server starts it again: from in game, the console,
+RCON and `horizon-server cmd restart`, for owners (the permission `/stop` needs). The command exists only on a
+server `horizon-server` runs, so vanilla's command tree is unchanged elsewhere; a game started by hand answers on its
+console that nothing would start it again, and does nothing. The game program is looked up again at every start, so a
+new engine put in place beforehand (`engine.path`, or the release `current` points at) runs after the restart. Put it
+there with `mv` or `install`, which swap the file: copying over the running program fails or corrupts it.
+With `[proxy]` on (below), the players stay connected through it.
+
+### Behind the server's own proxy: `[proxy]`
+
+    [proxy]
+    enabled = true
+
+Off by default. With it on, `horizon-server` listens on `server.port` itself and runs the game on 127.0.0.1, on
+`game_port` (0: a free port), with Velocity forwarding and a secret it makes (`forwarding.secret`, kept in
+`.horizon/`; a `forwarding.secret` you wrote for a Velocity of your own stops the start). It logs each player in
+itself, with `online_mode` as set (the account check and the encryption), then logs into the game as that player
+and passes the packets along as they are. The game sees the player's real UUID, name, skin and address, and its own
+whitelist, bans and player limit apply as always. The server list is the game's own, or says "restarting" while the
+game is down. It is read when `horizon-server` starts, not when the game does.
+
+    [proxy]
+    enabled = true
+    hold_seconds = 60       # how long a held player waits for the game, 1 to 3600
+
+**What players see during a restart.** Whatever stops the game for a restart (`/restart`, `horizon-server restart`,
+the API, the panel, an update, a backup restore) or ends it (a crash), the proxy sends each player a request to
+set the world up again, and the player's game shows its loading screen. The player stays on the same connection:
+no disconnect, no login, no auto-reconnect. The proxy keeps them alive while the game is down. When the game is
+back, the proxy logs into it again as the same player, passes its configuration (registries, tags, packs) to the
+client and replays what the client said at its first login (its settings, brand, plugin channels and chat
+session); then play goes on from the game's own join, so the player is placed where the saved player data says,
+with their inventory. A player who connects while the game is down is logged in the same way and waits in the
+loading screen. The server list says "restarting" meanwhile.
+
+If the game is not back after `hold_seconds`, the held players are disconnected with a message that says so. A
+stop for good (`horizon-server stop`, Ctrl-C, the service stopping) is not held: players get the game's own
+"server closed", and a `stop` typed in game disconnects them with "the server was stopped" once the game has ended.
+A player who is in the middle of joining when the game stops is held in the configuration they were in: the
+game's registries reach them a second time, which is not tried against every client version.
+
+The proxy relays a stopping game's own kick as a hold. To keep a plugin or a restart script from being mistaken
+for a kick, only the reason `multiplayer.disconnect.server_shutdown` is held; bans, kicks and timeouts reach the
+player as they are.
+
+It is not a general proxy: one game, the one this server runs, and no routing (for several servers, see
+[#7484](https://github.com/horizon-rust/horizon/issues/7484)). Clients of an older release (`accept_older_clients`)
+can't join through it. The game's own port is private: a login that doesn't come from the proxy is refused.
 
 The server restarts the game by itself if it crashes: after 5 s, then waiting longer each time, up to 5
 minutes. It keeps the crash report and gives up after 5 crashes in 10 minutes, and `status` says why.
 
 **Updates** (a server installed with the install script). The server checks for a newer release a minute
 after it starts and every 6 hours after, and says so in its log, in `status` and in the panel; it never
-updates by itself. `horizon-server update --check` asks once. `horizon-server update`:
+updates by itself. `horizon-server update --check` (add `--json` for machine output) asks once. `horizon-server update`:
 
-1. downloads the current Nightly and checks it against its signed SHA-256;
+1. downloads the newest Nightly Horizon's signed releases list offers and checks it against the SHA-256 the list pins;
 2. stops the game, backs up the world (`backups/<time>-before-<release>.zip`) and switches to the new
    release;
 3. starts the game on it and waits up to 5 minutes (`--timeout SECONDS`) for it to come up.
@@ -358,14 +545,17 @@ so, with an Update button that runs `horizon-server update` (section 5), and sho
 horizon-server panel
 ```
 
-prints a login link that works once, for 10 minutes. The panel listens on `127.0.0.1:8130`, this computer
+prints a login link that works once, for 10 minutes. A sign-in lasts for its browser tab, until it goes 12
+hours unused or for 7 days at most; then make a new link. The panel listens on `127.0.0.1:8130`, this computer
 only. To reach it from your other devices:
 
 - put your tailnet address in `[panel] bind` (for example `bind = "100.101.102.103:8130"`), or
 - forward the port over SSH: `ssh -L 8130:127.0.0.1:8130 your-server`, then open the link on your computer.
 
 Any other address, such as `0.0.0.0` or a public IP, is refused unless you set `allow_public = true`, and
-even then the panel warns at every start. It has no passwords to leak: whoever can read the server folder can
+even then the panel warns at every start. With `bind = "0.0.0.0:8130"` it answers on every address of this
+computer, so a LAN whose router hands out a new IP keeps working: open `http://<its LAN IP>:8130`, and the
+login link names that IP. It has no passwords to leak: whoever can read the server folder can
 make a login link, and no one else can. Never put it on the open internet.
 
 ### A bot or a tool of your own
@@ -378,7 +568,7 @@ or keeps its settings, fix both in `server.toml`:
 ```toml
 [api]
 bind = "127.0.0.1:8131"      # or your tailnet address, 100.x.y.z:8131
-token = "a long random string only the bot knows"
+token = "b0t-0nly-2f9c41a7d8e35b60"   # 16 characters or more, no spaces
 ```
 
 The same rules as the panel's hold: a tailnet or loopback address, unless `allow_public = true` (the token is then
@@ -399,7 +589,7 @@ enabled = true                                     # false pauses it and keeps t
 
 The lines of each 2 seconds are drawn as one picture of the in-game chat (transparent, shadowed letters, colours
 included), and a channel gets at most one post every 2 seconds (more when Discord asks for it: a burst beyond 20
-lines is counted, not drawn). Only `chat` is forwarded, never a message the server's chat filter held back. Posts
+lines is counted, not drawn). Only `chat` is forwarded, never a message a mute or a server mod held back. Posts
 never ping: they allow no mention, and an `@everyone` typed in game reaches Discord defused. Every post comes
 from the webhook's own name and avatar (set them in Discord), never a player's; players' addresses are never sent,
 and a player is always named by their account's name (a nickname only next to it). The server only makes outgoing HTTPS calls to Discord;
@@ -502,11 +692,94 @@ horizon-server restore before-the-update
 
 A backup zips the world, vanilla's files and `server.toml` into `backups/`. A running server saves first and
 stays up: players don't notice. Automatic backups run on the `[backups] every` schedule while the server runs,
-and the oldest automatic ones beyond `keep` are deleted. Backups you make by hand are never deleted.
+and the oldest automatic ones beyond `keep` (1 to 1000) are deleted. Backups you make by hand are never deleted.
 
 `restore` takes a backup's file name, a unique start of it, or the name you gave it. It moves the current
 world aside to `backups/replaced-<time>/` (never deleted), puts the backup in place, and restarts the server if
-it was running. The panel does the same with one click.
+it was running. Add `--dimension ID` (like `minecraft:the_nether`) to bring back only that dimension and leave
+the rest of the world as it is. The panel does the same with one click.
+
+### A smaller world: `[prune_chunks]`
+
+Players who travel far leave a trail of chunks nobody comes back to. This deletes the chunks players spent
+less than a minute near (vanilla's `InhabitedTime`, 1200 ticks), so they generate again from the seed, as they
+were, if someone returns. Back up first. Add to `server.toml`, then restart:
+
+```toml
+[prune_chunks]
+mode = "dry-run"             # "dry-run": only the report, the game starts at once; "delete": before the game starts
+min_inhabited_ticks = 1200   # chunks players spent less than this near go
+spawn_radius = 32            # chunks this close to the spawn stay (0 0 in the Nether and the End)
+ring = 1                     # chunks this close to a kept chunk stay, so no seam opens beside a build
+keep_files = ["horizon-smp/claims.json", "horizon-smp/places.json"]   # in the world folder: claims, homes
+```
+
+After the run, `mode` is set back to `"off"` and `logs/prune-chunks-<time>.txt` says, per dimension, how many
+chunks went (or would go) and how much disk was freed. The chunk's entities and points of interest go with it;
+region files are rewritten compacted (vanilla still reads them) and a file left empty is deleted. Chunks that
+can't be read, files in `keep_files` (keys or text like `minecraft:overworld 12 -3`, objects with `dimension`,
+`x` and `z`), level.dat and player data are never touched; a `keep_files` file that exists but can't be read
+stops the prune before anything is deleted.
+
+Deletion stages each region's terrain, entities and POI together, keeping originals in the dimension's
+`.horizon-prune` folder until it commits. An interrupted region is rolled back before the next server
+start, even though `mode` is now `"off"`; committed earlier regions stay pruned. A failed prune or failed
+recovery stops startup and reports an error instead of reporting planned deletions as successful. Keep
+the recovery folder if recovery fails; do not delete it to force the server to start. Staging retains
+hard links to the originals and needs room for the compacted files of one region group. The three
+folders must support hard links on the same filesystem. Unix flushes files and directories; Windows
+flushes files and uses write-through renames. This does not replace a backup or promise recovery from
+filesystem corruption or storage hardware that ignores flushes.
+
+### 1.8 combat: `[combat]`
+
+Fights follow 26.3's rules. For 1.8.9's (no attack cooldown or sweep, 1.8 weapon damage, Strength and
+Sharpness; the list is in [pvp.md](pvp.md#18-combat-in-worlds-you-host-combatrules-default-off)), add to
+`server.toml`, then restart:
+
+```toml
+[combat]
+legacy = true
+```
+
+Players join with any vanilla 26.3 client: only the server decides the damage.
+
+### Mods' biome regions: `[biome_regions]`
+
+A world made with a mod that adds a [biome region](modding/src/how-to/content-mods/biome-regions.md) saves that region with the
+world. If the mod is later removed, the server refuses to start and names the mod and region. To start anyway with
+vanilla's biomes where that region was (chunks that already exist stay as they are), add to `server.toml`, then
+restart:
+
+```toml
+[biome_regions]
+missing = "vanilla"      # "refuse", the default: don't start
+adopt_installed = false  # true explicitly adopts installed regions for new generation
+```
+
+The choice for a missing mod is saved in the world, so it holds even if the setting is removed later.
+Substitution keeps the missing region's slot and weight; a returning mod does not undo it.
+Adoption keeps saved weights for returning regions, takes declared weights for new regions and
+drops absent regions. Completed chunks keep their saved biomes and blocks. New generation may
+differ in surface material, carving, features and structures. The
+[design note](design/mod-api/mod-biome-regions.md) lists record limits and fixture coverage.
+
+### Worlds saved with mods that are gone: `[missing_mods]`
+
+A world records the mods it was saved with: code mods and content mods, and the namespaces of the mods' blocks.
+If one of them is no longer loaded, opening the world turns that mod's blocks into air and removes what they hold,
+and the next save makes it permanent. So the server refuses to start that world: it logs one line per missing mod
+and a last line naming the switch, and changes nothing in the world. To open it anyway, back the world up, then add
+to `server.toml` and restart:
+
+```toml
+[missing_mods]
+allow = true   # false, the default: don't start
+```
+
+Started as `horizon-client --dedicated` directly, `--allowMissingMods` does the same for one start. With either one,
+the server logs the same list as a warning and opens the world. A mod whose `mod_mismatch` listener marks a missing
+mod resolved (a migration) takes it off the list.
 
 ## 8. Start it with the computer
 
@@ -514,7 +787,8 @@ it was running. The panel does the same with one click.
 horizon-server service install
 ```
 
-- **Linux:** a systemd user unit (`--system` for a system unit, with sudo). To keep a user unit running while
+- **Linux:** a systemd user unit (`--system` for a system unit, with sudo from your own account: the unit runs
+  the server as that account, never as root). To keep a user unit running while
   you're logged out: `loginctl enable-linger $USER`.
 - **macOS:** a launchd agent in `~/Library/LaunchAgents`.
 - **Windows:** a task that starts at logon (a real Windows service comes later).
@@ -522,6 +796,27 @@ horizon-server service install
 The service runs `horizon-server run` through the installed `current` release, so an update applies at the
 next restart. `service print` shows what it would install, `service uninstall` removes it and leaves the server
 folder alone.
+
+## Hosting panels (Pterodactyl, AMP)
+
+The egg installs the server build of the current Nightly (nothing of Mojang's) and runs `horizon-server`
+through `packaging/server/panel-start.sh`: the first start writes `server.toml` from the panel's settings, and the
+port always follows the panel's allocation. Prepare the game files on your own computer (section 2) and upload the
+prepared `26.3` folder's contents to `resources/` in the server's files. Set the EULA setting to true before the
+first start: until then the server stops and says why. The settings (world, seed, whitelist, players, operator,
+online mode) are read on the first start; afterwards edit `server.toml`. The panel's Stop sends `stop`, which saves
+the world first.
+
+Import `packaging/server/pterodactyl-egg.json` under Nests. Its Docker image is
+`ghcr.io/ptero-eggs/yolks:debian`. The `HORIZON_VERSION` variable picks the release to install (`nightly`, or a tag);
+it is read at install and reinstall. The install fetches `install.sh` from GitHub and runs it, so it installs only
+what Horizon's signed releases list pins; it installs OpenSSL in the installer container when the image lacks it.
+
+**AMP** (CubeCoders): `packaging/server/amp/` is a template for AMP's generic module, the same setup with AMP's
+words. Its update runs the egg's install script (the release named by "Horizon release", through `install.sh`) and the start runs the same `horizon-start.sh`, with the port from AMP's "Server Port". AMP reads templates
+from the root of a configuration repository: put the five files at the root of a repository of yours (a fork of
+CubeCoders/AMPTemplates, for example), add it under Configuration → Instance Deployment → Configuration Repositories,
+then Fetch latest, and "Horizon" is in the list of applications for a new instance. Linux only, x86-64.
 
 ## 9. Docker (build it yourself)
 
@@ -542,7 +837,7 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 - `HORIZON_EULA=true` accepts the [Minecraft EULA](https://aka.ms/MinecraftEULA) for this server. Without it
   the container stops and says why.
 - The first start writes `/data/server.toml` from `HORIZON_EULA`, `HORIZON_WORLD`, `HORIZON_SEED`,
-  `HORIZON_PORT`, `HORIZON_WHITELIST`, `HORIZON_PLAYERS`, `HORIZON_OP` and `HORIZON_ONLINE`. Later starts use
+  `HORIZON_LEVEL_TYPE`, `HORIZON_GENERATOR_SETTINGS`, `HORIZON_PORT`, `HORIZON_WHITELIST`, `HORIZON_PLAYERS`, `HORIZON_OP` and `HORIZON_ONLINE`. Later starts use
   the file.
 - The mounted folder must come from release v2026.10.17.07 or newer (see step 2).
 - Manage it with `docker exec horizon horizon-server status` (and `cmd`, `backup`, `logs`, ...).
@@ -553,26 +848,23 @@ docker run -d --name horizon -p 25565:25565 --stop-timeout 180 \
 
 ## 10. How fast is it
 
-The latest bot benchmark compares Horizon with vanilla 26.3, Paper and Fabric + Lithium:
-[benchmarks/server-four-way-2026-10-19](https://github.com/horizon-rust/horizon/blob/main/benchmarks/server-four-way-2026-10-19/README.md).
-It ran release v2026.10.19 on a 4-thread laptop CPU (i7-7500U), with 1 to 50 players walking, exploring and
-standing around spawn, the bots on another machine. All four servers did the same work. Earlier
-measurements are in [docs/server.md](https://github.com/horizon-rust/horizon/blob/main/docs/server.md). In
-short:
+The latest bot benchmark compares Horizon with vanilla 26.3, Paper, Fabric + Lithium and Pumpkin:
+[performance/server-benchmarks.md](performance/server-benchmarks.md). It ran main on 2026-12-07 on 4 cores of
+a Ryzen 5 5600X, with 0 to 100 players walking, exploring and standing around spawn. In short:
 
-- **Memory:** 0.7 GB with one player and 1.1 GB with 50, against 3.4 to 4.5 GB for the Java servers
-  (each with a 4 GB heap): 3.8 to 4.8 times less.
-- **Start:** ready in 8 to 9 s, against 15 s for vanilla, 17 s for Fabric and 19 to 22 s for Paper.
-- **CPU:** from 10 players up, the least of the four (1.4 cores at 50, against Paper's 2.1 and Fabric's 2.4).
-- **Average tick:** Paper's is shorter at every count (10.3 against 13.7 ms with one player, 46.9 against
-  47.8 with 50), and Fabric + Lithium's with 1 and 10 players. Horizon's is shorter than vanilla's (equal
-  with 10), and than Fabric's from 25 players up.
-- **Slow ticks:** from 10 players up, Horizon's slowest ticks (99th percentile) are the shortest of the
-  four (73 ms with 50, against 110 for Paper and 174 for Fabric).
-- **50 players:** Horizon and Paper keep 20 TPS, Fabric + Lithium drops to 17, and vanilla's watchdog
-  stopped it.
+- **Memory:** 0.35 GB idle, 0.8 GB with 10 players and 1.25 GB with 100, against 3.7 to 4.8 GB for the Java
+  servers (each with a 4 GB heap). Pumpkin uses less up to 50 players (80 MB idle).
+- **Start:** ready in 1.6 s, against 6 s for vanilla, 7 s for Fabric and 8 s for Paper (Pumpkin: 0.1 s).
+- **CPU:** the least of the five at every load (1.8 cores with 100 players, against Pumpkin's 2.4 and the
+  Java servers' 3.4 to 3.8).
+- **Average tick:** 34 to 44 % shorter than vanilla's. Pumpkin's is 5 to 15 % shorter than Horizon's, and
+  Paper's slightly shorter with 10 and 25 players; Horizon's is shorter than Paper's from 50 up.
+- **Slow ticks:** from 50 players up, Horizon's 99th percentile is the shortest of the five (61 ms with 100).
+- **100 players:** Horizon and Pumpkin keep 20 TPS; Paper, Fabric + Lithium and vanilla drop to 13 to 15.
+- **New terrain:** with players flying outwards, Horizon generates 1.9 times Pumpkin's chunks a second and
+  4 to 14 times the Java servers', at the cost of its tick (17.7 TPS with 25 explorers).
 
-For more than 50 active players, give it more cores.
+For more than 100 active players, give it more cores.
 
 ### Less memory: `low_memory`
 
@@ -591,6 +883,53 @@ the game with huge pages off. Measured on a 4-core EPYC VPS with 20 bots playing
 Turn it on when memory is what you're short of, for example on a small VPS. It applies at the next start.
 A game started without `horizon-server` (`horizon-client --dedicated`, a container of your own) gets the same
 effect from the environment variable `MIMALLOC_ALLOW_THP=0`. On macOS and Windows it changes nothing.
+
+### Parallel tick: `parallel_tick`
+
+Off by default. Under `[engine]`, `parallel_tick = true` starts the game with its parallel tick on: the
+phases of the server tick that give the same result in any order share their work among helper threads (at
+most 8, as many as the machine has cores). It applies at the next start. It is the same switch as the
+environment variable `HORIZON_PARALLEL_TICK=1`, for a host that gives you no way to set one (a game panel
+with a fixed startup command). With the setting off, a `HORIZON_PARALLEL_TICK` already in the server's
+environment still applies.
+
+Natural mob spawning is one of those phases: the spawn attempts of the chunks around your players run on the helper
+threads, and the server thread then takes what they found, in order, if the mob caps still allow it. It has vanilla's odds
+and caps but not the random draws of one vanilla level, so a world does not spawn the same mobs with the setting on as off.
+It stays on one thread while a native mod listens to spawns, with fewer than 512 chunks to try (about two players' worth) and
+on a machine with one core ([how it works](parallel-natural-spawning.md)).
+
+One thing differs from the serial tick while it is on: the rolls a mob makes on the level's random (a fish
+leaving its school, a parrot imitating, a brain's durations) come from a random of the mob's own, so that mobs
+on different threads do not wait for each other. The odds are vanilla's; the values are not the ones the level's
+random would have given ([mob-islands.md](mob-islands.md#every-turn-draws-its-own-random)).
+
+### Mob AI far from players: `[entities] dab`
+
+Off by default, because it is not vanilla's behaviour: mobs far from every player react more slowly. It is
+Pufferfish's "dynamic activation of brain", with the same names and defaults. Add the section to `server.toml`:
+
+```toml
+[entities]
+dab = true                    # false (the default): every mob thinks every tick, as in vanilla
+dab_start_distance = 12       # blocks; a mob this close to the nearest player is never slowed
+dab_max_tick_freq = 20        # ticks; the longest wait between two AI ticks
+dab_activation_dist_mod = 8   # raise it to slow far mobs less, lower it to slow them more
+```
+
+A mob farther than `dab_start_distance` from the nearest player (squared distance `d²`) runs its AI on the ticks where
+`age % interval == 0`, with `interval = clamp(d² >> dab_activation_dist_mod, 1, dab_max_tick_freq)`: 14 ticks at
+60 blocks with the defaults, 20 from about 71 blocks. Only the decisions wait: goals and targets, the brains of villagers,
+piglins, axolotls and the like, and each species' `customServerAiStep`. A far mob still moves (its navigation, move,
+look and jump controls run), falls, floats, is pushed, takes damage and effects, and its despawn check runs.
+
+Never slowed: withers and wardens; a mob with a target or anger, or hurt in the last two seconds; raiders in a raid; a
+mob that is ridden, riding, carrying a passenger or on a lead; a tamed mob that is not sitting.
+
+Unlike Pufferfish, it applies to every mob (Pufferfish limits the brain part to villagers, axolotls, hoglins,
+zombified piglins and goats and has an entity blacklist), and a level with no player counts as far away. It applies at
+the next start, and is the same switch as the environment variables `HORIZON_DAB=1`, `HORIZON_DAB_START_DISTANCE`,
+`HORIZON_DAB_MAX_TICK_FREQ` and `HORIZON_DAB_ACTIVATION_DIST_MOD`.
 
 ## When something goes wrong
 

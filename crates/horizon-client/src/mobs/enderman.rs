@@ -9,16 +9,12 @@ use super::{
         RandomLookAround, Stroll, TARGET, goal_clone, reduced,
     },
 };
-use crate::{
-    blocks::Fluid,
-    items::{ItemStack, Items},
-    random_sequences::RandomSequences,
-};
+use crate::items::{BlockLootRoll, ItemStack};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     random::RandomSource,
 };
-use horizon_world::registry::{BlockRegistry, BlockStateId};
+use horizon_world::native_load_context::LoopContext;
 
 pub fn register(m: &mut Mob) {
     let g = &mut m.ai.goals;
@@ -48,10 +44,13 @@ pub fn register(m: &mut Mob) {
     m.set_malus(super::path::PathType::Water, -1.0);
 }
 /// Enderman.isBeingStaredBy: the player's look within a cone of 0.025 / distance
-/// of the eyes, with line of sight, and no carved pumpkin.
+/// of the eyes, with line of sight, and no head item in #minecraft:gaze_disguise_equipment. Last,
+/// a mod may keep the enderman calm (`EnderManAngerEvent`).
 pub fn stared_at(m: &Mob, w: &MobWorld) -> bool {
-    let Some(p) = &w.player else { return false };
-    if !p.alive || p.head.as_deref() == Some("minecraft:carved_pumpkin") {
+    let Some(p) = w.selected_player() else {
+        return false;
+    };
+    if !p.alive || super::ai::wears_gaze_disguise(p.head.as_deref(), w) {
         return false;
     }
     let look = p.look;
@@ -70,9 +69,29 @@ pub fn stared_at(m: &Mob, w: &MobWorld) -> bool {
             Vec3::new(p.eye[0], p.eye[1], p.eye[2]),
             Vec3::new(m.position.x, m.eye_y(), m.position.z),
         )
+        && !w
+            .mob_hooks
+            .is_some_and(|hooks| hooks.enderman_anger_suppressed(m.id, p))
 }
-/// Enderman.teleport(x, y, z): never while riding something; drop to standing
-/// ground, require free space without liquid.
+/// An enderman or a shulker is about to teleport on its own
+/// (`EntityTeleportEvent.EnderEntity`). A mod may move `target` or cancel.
+#[inline(never)]
+pub fn native_ender_entity_teleport(
+    context: &LoopContext,
+    entity: u32,
+    kind: &str,
+    from: [f64; 3],
+    target: &mut [f64; 3],
+    cancel: &mut bool,
+) {
+    crate::native_client_hooks::ender_entity_teleport(context, entity, kind, from, target, cancel);
+}
+/// `Enderman.teleport(x, y, z)`: never while riding something, then
+/// `LivingEntity.randomTeleport(x, y, z, true, #enderman_does_not_teleport_to)`:
+/// the first `#entities_can_teleport_to` block below the spot is the ground,
+/// and the enderman lands at the spot's own height less the blocks it went
+/// down (`checkPositionAndTeleport`), unless the ground or a block in its new
+/// box is one it does not teleport to, the box collides or holds a liquid.
 pub fn teleport_to(
     m: &mut Mob,
     w: &MobWorld,
@@ -84,50 +103,50 @@ pub fn teleport_to(
     if m.extra.passenger {
         return false;
     }
-    // LivingEntity.randomTeleport: WorldBorder.clampVec3ToBound keeps the
-    // target inside the border (Mth.clamp, 1.0E-5F inside the far edges).
-    let (x, z) = match w.border {
-        Some(border) => {
-            let [min_x, min_z, max_x, max_z] = border.bounds(0.0);
-            let clamp = |v: f64, low: f64, high: f64| if v < low { low } else { v.min(high) };
-            (
-                clamp(x, min_x, max_x - f64::from(1.0e-5_f32)),
-                clamp(z, min_z, max_z - f64::from(1.0e-5_f32)),
-            )
+    // EntityTeleportEvent.EnderEntity: `Enderman.teleport` hands `randomTeleport`
+    // the raw target, so the event sees every try, grounded or not.
+    let (mut x, mut y, mut z) = (x, y, z);
+    if crate::native_client_hooks::has_mods() {
+        let mut target = [x, y, z];
+        let mut cancel = false;
+        native_ender_entity_teleport(
+            w.loop_context,
+            m.id,
+            &m.kind.id,
+            [m.position.x, m.position.y, m.position.z],
+            &mut target,
+            &mut cancel,
+        );
+        if cancel {
+            return false;
         }
-        None => (x, z),
-    };
-    let (bx, bz) = (x.floor() as i32, z.floor() as i32);
-    if !w.world.loaded(bx, bz) {
-        return false;
+        if target.iter().all(|v| v.is_finite()) {
+            [x, y, z] = target;
+        }
     }
-    let mut by = y.floor() as i32;
-    while by > w.world.bottom_y() && !w.facts.get(w.world.block(bx, by, bz)).full_collision {
-        by -= 1;
-    }
-    let ground = w.facts.get(w.world.block(bx, by, bz));
-    if !ground.full_collision || ground.fluid == Fluid::Water {
-        return false;
-    }
-    let ny = f64::from(by + 1);
-    let half = f64::from(m.width()) / 2.0;
-    let b = Aabb::new(
-        Vec3::new(x - half, ny, z - half),
-        Vec3::new(x + half, ny + f64::from(m.height()), z + half),
-    );
-    if !w.no_collision(b) || w.fluids(b, ny + m.eye_height()).in_water || w.fluids(b, ny).in_lava {
-        return false;
-    }
-    let old = m.center();
+    let old = m.position;
     let old_block = [
         m.position.x.floor() as i32,
         m.position.y.floor() as i32,
         m.position.z.floor() as i32,
     ];
-    m.position = Vec3::new(x, ny, z);
-    m.previous = m.position;
-    m.velocity = Vec3::ZERO;
-    m.ai.nav.stop();
+    if !super::living::random_teleport(
+        m,
+        w,
+        Vec3::new(x, y, z),
+        Some("minecraft:enderman_does_not_teleport_to"),
+        events,
+    ) {
+        return false;
+    }
+    let (x, ny, z) = (m.position.x, m.position.y, m.position.z);
+    // Enderman.teleport: GameEvent.TELEPORT where it was, silent or not.
+    events.push(MobEvent::GameEvent {
+        event: "minecraft:teleport",
+        at: [old.x, old.y, old.z],
+        source: m.id,
+        state: horizon_world::registry::BlockStateId(0),
+    });
     if !m.silent {
         // Level event 2018: the portal trail, from the old block to the new
         // one, packed as `BlockUtil.clampedPackDifferenceInPosition` does.
@@ -138,14 +157,12 @@ pub fn teleport_to(
             pos: old_block,
             data: packed(0) << 16 | packed(1) << 8 | packed(2),
         });
+        // Both sounds are at the new feet: `xo` was moved by snapTo, and
+        // Entity.playSound plays at the position.
+        let at = [m.position.x, m.position.y, m.position.z];
+        events.push(MobEvent::Sound("entity.enderman.teleport", at, 1.0, 1.0));
+        events.push(MobEvent::Sound("entity.enderman.teleport", at, 1.0, 1.0));
     }
-    events.push(MobEvent::Sound("entity.enderman.teleport", old, 1.0, 1.0));
-    events.push(MobEvent::Sound(
-        "entity.enderman.teleport",
-        m.center(),
-        1.0,
-        1.0,
-    ));
     true
 }
 pub fn teleport_random(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) -> bool {
@@ -176,19 +193,42 @@ fn teleport_towards(
     let z = m.position.z + (m.random.next_double() - 0.5) * 8.0 - d[2] * 16.0;
     teleport_to(m, w, x, y, z, events)
 }
-/// `Enderman.SPEED_MODIFIER_ATTACKING`, an ADD_VALUE modifier `setTarget`
-/// adds while the enderman has a target.
+/// `Enderman.SPEED_MODIFIER_ATTACKING` is held in the movement attribute map.
 pub fn attacking_speed(m: &Mob) -> f64 {
-    if m.species() == Species::Enderman && m.ai.target.is_some() {
-        f64::from(0.15f32)
-    } else {
-        0.0
+    m.extra
+        .attributes
+        .as_ref()
+        .and_then(|attributes| {
+            attributes
+                .transient
+                .iter()
+                .chain(attributes.modifiers.iter())
+                .find(|modifier| {
+                    modifier.attr == super::finalize::Attr::MovementSpeed
+                        && modifier.id == "minecraft:attacking"
+                })
+        })
+        .map_or(0.0, |modifier| modifier.amount)
+}
+/// `Enderman.playStareSound`: the client throttles the local sound to one
+/// every 400 entity ticks, including a silent attempt.
+pub fn stare_sound(m: &mut Mob) -> Option<[f64; 3]> {
+    if m.extra
+        .last_stare_sound
+        .is_some_and(|last| m.age < last.saturating_add(400))
+    {
+        return None;
     }
+    m.extra.last_stare_sound = Some(m.age);
+    (!m.silent).then(|| [m.position.x, m.eye_y(), m.position.z])
 }
 /// Enderman.customServerAiStep: in daylight, flee by teleporting. The End has a
 /// fixed time, so `Level.isBrightOutside` is never true there.
 pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
-    if cx.w.daylight && !cx.w.end && m.age as i32 >= m.extra.counter + 600 {
+    // The goals just ran: what `setTarget` did there.
+    set_target_effects(m, cx.events);
+    if cx.w.daylight && !cx.w.dimension_type.has_fixed_time && m.age as i32 >= m.extra.counter + 600
+    {
         let br = super::hostile::mob_brightness(m, cx.w);
         let (x, y, z) = (
             m.position.x.floor() as i32,
@@ -197,12 +237,53 @@ pub fn custom_server_ai_step(m: &mut Mob, cx: &mut Cx) {
         );
         if br > 0.5 && cx.w.can_see_sky(x, y, z) && m.random.next_float() * 30.0 < (br - 0.4) * 2.0
         {
-            m.ai.target = None;
+            m.set_ai_target(cx.w, None);
             teleport_random(m, cx.w, cx.events);
         }
     }
-    // Being angry (target set) makes the head "creepy" (render).
-    m.extra.flag = m.ai.target.is_some();
+    set_target_effects(m, cx.events);
+}
+/// `Enderman.setTarget`'s side effects, once the target differs from the
+/// last call's: a target stamps `targetChangeTime` (`extra.counter`, which the
+/// daylight flee reads) and sets `DATA_CREEPY` (`extra.flag`, the open mouth);
+/// none zeroes the time and clears `DATA_CREEPY` and `DATA_STARED_AT`
+/// (`extra.flag2`). A client runs `onSyncedDataUpdated` value by value in id
+/// order, so it sees `DATA_CREEPY` change while `DATA_STARED_AT` still holds:
+/// an anger a stare started plays the stare sound, and so does its end.
+fn set_target_effects(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    let creepy = m.ai.target.is_some();
+    if creepy == m.extra.flag {
+        return;
+    }
+    m.extra.flag = creepy;
+    if m.extra.flag2 {
+        play_stare_sound(m, events);
+    }
+    if creepy {
+        m.extra.counter = m.age as i32;
+    } else {
+        m.extra.counter = 0;
+        m.extra.flag2 = false;
+    }
+}
+/// `Enderman.playStareSound`: at most once in 400 ticks (`lastStareSound`,
+/// kept in `scratch[0]` as its tick + 1, 0 for never), stamped even when the
+/// enderman is silent, which plays nothing; at the eyes.
+fn play_stare_sound(m: &mut Mob, events: &mut Vec<MobEvent>) {
+    let now = m.age as i32;
+    let last = m.extra.scratch[0];
+    if last != 0 && now < last - 1 + 400 {
+        return;
+    }
+    m.extra.scratch[0] = now + 1;
+    if !m.silent {
+        events.push(MobEvent::Sound(
+            "entity.enderman.stare",
+            [m.position.x, m.eye_y(), m.position.z],
+            2.5,
+            1.0,
+        ));
+    }
 }
 /// Whether a hit teleports the enderman away instead of hurting it: any
 /// projectile, unless it rides something (`!isPassenger()`).
@@ -219,20 +300,38 @@ pub fn on_damage(m: &mut Mob, source: &Damage) -> bool {
     true
 }
 pub fn after_hurt(m: &mut Mob, source: &Damage) {
-    // A thrown potion's hit (`indirect_magic`, which only a splash potion
-    // deals to a mob) leaves `Enderman.hurtServer` before the random chance:
+    // A thrown potion's hit (`indirect_magic` with the potion as the direct
+    // entity, `Mob::damage_by`) and a projectile it dodges leave
+    // `Enderman.hurtServer` before the random chance:
     // `repeatedlyTryToTeleport` replaces it.
-    if source.kind != super::DamageKind::IndirectMagic
-        && source.attacker.is_none()
-        && m.random.next_int_bound(10).unwrap_or(0) != 0
-    {
+    if !dodges(m, source) && source.kind != super::DamageKind::IndirectMagic {
+        teleport_chance(m, source);
+    }
+}
+/// `Enderman.hurtServer`'s `!(source.getEntity() instanceof LivingEntity) &&
+/// random.nextInt(10) != 0`: a teleport after the hurt.
+pub fn teleport_chance(m: &mut Mob, source: &Damage) {
+    if source.attacker.is_none() && m.random.next_int_bound(10).unwrap_or(0) != 0 {
         m.extra.counter2 = 1;
     }
 }
-/// Pending teleports (repeatedlyTryToTeleport: up to 64 tries).
+/// Enderman.aiStep: never jumps; the teleports a hurt left run; then
+/// `updatePersistentAnger(level, true)`: holding a target names it and keeps
+/// 20 to 39 seconds of anger running, which outlast a lost target (a daylight
+/// teleport, a reload).
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
-    // Enderman.aiStep: never jumps.
     m.ai.jumping = false;
+    run_pending_teleports(m, w, events);
+    super::tame::update_persistent_anger(m, w);
+}
+/// `EndermanLookForPlayerGoal.isAngerInducing`: a player staring at it, or one
+/// it is angry at (`NeutralMob.isAngryAt`).
+fn anger_inducing(m: &Mob, w: &MobWorld) -> bool {
+    stared_at(m, w) || super::tame::angry_at_player(m, w)
+}
+/// The teleports `hurtServer` asked for (`teleport()`, or
+/// `repeatedlyTryToTeleport`: up to 64 tries).
+pub fn run_pending_teleports(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if m.extra.counter2 > 0 {
         let tries = m.extra.counter2;
         m.extra.counter2 = 0;
@@ -248,10 +347,6 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
                 break;
             }
         }
-    }
-    if (m.fluids.in_water || super::ai::in_rain(m, w)) && m.alive() {
-        // Hurt by water: teleport away.
-        m.extra.counter2 = m.extra.counter2.max(1);
     }
 }
 /// EndermanModel.setupAnim: half-speed clamped limbs, held-block arms, creepy head.
@@ -285,14 +380,16 @@ impl Goal for FreezeWhenLookedAt {
         if m.ai.target != Some(Who::Player) {
             return false;
         }
-        let Some(p) = &cx.w.player else { return false };
+        let Some(p) = cx.w.selected_player() else {
+            return false;
+        };
         m.distance_sqr(p.position) <= 256.0 && stared_at(m, cx.w)
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.nav_stop();
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        if let Some(p) = &cx.w.player {
+        if let Some(p) = cx.w.selected_player() {
             let at = [p.position.x, p.eye[1], p.position.z];
             m.look_at(at);
         }
@@ -312,52 +409,53 @@ impl Goal for LookForPlayer {
         TARGET
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(p) = &cx.w.player else { return false };
+        let Some(p) = cx.w.selected_player() else {
+            return false;
+        };
         self.pending = p.alive
             && !p.creative
+            && !p.spectator
             && m.distance_sqr(p.position) <= m.attrs.follow_range.powi(2)
-            && stared_at(m, cx.w);
+            && anger_inducing(m, cx.w)
+            // startAggroTargetConditions is forCombat(): in sight (a stare is).
+            && m.sees(cx.w, Who::Player);
         self.pending
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         self.aggro = reduced(5);
         self.teleport = 0;
-        // setBeingStaredAt: play the stare sound.
-        m.extra.counter = m.age as i32;
+        // `Enderman.setBeingStaredAt` syncs the stare; the target timer starts
+        // only when a target is assigned.
+        m.extra.flag2 = true;
     }
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         self.pending = false;
-        m.ai.target = None;
+        m.set_ai_target(cx.w, None);
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        let Some(p) = cx.w.player.clone() else {
+        let Some(p) = cx.w.selected_player().cloned() else {
             return false;
         };
         if self.pending {
-            if !stared_at(m, cx.w) {
+            if !anger_inducing(m, cx.w) {
                 return false;
             }
             m.turn_to(p.eye, 10.0, 10.0);
             return true;
         }
-        p.alive
-            && !p.creative
-            && m.ai.target == Some(Who::Player)
-            && m.distance_sqr(p.position) <= m.attrs.follow_range.powi(2)
+        // continueAggroTargetConditions: forCombat().ignoreLineOfSight(),
+        // which has no range: the target is kept however far it goes.
+        p.alive && !p.creative && !p.spectator && m.ai.target == Some(Who::Player)
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.player.clone() else { return };
+        let Some(p) = cx.w.selected_player().cloned() else {
+            return;
+        };
         if self.pending {
             self.aggro -= 1;
             if self.aggro <= 0 {
                 self.pending = false;
-                m.ai.target = Some(Who::Player);
-                cx.events.push(MobEvent::Sound(
-                    "entity.enderman.stare",
-                    m.center(),
-                    2.5,
-                    1.0,
-                ));
+                m.set_ai_target(cx.w, Some(Who::Player));
             }
         } else if m.ai.target == Some(Who::Player) && !m.extra.passenger {
             if stared_at(m, cx.w) {
@@ -392,7 +490,7 @@ impl Goal for TakeBlock {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // EndermanTakeBlockGoal.canUse: needs mobGriefing, checked before the draw.
         m.extra.carried.is_none()
-            && cx.w.mob_griefing
+            && cx.w.can_grief(m.id)
             && m.random.next_int_bound(reduced(20)).unwrap_or(1) == 0
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -404,32 +502,38 @@ impl Goal for TakeBlock {
         if !cx.w.has_tag("minecraft:enderman_holdable", &name) {
             return;
         }
-        // Reachable: the clip from the mob's column hits this block first.
+        // Reachable: the OUTLINE clip from the mob's column, at the block's
+        // height, hits this block first; a miss reports the end's block, as
+        // does a clip that starts where it ends.
         let from = Vec3::new(
             m.position.x.floor() + 0.5,
             f64::from(y) + 0.5,
             m.position.z.floor() + 0.5,
         );
         let to = Vec3::new(f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5);
-        let dx = (x - m.position.x.floor() as i32).abs() + (z - m.position.z.floor() as i32).abs();
-        if dx > 0
-            && !cx.w.clear_between(
-                from,
-                Vec3::new(
-                    to.x - (to.x - from.x) * 0.3,
-                    to.y,
-                    to.z - (to.z - from.z) * 0.3,
-                ),
-                false,
-            )
+        if cx
+            .w
+            .outline_hit(from, to)
+            .is_some_and(|hit| hit != [x, y, z])
         {
             return;
         }
-        cx.events.push(MobEvent::SetBlock {
+        // Enderman.takeBlock: the carried block is normalized to its
+        // default state; the BLOCK_DESTROY event below keeps the real one.
+        let carried = cx.w.registry.default_state(&name).unwrap_or(state);
+        cx.events.push(MobEvent::TakeBlock {
+            mob: m.id,
             pos: [x, y, z],
-            state: cx.w.world.air,
+            state: carried,
         });
-        m.extra.carried = Some(state);
+        // level.gameEvent(BLOCK_DESTROY, pos, Context.of(enderman, blockState)).
+        cx.events.push(MobEvent::GameEvent {
+            event: "minecraft:block_destroy",
+            at: [f64::from(x) + 0.5, f64::from(y) + 0.5, f64::from(z) + 0.5],
+            source: m.id,
+            state,
+        });
+        m.extra.carried = Some(carried);
     }
 }
 /// EndermanLeaveBlockGoal
@@ -443,7 +547,7 @@ impl Goal for LeaveBlock {
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         // EndermanLeaveBlockGoal.canUse: needs mobGriefing, checked before the draw.
         m.extra.carried.is_some()
-            && cx.w.mob_griefing
+            && cx.w.can_grief(m.id)
             && m.random.next_int_bound(reduced(2000)).unwrap_or(1) == 0
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
@@ -453,26 +557,26 @@ impl Goal for LeaveBlock {
         let x = (m.position.x - 1.0 + m.random.next_double() * 2.0).floor() as i32;
         let y = (m.position.y + m.random.next_double() * 2.0).floor() as i32;
         let z = (m.position.z - 1.0 + m.random.next_double() * 2.0).floor() as i32;
-        let target = cx.w.world.block(x, y, z);
-        let below = cx.w.world.block(x, y - 1, z);
-        let bf = cx.w.facts.get(below);
-        let block = Aabb::new(
+        let area = Aabb::new(
             Vec3::new(f64::from(x), f64::from(y), f64::from(z)),
             Vec3::new(f64::from(x + 1), f64::from(y + 1), f64::from(z + 1)),
         );
-        let free = !cx.w.others_near(block).any(|s| s.bounds.intersects(block));
-        if cx.w.facts.is_air(target)
-            && !cx.w.facts.is_air(below)
-            && &*bf.name != "minecraft:bedrock"
-            && bf.full_collision
-            && free
-        {
-            cx.events.push(MobEvent::SetBlock {
-                pos: [x, y, z],
-                state: carried,
-            });
-            m.extra.carried = None;
-        }
+        // Keep the per-mob occupancy view: later mobs have not moved yet.
+        // `getEntities(this.enderman, ..)` leaves the enderman out; the game
+        // adds the entities that are not mobs.
+        let occupants =
+            cx.w.others_near(area)
+                .filter(|s| s.id != m.id)
+                .map(|s| s.bounds)
+                .collect();
+        // Game owns the mutable level, its scheduled ticks, RNG and shape hooks.
+        // Defer the complete attempt, including failed candidates' shape updates.
+        cx.events.push(MobEvent::EndermanPlaceBlock {
+            mob: m.id,
+            pos: [x, y, z],
+            carried,
+            occupants,
+        });
     }
 }
 
@@ -486,38 +590,29 @@ pub fn carried_block_tool() -> ItemStack {
     axe
 }
 
-/// `Enderman.dropCustomDeathLoot`: `BlockState.getDrops` of the carried
-/// state with [`carried_block_tool`] and the enderman as `this` entity,
-/// drawing from the block table's random sequence (`sequences`: the world's
-/// sequences and seed), else `random` (the level random).
-pub fn carried_block_drops(
-    items: &Items,
-    registry: &BlockRegistry,
-    state: BlockStateId,
-    random: &mut impl RandomSource,
-    sequences: Option<(&mut RandomSequences, i64)>,
-) -> Vec<ItemStack> {
-    let tool = carried_block_tool();
-    items
-        .block_drops_exploded(
-            registry,
-            state,
-            Some(&tool),
-            &[],
-            random,
-            sequences,
-            None,
-            true,
-        )
-        .into_iter()
-        .filter(|s| s.count > 0 && &*s.item != "minecraft:air")
-        .collect()
+/// `Enderman.dropCustomDeathLoot`: `BlockState.getDrops`' parameters for a
+/// carried block, `tool` being [`carried_block_tool`] and the enderman `this`.
+pub fn carried_block_roll(tool: &ItemStack) -> BlockLootRoll<'_> {
+    BlockLootRoll {
+        held: Some(tool),
+        breaker: true,
+        ..Default::default()
+    }
 }
 
+/// `spawnAtLocation` leaves out empty stacks.
+pub fn carried_block_drop_kept(stack: &ItemStack) -> bool {
+    stack.count > 0 && &*stack.item != "minecraft:air"
+}
+
+#[cfg(test)]
+#[path = "enderman_anger_tests.rs"]
+mod anger_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mobs::DamageKind;
+    use horizon_world::registry::BlockRegistry;
     use std::sync::Arc;
 
     fn enderman() -> Mob {
@@ -550,6 +645,7 @@ mod tests {
     /// `repeatedlyTryToTeleport` returns before drawing; `teleport()` still
     /// draws its three values first.
     #[test]
+    #[ignore = "daily"]
     fn a_seated_enderman_never_teleports() {
         let build = |world: &mut crate::world::World, registry: &BlockRegistry| {
             let stone = registry.default_state("minecraft:stone").unwrap();
@@ -570,7 +666,21 @@ mod tests {
             let mut events = Vec::new();
             let mut free = enderman();
             assert!((0..64).any(|_| teleport_random(&mut free, w, &mut events)));
-            assert!(!events.is_empty());
+            assert!(
+                events
+                    .iter()
+                    .any(|e| matches!(e, MobEvent::EntityEvent { event: 46, .. })),
+                "entity event 46: {events:?}"
+            );
+
+            // No mod installed: a teleport try draws its three values and nothing else.
+            let mut tried = enderman();
+            let mut expected = enderman().random;
+            teleport_random(&mut tried, w, &mut events);
+            expected.next_double();
+            expected.next_int_bound(64).unwrap();
+            expected.next_double();
+            assert_eq!(tried.random.next_int(), expected.next_int());
 
             let mut seated = enderman();
             seated.extra.passenger = true;
@@ -600,6 +710,7 @@ mod tests {
     /// (`WorldBorder.clampVec3ToBound`), so an enderman never lands outside
     /// it (#7080). A border of size 10 around the origin ends at x = 5.
     #[test]
+    #[ignore = "daily"]
     fn an_enderman_teleports_inside_the_world_border() {
         let build = |world: &mut crate::world::World, registry: &BlockRegistry| {
             let stone = registry.default_state("minecraft:stone").unwrap();
@@ -625,6 +736,7 @@ mod tests {
             assert_eq!(free.position, Vec3::new(20.5, 0.0, 0.5), "no border");
 
             let w = MobWorld {
+                goal_host: None,
                 border: Some(&border),
                 ..w.clone()
             };
@@ -648,7 +760,9 @@ mod tests {
     /// block comes back as a grass block (not dirt) and a nylium as itself.
     #[test]
     fn a_killed_enderman_drops_its_carried_block() {
+        use crate::items::Items;
         use crate::mobs::drops;
+        use crate::random_sequences::RandomSequences;
         use horizon_world::loot::{LootData, PackOverlay};
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.local/horizon-client")
@@ -659,16 +773,19 @@ mod tests {
         let assets = crate::assets::Assets::load(&root).unwrap();
         let registry = assets.registry;
         let facts = crate::blocks::BlockFacts::load(&root, registry).unwrap();
-        let items = Items::load(&root, registry, &facts, &PackOverlay::NONE).unwrap();
-        let loot = LootData::load(&root, &PackOverlay::NONE).unwrap();
+        let defaults = horizon_world::item_defaults::read(&root).unwrap();
+        let items = Items::load(&root, registry, &facts, &PackOverlay::NONE, &defaults).unwrap();
+        let loot = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
         let death = |mob_drops| drops::Death {
             loot: &loot,
             damage: None,
             player: None,
+            player_killed: false,
             luck: 0.0,
             vehicle: None,
             mob_drops,
             world_seed: 0,
+            raid_at: false,
         };
         let mut sequences = RandomSequences::default();
         let mut random = horizon_core::random::LegacyRandom::new(0);
@@ -679,17 +796,22 @@ mod tests {
         ] {
             let mut m = enderman();
             m.extra.carried = registry.default_state(block);
-            let (out, _) = drops::die(&mut m, &death(true), &mut sequences);
+            let (out, _) = drops::die(
+                &mut m,
+                &death(true),
+                &mut sequences,
+                &mut crate::mobs::world::level_random(0),
+            );
             let dropped: Vec<String> = out
                 .into_iter()
                 .flat_map(|d| match d {
-                    drops::Drop::CarriedBlock(state) => carried_block_drops(
-                        &items,
-                        registry,
-                        state,
-                        &mut random,
-                        Some((&mut sequences, 0)),
-                    ),
+                    drops::Drop::CarriedBlock(state) => {
+                        let tool = carried_block_tool();
+                        let roll = carried_block_roll(&tool);
+                        let stacks = Some((&mut sequences, 0));
+                        let stacks = items.block_drops(registry, state, roll, &mut random, stacks);
+                        stacks.into_iter().filter(carried_block_drop_kept).collect()
+                    }
                     _ => Vec::new(),
                 })
                 .map(|s| format!("{} {}", s.item, s.count))
@@ -699,11 +821,70 @@ mod tests {
         // doMobLoot off: no dropCustomDeathLoot, so no block either.
         let mut m = enderman();
         m.extra.carried = registry.default_state("minecraft:grass_block");
-        let (out, _) = drops::die(&mut m, &death(false), &mut sequences);
+        let (out, _) = drops::die(
+            &mut m,
+            &death(false),
+            &mut sequences,
+            &mut crate::mobs::world::level_random(0),
+        );
         assert!(
             !out.iter()
                 .any(|d| matches!(d, drops::Drop::CarriedBlock(_))),
             "{out:?}"
         );
     }
+
+    /// `EndermanLookForPlayerGoal` finds its player with
+    /// `TargetingConditions.forCombat()`, which never picks a spectator: a
+    /// spectator staring at an enderman does not start the anger goal.
+    #[test]
+    #[ignore = "daily"]
+    fn a_spectator_staring_does_not_anger_an_enderman() {
+        use crate::mobs::world::{test_player, with_test_world};
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, _| {
+            for spectator in [false, true] {
+                let mut world = w.clone();
+                let mut m = enderman();
+                m.position = Vec3::new(0.5, 64.0, 0.5);
+                let mut p = test_player(Vec3::new(2.5, 64.0, 0.5));
+                p.spectator = spectator;
+                let dx = m.position.x - p.position.x;
+                let dy = m.eye_y() - p.eye[1];
+                let dz = m.position.z - p.position.z;
+                let len = (dx * dx + dy * dy + dz * dz).sqrt();
+                p.look = [dx / len, dy / len, dz / len];
+                world.player = Some(p);
+                m.ai.goals.add(
+                    1,
+                    LookForPlayer {
+                        pending: false,
+                        aggro: 0,
+                        teleport: 0,
+                    },
+                );
+                let mut lr = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                goals.tick(&mut m, &mut cx);
+                outcomes.push(goals.is_running("LookForPlayer"));
+                m.ai.goals = goals;
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            vec![true, false],
+            "a survival player's stare angers it; a spectator's does not"
+        );
+    }
 }
+#[cfg(test)]
+#[path = "enderman_block_stare_tests.rs"]
+mod block_stare_tests;

@@ -5,13 +5,104 @@ use serde::Deserialize;
 pub const MANIFEST: &str = "horizon-shaders.toml";
 /// The manifest schema this build reads.
 pub const SCHEMA: u32 = 1;
-/// The shader API line this build serves: the stages, their signatures and
-/// the inputs a pack's WGSL may read.
-pub const API: &str = "0.1";
-/// Full-screen passes a pack may chain.
-pub const MAX_POST_PASSES: usize = 8;
-/// Options a pack may declare.
-pub const MAX_OPTIONS: usize = 64;
+/// The shader API line this build serves: what a manifest's `api` names, the templates write,
+/// and the game and the registry take (docs/api/stability.md).
+pub const API: &str = "0.2";
+
+/// `[frame] blend`: what the frame stores, and so how see-through draws blend.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Blend {
+    /// Vanilla's gamma, values above 1 kept: Horizon encodes a stage's result before it is
+    /// stored and blended.
+    #[default]
+    Gamma,
+    /// Linear light: glass, water and smoke blend as light does.
+    Linear,
+}
+
+/// `[frame] primaries`: the primaries of every colour a stage reads or returns.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Primaries {
+    /// BT.709 (sRGB).
+    #[default]
+    Bt709,
+    /// BT.2020, for colours outside sRGB. Needs `[frame] blend = "linear"`.
+    Bt2020,
+}
+
+/// `[material] coverage` and `[entity] coverage`: which alpha decides whether a point of the
+/// stage's surface is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Coverage {
+    /// The engine's, as Horizon's own draw: the alpha test on the sampled texture (and, for
+    /// entities, the layer's opacity), and the stage may not `discard`. The returned alpha is
+    /// translucent terrain's opacity only; an entity's is ignored.
+    #[default]
+    Engine,
+    /// The returned alpha drives the alpha test, and the stage may `discard`.
+    Pack,
+}
+
+impl Coverage {
+    /// The `coverage` key of `stage`, `[{name}]` in the manifest.
+    fn parse(stage: Option<&Stage>, name: &str) -> Result<Self, String> {
+        match stage.and_then(|s| s.coverage.as_deref()) {
+            None | Some("engine") => Ok(Coverage::Engine),
+            Some("pack") => Ok(Coverage::Pack),
+            Some(c) => Err(format!("{name}.coverage {c:?}: engine or pack")),
+        }
+    }
+}
+
+/// `[frame] fog`: who fogs what the pack's stages draw.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Fog {
+    /// Horizon mixes vanilla's fog over the material and entity stages' results.
+    #[default]
+    Engine,
+    /// The pack fogs them itself: Horizon skips its fog there, and every stage's prelude has
+    /// `vanilla_fog`.
+    Pack,
+}
+
+/// `[frame] jitter`: whether Horizon moves the world's projection by TAA's sub-pixel offset
+/// every frame under the pack's own `[[post]]` chain, and says it in `frame.jitter`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum Jitter {
+    /// `false` or absent: no offset while the pack's post chain draws the frame.
+    #[default]
+    Off,
+    /// `true`: the offset every frame.
+    On,
+    /// The id of an option: the offset while it is not 0 (a bool on, a number other than 0),
+    /// as the pack's temporal pass runs.
+    While(String),
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum RawJitter {
+    On(bool),
+    While(String),
+}
+
+impl Primaries {
+    /// `Frame.luminance`: the weights that give a colour's luminance in these primaries.
+    pub const fn luminance(self) -> [f32; 3] {
+        match self {
+            Primaries::Bt709 => [0.2126, 0.7152, 0.0722],
+            Primaries::Bt2020 => [0.2627, 0.6780, 0.0593],
+        }
+    }
+}
+/// Full-screen passes a pack may chain: room for a traced GI chain (bloom, AO, ReSTIR pick,
+/// neighbours, shade and filter, a temporal denoise, light probes, bounce, each with its kept
+/// copy), which takes about 32. Nothing bounds what they cost: `budget.gpu_ms` is metadata a
+/// pack declares, only its range is checked; the post target memory bounds their outputs.
+pub const MAX_POST_PASSES: usize = 40;
+/// Options a pack may declare: a ray-traced pack with pages for water, clouds, sky, lights and
+/// materials declares about 80.
+pub const MAX_OPTIONS: usize = 128;
 /// Settings pages a pack may declare, and the items one page may hold.
 pub const MAX_PAGES: usize = 32;
 pub const MAX_PAGE_ITEMS: usize = 64;
@@ -24,6 +115,11 @@ pub const MAX_TEXTURES: usize = 8;
 pub const MAX_TEXTURE_SIZE: u32 = 2048;
 /// `[[lights]]` entries a manifest may declare.
 pub const MAX_LIGHTS: usize = 256;
+/// `[[entity_materials]]` entries a manifest may declare.
+pub const MAX_ENTITY_MATERIALS: usize = 64;
+/// The highest `[[entity_materials]]` id: the 16 bits the entity entries keep it in (from bit 16
+/// of their flags, above the tier's 8).
+pub const MAX_ENTITY_MATERIAL_ID: u32 = 65535;
 /// `[[particle_lights]]` entries a manifest may declare.
 pub const MAX_PARTICLE_LIGHTS: usize = 32;
 /// Sprite tags a pack may declare: the bits of `MaterialInput.tags`.
@@ -36,8 +132,6 @@ pub struct Manifest {
     pub id: String,
     pub name: String,
     pub version: String,
-    /// The API line the pack is written for.
-    pub api: String,
     pub description: String,
     pub authors: Vec<String>,
     pub license: Option<String>,
@@ -51,6 +145,26 @@ pub struct Manifest {
     pub weather: Option<Stage>,
     /// Full-screen passes, in the order they run.
     pub post: Vec<Stage>,
+    /// The picture for the display, after the post chain (Horizon's tone curve when absent).
+    pub tonemap: Option<Stage>,
+    /// The lit colour of entities, block entities, items and particles (Horizon's own when
+    /// absent). The game draws entities and block entities through it so far.
+    pub entity: Option<Stage>,
+    /// `[frame] blend`.
+    pub blend: Blend,
+    /// `[frame] primaries`.
+    pub primaries: Primaries,
+    /// `[material] coverage`.
+    pub material_coverage: Coverage,
+    /// `[entity] coverage`.
+    pub entity_coverage: Coverage,
+    /// 0.2, `[entity] surface`: the entity stage gets `set_surface` and writes the post stage's
+    /// `scene_surface` where an entity shows, as the material stage does for solid terrain.
+    pub entity_surface: bool,
+    /// `[frame] fog`.
+    pub fog: Fog,
+    /// `[frame] jitter`.
+    pub jitter: Jitter,
     pub options: Vec<PackOption>,
     /// How the settings page lays the options out; the first page is the one it opens on.
     /// Empty: one page with every option.
@@ -67,12 +181,78 @@ pub struct Manifest {
     /// Particles that join the frame's coloured lights (`MaterialInput.colored_light`): the first
     /// entry naming a particle wins.
     pub particle_lights: Vec<ParticleLight>,
+    /// `EntityInput.entity_material` by the entity's type, block entity's block, or item id: the
+    /// first entry with a matching pattern wins (`entity_material`).
+    pub entity_materials: Vec<EntityMaterial>,
     pub budget: Budget,
     /// When the material stage's water mirror (`reflection`) is drawn.
     pub reflection: Option<Reflection>,
     /// The shadow map the material and post stages read, if the pack asks for one.
     pub shadow: Option<Shadow>,
+    /// Relief as geometry near the camera, if the pack asks for it; needs `[material]`.
+    pub displacement: Option<Displacement>,
+    /// 0.2: the scene that tracing stages read, if the pack asks for it; needs `[[post]]`,
+    /// `[[before_world]]`, `[material]` or `[entity]`.
+    pub ray_tracing: Option<RayTracing>,
+    /// 0.2: the motion guide the post stage's `motion_at` reads, if the pack asks for it;
+    /// needs `[[post]]`.
+    pub motion: Option<Motion>,
+    /// Whether post passes may read the color and depth before translucent terrain.
+    pub post_opaque: bool,
+    /// 0.2: kept resources and compute passes.
+    pub kept: crate::kept::Kept,
 }
+
+/// `[ray_tracing]` (0.2): the pack's post passes, and its material, entity, compute and `[[before_world]]`
+/// stages where they call them, get `trace`, `trace_layers` and the other trace functions, which read the terrain around the
+/// camera where the device traces rays (`frame.has_ray_tracing`) and miss where it doesn't.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct RayTracing {
+    /// `lights = true`: the stages whose files name them get the light sources around the
+    /// camera (`RayLight`, `ray_light`, `ray_lights_near`, ...), and the names are taken. Off,
+    /// the pack is built as without the key.
+    #[serde(default)]
+    pub lights: bool,
+    /// `step = true`: the stages whose files name one of its names (`trace_step`, `RayCandidate`,
+    /// the `candidate_` functions, `RAY_PASS`, `RAY_STOP`, `RAY_END`) get `trace_step`, which
+    /// runs one ray query and hands every candidate to the pack's own `ray_step` with the pack's
+    /// own `RayState`, and the names are taken. Off, the pack is built as without the key.
+    #[serde(default)]
+    pub step: bool,
+}
+
+/// `[motion]` (0.2): the pack's post passes get `scene_motion`, `motion_at`, `MotionData` and
+/// the `MOTION_` kinds, how each pixel's surface moved since last frame. No keys yet.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Motion {}
+
+/// `[displacement]`: within `distance` of the camera, the faces of solid terrain whose
+/// resource pack textures have LabPBR heights are drawn as a grid of `cells` by `cells`, each
+/// corner moved along the face's normal by the material stage's
+/// `fn displacement(input: DisplacementInput) -> f32`: relief that is geometry, which
+/// occludes itself, writes its depth and is lit at its true place.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Displacement {
+    /// How far from the camera faces are displaced, in blocks; the relief eases out over the
+    /// last quarter.
+    pub distance: f32,
+    /// The grid's cells along a face's side (fewer where the textures have fewer texels).
+    pub cells: u32,
+    /// The `bool` option that turns it on, if any (else it is always on).
+    pub option: Option<String>,
+    /// A `choice` option whose values are cell counts, if any: the player's value replaces
+    /// `cells`.
+    pub cells_option: Option<String>,
+    /// A `bool` option, if any: while it is on each cell is a flat step with walls, the
+    /// height map's texels standing out sharply, rather than a smooth surface through them.
+    pub steps_option: Option<String>,
+}
+
+/// How far from the camera `[displacement]` reaches, in blocks, and its grid's cells a side.
+pub const DISPLACEMENT_DISTANCES: std::ops::RangeInclusive<f32> = 4.0..=32.0;
+pub const DISPLACEMENT_CELLS: std::ops::RangeInclusive<u32> = 4..=64;
 
 /// `[shadow]`: the renderer draws the solid terrain and entities as the sun (the moon by night)
 /// sees them into a square depth map each frame, which the material and post stages read.
@@ -89,12 +269,58 @@ pub struct Shadow {
     /// a full shadow, say, whatever holes they show.
     #[serde(default)]
     pub solid_materials: Vec<u32>,
+    /// The option the map is drawn while it is not 0 (a bool on, a number other than 0), if
+    /// any: while it is 0 there is no map and no shadow pass, and `has_shadow` reads 0.
+    #[serde(default)]
+    pub option: Option<String>,
+    /// An `int` option, or a `choice` whose values are numbers, if any: the player's value
+    /// replaces `resolution`.
+    #[serde(default)]
+    pub resolution_option: Option<String>,
+    /// An `int` option, or a `choice` whose values are numbers, if any: the player's value
+    /// replaces `distance`.
+    #[serde(default)]
+    pub distance_option: Option<String>,
+}
+
+impl Default for Shadow {
+    /// `[shadow]` with no keys.
+    fn default() -> Self {
+        Shadow {
+            resolution: default_shadow_resolution(),
+            distance: default_shadow_distance(),
+            solid_materials: Vec::new(),
+            option: None,
+            resolution_option: None,
+            distance_option: None,
+        }
+    }
 }
 
 /// The shadow map's side, in texels.
 pub const SHADOW_RESOLUTIONS: std::ops::RangeInclusive<u32> = 256..=8192;
 /// Half the side of the square the shadow map covers, in blocks.
 pub const SHADOW_DISTANCES: std::ops::RangeInclusive<f32> = 32.0..=512.0;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawDisplacement {
+    #[serde(default = "default_displacement_distance")]
+    distance: f32,
+    #[serde(default = "default_displacement_cells")]
+    cells: u32,
+    option: Option<String>,
+    cells_option: Option<String>,
+    steps_option: Option<String>,
+}
+
+fn default_displacement_distance() -> f32 {
+    12.0
+}
+
+fn default_displacement_cells() -> u32 {
+    16
+}
 
 fn default_shadow_resolution() -> u32 {
     2048
@@ -136,6 +362,42 @@ pub struct ParticleLight {
     pub particles: Vec<String>,
     pub color: [f32; 3],
     pub reach: f32,
+}
+
+/// `[[entity_materials]]`: `EntityInput.entity_material` is `id` on the entities of the types
+/// `entities` names, the block entities of the blocks `block_entities` names and the items
+/// `items` names.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct EntityMaterial {
+    /// 1 to `MAX_ENTITY_MATERIAL_ID`: 0 is the id of what no entry names.
+    pub id: u32,
+    /// Entity types such as `minecraft:spider` (the namespace defaults to `minecraft`), each with
+    /// any number of `*` matching any run of characters.
+    #[serde(default)]
+    pub entities: Vec<String>,
+    /// Blocks such as `minecraft:chest` or `*_sign`, as `entities`.
+    #[serde(default)]
+    pub block_entities: Vec<String>,
+    /// Items such as `minecraft:diamond_sword` or `*_ingot`, as `entities`.
+    #[serde(default)]
+    pub items: Vec<String>,
+}
+
+/// The `id` of the first of `materials` naming `name` (`namespace:path`) as what `kind` draws,
+/// numbered as `EntityInput.kind`: an entity type (0), a block entity's block (1) or an item (2);
+/// 0 when none does, and for every other kind.
+pub fn entity_material(materials: &[EntityMaterial], name: &str, kind: u32) -> u32 {
+    let names = |m: &EntityMaterial| {
+        let patterns = match kind {
+            0 => &m.entities,
+            1 => &m.block_entities,
+            2 => &m.items,
+            _ => return false,
+        };
+        patterns.iter().any(|pattern| sprite_matches(pattern, name))
+    };
+    materials.iter().find(|m| names(m)).map_or(0, |m| m.id)
 }
 
 /// `[[lights]]`: the colour of the block light from some blocks, as the material stage reads
@@ -240,22 +502,39 @@ pub struct Stage {
     /// Shown in the GPU time overlay; the file name when absent.
     #[serde(default)]
     pub name: Option<String>,
-    /// The material stage only: whether Horizon applies its fog after the pack's colour
-    /// (true when absent); false for a pack that fogs its surfaces itself.
+    /// No longer a key (`[frame] fog` replaced `[material] fog`): read only to say so.
     #[serde(default)]
     pub fog: Option<bool>,
+    /// The material and entity stages only: `"engine"` (when absent) or `"pack"`,
+    /// `Manifest::material_coverage` and `Manifest::entity_coverage`.
+    #[serde(default)]
+    pub coverage: Option<String>,
+    /// 0.2, the entity stage only: whether it gets `set_surface` and writes the post stage's
+    /// `scene_surface` where an entity shows (false when absent), `Manifest::entity_surface`.
+    #[serde(default)]
+    pub surface: Option<bool>,
     /// The sky stage only: whether Minecraft's clouds still draw (true when absent); false for
     /// a pack whose sky draws its own.
     #[serde(default)]
     pub clouds: Option<bool>,
     /// The sky stage only: whether Minecraft's sun still draws over the sky (true when absent);
-    /// false for a pack whose sky draws its own. The moon stays.
+    /// false for a pack whose sky draws its own.
     #[serde(default)]
     pub sun: Option<bool>,
+    /// The sky stage only: whether Minecraft's moon still draws over the sky (true when absent);
+    /// false for a pack whose sky draws its own.
+    #[serde(default)]
+    pub moon: Option<bool>,
     /// The sky stage only: whether Minecraft's stars still draw over the sky (true when absent);
     /// false for a pack whose sky draws its own.
     #[serde(default)]
     pub stars: Option<bool>,
+    /// The sky stage only: how far the sun's and moon's path is tilted, in degrees about the
+    /// world's X axis (0 when absent), as `shaders/` packs' `sunPathRotation`: it turns
+    /// `sun_direction`, `moon_direction`, `light_direction`, the shadow camera and the sun, moon
+    /// and stars Minecraft draws over the sky. Within `SUN_PATH_ROTATIONS`.
+    #[serde(default)]
+    pub sun_path_rotation: Option<f32>,
     /// A post pass only: its target's size against the world's, 1, 0.5 or 0.25 (1 when
     /// absent); below 1 the pass writes an `output`.
     #[serde(default)]
@@ -265,12 +544,33 @@ pub struct Stage {
     /// chain's last picture.
     #[serde(default)]
     pub output: Option<String>,
+    /// 0.2, a `[[post]]` entry only: a compute dispatch in the chain, not a pass that draws.
+    #[serde(default)]
+    pub compute: bool,
+    /// 0.2, a compute pass only (`compute = true`, `[[before_world]]`): its invocations.
+    #[serde(default)]
+    pub dispatch: Option<crate::kept::Dispatch>,
+    /// 0.2, a compute pass only: its workgroup's size.
+    #[serde(default)]
+    pub workgroup: Option<[u32; 3]>,
+    /// 0.2: the `[[resource]]` names the pass reads, `x` this frame's, `x_previous` last frame's.
+    #[serde(default)]
+    pub reads: Vec<String>,
+    /// 0.2, a compute pass only: the `[[resource]]` names it writes.
+    #[serde(default)]
+    pub writes: Vec<String>,
 }
 
 /// The scales a post pass may draw at.
 pub const POST_SCALES: [f32; 3] = [1.0, 0.5, 0.25];
-/// The most targets a pack's post passes may write.
-pub const MAX_POST_TARGETS: usize = 4;
+/// The tilts `[sky] sun_path_rotation` may take, in degrees.
+pub const SUN_PATH_ROTATIONS: std::ops::RangeInclusive<f32> = -90.0..=90.0;
+/// The most `[[post]] output`s a pack may write: bindings 32 to 47, below the scene's.
+pub const MAX_POST_TARGETS: usize = 16;
+/// The memory a pack's post targets may take, in render-size `rgba16float` textures: an
+/// `output` takes its `scale`², an R-relative kept texture its two versions at their size,
+/// `2 × scale² × bytes a texel / 8`.
+pub const POST_TARGET_BUDGET: u32 = 6;
 
 /// An option the player can change: a WGSL `override` constant of the
 /// same name, set when the pipelines are built.
@@ -355,6 +655,9 @@ struct Raw {
     weather: Option<Stage>,
     #[serde(default)]
     post: Vec<Stage>,
+    tonemap: Option<Stage>,
+    entity: Option<Stage>,
+    frame: Option<RawFrame>,
     #[serde(default)]
     options: Vec<RawOption>,
     #[serde(default)]
@@ -370,9 +673,21 @@ struct Raw {
     #[serde(default)]
     particle_lights: Vec<ParticleLight>,
     #[serde(default)]
+    entity_materials: Vec<EntityMaterial>,
+    #[serde(default)]
     budget: RawBudget,
     reflection: Option<Reflection>,
     shadow: Option<Shadow>,
+    displacement: Option<RawDisplacement>,
+    ray_tracing: Option<RayTracing>,
+    motion: Option<Motion>,
+    #[serde(default)]
+    post_opaque: bool,
+    kept: Option<crate::kept::RawKept>,
+    #[serde(default)]
+    resource: Vec<crate::kept::RawResource>,
+    #[serde(default)]
+    before_world: Vec<Stage>,
 }
 
 #[derive(Deserialize)]
@@ -389,6 +704,16 @@ struct RawOption {
     max: Option<toml::Value>,
     step: Option<f64>,
     values: Option<Vec<String>>,
+    resets: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFrame {
+    blend: Option<String>,
+    primaries: Option<String>,
+    fog: Option<String>,
+    jitter: Option<RawJitter>,
 }
 
 #[derive(Default, Deserialize)]
@@ -397,10 +722,25 @@ struct RawBudget {
     gpu_ms: Option<f64>,
 }
 
-/// `[[post]] scale` and `output`: scales from `POST_SCALES`, below 1 only with an output,
-/// the last pass drawing the picture itself, outputs named as WGSL names no other resource
-/// takes, each at one scale, `MAX_POST_TARGETS` at most.
-fn check_post_targets(post: &[Stage]) -> Result<(), String> {
+/// Whether `name` is taken from a pack's own WGSL names: by the post prelude's resources or, under
+/// `[ray_tracing]`, by its functions (the light sources' only with `lights = true`, the step's
+/// only with `step = true`), or, under
+/// `[motion]`, by the motion guide's `scene_motion` and `motion_at`, or as a word WGSL reserves.
+pub(crate) fn taken(name: &str, ray_tracing: Option<&RayTracing>, motion: bool) -> bool {
+    // The post prelude's functions `[ray_tracing]` brings.
+    let traced = [
+        "trace",
+        "trace_any",
+        "trace_layers",
+        "trace_any_layers",
+        "RAY_SOLID",
+        "RAY_TRANSLUCENT",
+        "RAY_ENTITY",
+        "hit_normal_map",
+        "hit_specular_map",
+        "block_pbr_maps",
+    ];
+    let guide = ["scene_motion", "motion_at"];
     let reserved = [
         "frame",
         "scene_color",
@@ -415,6 +755,38 @@ fn check_post_targets(post: &[Stage]) -> Result<(), String> {
         "shadow_color",
         "scene_surface",
     ];
+    reserved.contains(&name)
+        || (ray_tracing.is_some() && traced.contains(&name))
+        || (ray_tracing.is_some_and(|r| r.lights) && crate::stages::LIGHT_NAMES.contains(&name))
+        || (ray_tracing.is_some_and(|r| r.step) && crate::stages::STEP_NAMES.contains(&name))
+        || (motion && guide.contains(&name))
+        || naga::keywords::wgsl::RESERVED.contains(&name)
+}
+
+/// Whether `name` is a WGSL name a pack may give a target: `[a-z][a-z0-9_]*`, at most 32, not
+/// `horizon_`.
+pub(crate) fn target_name(name: &str) -> bool {
+    name.len() <= 32
+        && name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !name.starts_with("horizon_")
+}
+
+/// `[[post]] scale` and `output`: scales from `POST_SCALES`, below 1 only with an output,
+/// the last pass drawing the picture itself, outputs named as WGSL names no other resource
+/// takes (under `[ray_tracing]`, `ray_tracing`, nor its functions'; under `[motion]`, nor the
+/// guide's `scene_motion` and `motion_at`), each at one scale, `MAX_POST_TARGETS` at most, and
+/// with the R-relative kept textures within `POST_TARGET_BUDGET`. An output naming a kept
+/// texture writes it (`kept::kept_targets`).
+fn check_post_targets(
+    post: &[Stage],
+    ray_tracing: Option<&RayTracing>,
+    motion: bool,
+    kept: &[crate::kept::Resource],
+) -> Result<(), String> {
+    let kept_targets = crate::kept::kept_targets(post, kept)?;
     let mut targets: Vec<(&str, f32)> = Vec::new();
     for (i, p) in post.iter().enumerate() {
         let scale = p.scale.unwrap_or(1.0);
@@ -436,13 +808,10 @@ fn check_post_targets(post: &[Stage]) -> Result<(), String> {
             }
             continue;
         };
-        let valid = name.len() <= 32
-            && name.starts_with(|c: char| c.is_ascii_lowercase())
-            && name
-                .chars()
-                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
-            && !name.starts_with("horizon_");
-        if !valid || reserved.contains(&name.as_str()) {
+        if kept.iter().any(|r| r.name == *name) {
+            continue;
+        }
+        if !target_name(name) || taken(name, ray_tracing, motion) {
             return Err(format!(
                 "{}: output {name:?} is not a free WGSL name ([a-z][a-z0-9_]*, at most 32)",
                 p.file
@@ -465,6 +834,34 @@ fn check_post_targets(post: &[Stage]) -> Result<(), String> {
             targets.len()
         ));
     }
+    // In sixteenths of a render-size `rgba16float` texture, exact: a scale's square is 16, 4 or 1
+    // of them, and a kept texture's two versions take that times its 4, 8 or 16 bytes a texel
+    // over 4, at least 1.
+    let sixteenths = |scale: f32| {
+        [16, 4, 1][POST_SCALES
+            .iter()
+            .position(|&s| s == scale)
+            .expect("a checked scale")]
+    };
+    let mut costs: Vec<(&str, u32)> = targets.iter().map(|&(n, s)| (n, sixteenths(s))).collect();
+    costs.extend(kept_targets.into_iter().map(|(n, format, scale)| {
+        let bytes = u32::try_from(format.bytes()).expect("a texel's few bytes");
+        (n, sixteenths(scale) * bytes / 4)
+    }));
+    let used: u32 = costs.iter().map(|c| c.1).sum();
+    if used > 16 * POST_TARGET_BUDGET {
+        costs.sort_by_key(|c| std::cmp::Reverse(c.1));
+        let largest: Vec<String> = (costs.iter().take(3))
+            .map(|&(n, c)| format!("{n} {}", f64::from(c) / 16.0))
+            .collect();
+        return Err(format!(
+            "post targets take {} render-size rgba16float textures (an `output` its scale², an \
+             R-relative [[resource]] texture 2 × scale² × bytes a texel / 8); a pack may use \
+             {POST_TARGET_BUDGET}; largest: {}",
+            f64::from(used) / 16.0,
+            largest.join(", ")
+        ));
+    }
     Ok(())
 }
 
@@ -480,10 +877,40 @@ impl Manifest {
         }
         if raw.api != API {
             return Err(err(format!(
-                "written for shader API {}; this Horizon serves {API}",
+                "needs shader API {}; this Horizon serves {API}",
                 raw.api
             )));
         }
+        let blend = match raw.frame.as_ref().and_then(|f| f.blend.as_deref()) {
+            None | Some("gamma") => Blend::Gamma,
+            Some("linear") => Blend::Linear,
+            Some(b) => return Err(err(format!("frame.blend {b:?}: gamma or linear"))),
+        };
+        let primaries = match raw.frame.as_ref().and_then(|f| f.primaries.as_deref()) {
+            None | Some("bt709") => Primaries::Bt709,
+            Some("bt2020") if blend == Blend::Linear => Primaries::Bt2020,
+            Some("bt2020") => {
+                return Err(err(
+                    "frame.primaries \"bt2020\" needs blend = \"linear\": a change of primaries is \
+                     only right in linear light, and a gamma frame takes Horizon's own draws \
+                     without a decode"
+                        .into(),
+                ));
+            }
+            Some(p) => return Err(err(format!("frame.primaries {p:?}: bt709 or bt2020"))),
+        };
+        let material_coverage = Coverage::parse(raw.material.as_ref(), "material").map_err(err)?;
+        let entity_coverage = Coverage::parse(raw.entity.as_ref(), "entity").map_err(err)?;
+        let fog = match raw.frame.as_ref().and_then(|f| f.fog.as_deref()) {
+            None | Some("engine") => Fog::Engine,
+            Some("pack") => Fog::Pack,
+            Some(f) => return Err(err(format!("frame.fog {f:?}: engine or pack"))),
+        };
+        let jitter = match raw.frame.as_ref().and_then(|f| f.jitter.as_ref()) {
+            None | Some(RawJitter::On(false)) => Jitter::Off,
+            Some(RawJitter::On(true)) => Jitter::On,
+            Some(RawJitter::While(id)) => Jitter::While(id.clone()),
+        };
         let id_ok = (1..=64).contains(&raw.id.len())
             && raw
                 .id
@@ -499,9 +926,12 @@ impl Manifest {
             && raw.material.is_none()
             && raw.weather.is_none()
             && raw.post.is_empty()
+            && raw.tonemap.is_none()
+            && raw.entity.is_none()
         {
             return Err(err(
-                "no stage: give it a [sky], a [material], a [weather] or a [[post]]".into(),
+                "no stage: give it a [sky], a [material], a [weather], a [[post]], an [entity] or a [tonemap]"
+                    .into(),
             ));
         }
         if raw.vertex.is_some() && raw.material.is_none() {
@@ -513,25 +943,127 @@ impl Manifest {
             .sky
             .iter()
             .chain(&raw.vertex)
+            .chain(&raw.material)
+            .chain(&raw.weather)
             .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.before_world)
             .any(|s| s.fog.is_some())
         {
-            return Err(err("`fog` is a key of [material] only".into()));
+            return Err(err(
+                "[material] fog is gone: [frame] fog = \"pack\" for a pack that fogs its stages \
+                 itself (the entity stage too), else leave it out and Horizon fogs them"
+                    .into(),
+            ));
+        }
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .any(|s| s.coverage.is_some())
+        {
+            return Err(err(
+                "`coverage` is a key of [material] and [entity] only".into()
+            ));
         }
         if raw
             .sky
             .iter()
             .chain(&raw.material)
             .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.before_world)
+            .any(|s| s.surface.is_some())
+        {
+            return Err(err("`surface` is a key of [entity] only".into()));
+        }
+        let entity_surface = raw.entity.as_ref().and_then(|s| s.surface) == Some(true);
+        if raw
+            .sky
+            .iter()
+            .chain(&raw.material)
+            .chain(&raw.vertex)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&raw.before_world)
             .any(|s| s.scale.is_some() || s.output.is_some())
         {
             return Err(err("`scale` and `output` are keys of [[post]] only".into()));
         }
-        check_post_targets(&raw.post).map_err(err)?;
-        if raw.post.len() > MAX_POST_PASSES {
+        // Compute keys: `[[post]]` and `[[before_world]]` only, and `reads` the drawn stages'
+        // too, which `kept::check` reads.
+        let computes = |s: &Stage| {
+            s.compute || s.dispatch.is_some() || s.workgroup.is_some() || !s.writes.is_empty()
+        };
+        let reads = |s: &Stage| computes(s) || !s.reads.is_empty();
+        let drawn = [
+            (&raw.material, "the terrain draws"),
+            (&raw.entity, "the entities draw"),
+            (&raw.sky, "the sky draws"),
+        ];
+        if (raw.vertex.iter())
+            .chain(&raw.weather)
+            .chain(&raw.tonemap)
+            .any(reads)
+            || drawn.iter().any(|(s, _)| s.iter().any(computes))
+        {
+            return Err(err(
+                "`compute`, `dispatch`, `workgroup`, `reads` and `writes` are keys of [[post]] \
+                 and [[before_world]], and `reads` of [material], [entity] and [sky]: they draw \
+                 with kept resources, compute passes write them"
+                    .into(),
+            ));
+        }
+        let resets = (raw.options.iter())
+            .filter_map(|o| Some((o.id.clone(), o.resets.clone()?)))
+            .collect();
+        let traced = raw.ray_tracing.as_ref();
+        let moving = raw.motion.is_some();
+        let kept = crate::kept::check(
+            raw.kept,
+            raw.resource,
+            raw.before_world,
+            &raw.post,
+            traced,
+            moving,
+            resets,
+        )
+        .map_err(err)?;
+        for (stage, draws) in drawn {
+            if let Some(s) = stage {
+                crate::kept::drawn(s, &kept, draws).map_err(err)?;
+            }
+        }
+        check_post_targets(&raw.post, traced, moving, &kept.resources).map_err(err)?;
+        let tracer = !raw.post.is_empty()
+            || raw.material.is_some()
+            || raw.entity.is_some()
+            || !kept.before_world.is_empty();
+        if raw.ray_tracing.is_some() && !tracer {
+            return Err(err(
+                "[ray_tracing] needs a [[post]] pass, a [[before_world]] pass, a [material] or an \
+                 [entity] stage: `trace` is theirs"
+                    .into(),
+            ));
+        }
+        if raw.motion.is_some() && raw.post.is_empty() {
+            return Err(err(
+                "[motion] needs a [[post]] pass: the motion guide is the post stage's".into(),
+            ));
+        }
+        let passes = raw.post.iter().filter(|p| !p.compute).count();
+        if raw.post_opaque && passes == 0 {
+            return Err(err("post_opaque needs a raster [[post]] pass".into()));
+        }
+        if passes > MAX_POST_PASSES {
             return Err(err(format!(
-                "{} post passes; a pack may chain {MAX_POST_PASSES}",
-                raw.post.len()
+                "{passes} post passes; a pack may chain {MAX_POST_PASSES}"
             )));
         }
         let stages = raw
@@ -540,7 +1072,10 @@ impl Manifest {
             .chain(&raw.material)
             .chain(&raw.vertex)
             .chain(&raw.weather)
-            .chain(&raw.post);
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&kept.before_world);
         for file in raw
             .shared
             .iter()
@@ -550,11 +1085,37 @@ impl Manifest {
                 return Err(err(format!("{file:?} is not a plain path to a .wgsl file")));
             }
         }
-        let sky_only = |s: &Stage| s.clouds.is_some() || s.sun.is_some() || s.stars.is_some();
-        if raw.material.iter().chain(&raw.post).any(sky_only) {
+        let sky_only = |s: &Stage| {
+            s.clouds.is_some()
+                || s.sun.is_some()
+                || s.moon.is_some()
+                || s.stars.is_some()
+                || s.sun_path_rotation.is_some()
+        };
+        if raw
+            .material
+            .iter()
+            .chain(&raw.vertex)
+            .chain(&raw.weather)
+            .chain(&raw.post)
+            .chain(&raw.tonemap)
+            .chain(&raw.entity)
+            .chain(&kept.before_world)
+            .any(sky_only)
+        {
             return Err(err(
-                "`clouds`, `sun` and `stars` are keys of [sky] only".into()
+                "`clouds`, `sun`, `moon`, `stars` and `sun_path_rotation` are keys of [sky] only"
+                    .into(),
             ));
+        }
+        if let Some(tilt) = raw.sky.as_ref().and_then(|s| s.sun_path_rotation)
+            && !SUN_PATH_ROTATIONS.contains(&tilt)
+        {
+            return Err(err(format!(
+                "[sky] sun_path_rotation {tilt} is not in {}..={}",
+                SUN_PATH_ROTATIONS.start(),
+                SUN_PATH_ROTATIONS.end()
+            )));
         }
         if raw.options.len() > MAX_OPTIONS {
             return Err(err(format!(
@@ -571,10 +1132,11 @@ impl Manifest {
             }
             options.push(option);
         }
-        if !raw.tags.is_empty() && raw.material.is_none() {
-            return Err(err(
-                "tags are read by the material stage: give it a [material]".into(),
-            ));
+        // `RayHit` has a surface's tags and material id, as `MaterialInput` does.
+        if !raw.tags.is_empty() && raw.material.is_none() && traced.is_none() {
+            return Err(err("tags are read by the material stage and by `trace`: \
+                 give it a [material] or a [ray_tracing]"
+                .into()));
         }
         if raw.tags.len() > MAX_TAGS {
             return Err(err(format!(
@@ -598,10 +1160,11 @@ impl Manifest {
             }
         }
         let solid_ids = raw.shadow.iter().any(|s| !s.solid_materials.is_empty());
-        if !raw.materials.is_empty() && raw.material.is_none() && !solid_ids {
+        if !raw.materials.is_empty() && raw.material.is_none() && !solid_ids && traced.is_none() {
             return Err(err(
-                "materials are read by the material stage and shadow.solid_materials: \
-                 give it a [material] or use them there"
+                "materials are read by the material stage, `trace` and \
+                 shadow.solid_materials: give it a [material] or a [ray_tracing], or use \
+                 them there"
                     .into(),
             ));
         }
@@ -642,7 +1205,10 @@ impl Manifest {
         }
         let mut textures: Vec<PackTexture> = Vec::new();
         for t in raw.textures {
-            if !pack_identifier(&t.id) || textures.iter().any(|o| o.id == t.id) {
+            // The id is declared in every stage's prelude: a word WGSL reserves would be refused
+            // there, at a line of the prelude rather than of the pack.
+            let reserved = naga::keywords::wgsl::RESERVED.contains(&t.id.as_str());
+            if !pack_identifier(&t.id) || reserved || textures.iter().any(|o| o.id == t.id) {
                 return Err(err(format!(
                     "texture id {:?} is not a WGSL identifier, or is declared twice",
                     t.id
@@ -671,15 +1237,16 @@ impl Manifest {
                 repeat,
             });
         }
-        if !raw.lights.is_empty() && raw.material.is_none() {
-            return Err(err(
-                "lights are read by the material stage: give it a [material]".into(),
-            ));
+        // The entity stage reads the coloured lights and the shadow map as the material's does.
+        let unlit = raw.material.is_none() && raw.entity.is_none();
+        let lit = "a [material] or an [entity]";
+        if !raw.lights.is_empty() && unlit {
+            return Err(err(format!("no stage reads the lights: give it {lit}")));
         }
-        if !raw.particle_lights.is_empty() && raw.material.is_none() {
-            return Err(err(
-                "particle lights are read by the material stage: give it a [material]".into(),
-            ));
+        if !raw.particle_lights.is_empty() && unlit {
+            return Err(err(format!(
+                "no stage reads the particle lights: give it {lit}"
+            )));
         }
         if raw.particle_lights.len() > MAX_PARTICLE_LIGHTS {
             return Err(err(format!(
@@ -727,6 +1294,31 @@ impl Manifest {
         {
             return Err(err("a [[lights]] entry needs blocks".into()));
         }
+        if !raw.entity_materials.is_empty() && raw.entity.is_none() {
+            return Err(err(
+                "no stage reads the entity materials: give it an [entity]".into(),
+            ));
+        }
+        if raw.entity_materials.len() > MAX_ENTITY_MATERIALS {
+            return Err(err(format!(
+                "{} [[entity_materials]]; a pack may declare {MAX_ENTITY_MATERIALS}",
+                raw.entity_materials.len()
+            )));
+        }
+        for m in &raw.entity_materials {
+            if !(1..=MAX_ENTITY_MATERIAL_ID).contains(&m.id) {
+                return Err(err(format!(
+                    "[[entity_materials]] id {} is not in 1..={MAX_ENTITY_MATERIAL_ID}",
+                    m.id
+                )));
+            }
+            let mut patterns = m.entities.iter().chain(&m.block_entities).chain(&m.items);
+            if patterns.clone().next().is_none() || patterns.any(String::is_empty) {
+                return Err(err(
+                    "an [[entity_materials]] entry needs entities, block_entities or items".into(),
+                ));
+            }
+        }
         let gpu_ms = match raw.budget.gpu_ms {
             Some(ms) if !(ms > 0.0 && ms <= f64::from(MAX_GPU_MS)) => {
                 return Err(err(format!(
@@ -735,6 +1327,11 @@ impl Manifest {
             }
             ms => ms.map(|ms| ms as f32),
         };
+        if let Jitter::While(id) = &jitter
+            && !options.iter().any(|o| o.id == *id)
+        {
+            return Err(err(format!("frame.jitter: `{id}` is no option")));
+        }
         if let Some(r) = &raw.reflection {
             if raw.material.is_none() {
                 return Err(err("[reflection] needs [material]".into()));
@@ -746,8 +1343,8 @@ impl Manifest {
             }
         }
         if let Some(s) = &raw.shadow {
-            if raw.material.is_none() && raw.post.is_empty() {
-                return Err(err("[shadow] needs [material] or [[post]]".into()));
+            if unlit && raw.post.is_empty() {
+                return Err(err("[shadow] needs [material], [entity] or [[post]]".into()));
             }
             if !SHADOW_RESOLUTIONS.contains(&s.resolution) {
                 return Err(err(format!(
@@ -761,12 +1358,92 @@ impl Manifest {
                     s.distance
                 )));
             }
+            if let Some(id) = &s.option
+                && !options.iter().any(|o| o.id == *id)
+            {
+                return Err(err(format!("shadow.option: `{id}` is no option")));
+            }
+            let resolution = |v: f64| v.fract() == 0.0 && SHADOW_RESOLUTIONS.contains(&(v as u32));
+            if let Some(id) = &s.resolution_option
+                && !numbers_in(&options, id, resolution)
+            {
+                return Err(err(format!(
+                    "shadow.resolution_option: `{id}` is no int or choice of resolutions in \
+                     {SHADOW_RESOLUTIONS:?}"
+                )));
+            }
+            let distance = |v: f64| SHADOW_DISTANCES.contains(&(v as f32));
+            if let Some(id) = &s.distance_option
+                && !numbers_in(&options, id, distance)
+            {
+                return Err(err(format!(
+                    "shadow.distance_option: `{id}` is no int or choice of distances in \
+                     {SHADOW_DISTANCES:?}"
+                )));
+            }
         }
+        let displacement = match raw.displacement {
+            Some(_) if raw.material.is_none() => {
+                return Err(err("[displacement] needs [material]".into()));
+            }
+            Some(d) if !DISPLACEMENT_DISTANCES.contains(&d.distance) => {
+                return Err(err(format!(
+                    "displacement.distance {} is not in {DISPLACEMENT_DISTANCES:?}",
+                    d.distance
+                )));
+            }
+            Some(d) if !DISPLACEMENT_CELLS.contains(&d.cells) => {
+                return Err(err(format!(
+                    "displacement.cells {} is not in {DISPLACEMENT_CELLS:?}",
+                    d.cells
+                )));
+            }
+            Some(d) => {
+                if let Some(id) = &d.option
+                    && !options
+                        .iter()
+                        .any(|o| o.id == *id && matches!(o.kind, OptionKind::Bool { .. }))
+                {
+                    return Err(err(format!(
+                        "displacement.option: `{id}` is no bool option"
+                    )));
+                }
+                if let Some(id) = &d.steps_option
+                    && !options
+                        .iter()
+                        .any(|o| o.id == *id && matches!(o.kind, OptionKind::Bool { .. }))
+                {
+                    return Err(err(format!(
+                        "displacement.steps_option: `{id}` is no bool option"
+                    )));
+                }
+                if let Some(id) = &d.cells_option
+                    && !options.iter().any(|o| {
+                        o.id == *id
+                            && matches!(&o.kind, OptionKind::Choice { values, .. } if values
+                                .iter()
+                                .all(|v| v.parse().is_ok_and(|c| DISPLACEMENT_CELLS.contains(&c))))
+                    })
+                {
+                    return Err(err(format!(
+                        "displacement.cells_option: `{id}` is no choice of cell counts in \
+                         {DISPLACEMENT_CELLS:?}"
+                    )));
+                }
+                Some(Displacement {
+                    distance: d.distance,
+                    cells: d.cells,
+                    option: d.option,
+                    cells_option: d.cells_option,
+                    steps_option: d.steps_option,
+                })
+            }
+            None => None,
+        };
         Ok(Manifest {
             id: raw.id,
             name: raw.name,
             version: raw.version,
-            api: raw.api,
             description: raw.description,
             authors: raw.authors,
             license: raw.license,
@@ -776,6 +1453,15 @@ impl Manifest {
             vertex: raw.vertex,
             weather: raw.weather,
             post: raw.post,
+            tonemap: raw.tonemap,
+            entity: raw.entity,
+            blend,
+            primaries,
+            material_coverage,
+            entity_coverage,
+            entity_surface,
+            fog,
+            jitter,
             options,
             pages,
             tags: raw.tags,
@@ -783,9 +1469,15 @@ impl Manifest {
             textures,
             lights: raw.lights,
             particle_lights: raw.particle_lights,
+            entity_materials: raw.entity_materials,
             budget: Budget { gpu_ms },
             reflection: raw.reflection,
             shadow: raw.shadow,
+            displacement,
+            ray_tracing: raw.ray_tracing,
+            motion: raw.motion,
+            post_opaque: raw.post_opaque,
+            kept,
         })
     }
 
@@ -864,17 +1556,25 @@ impl Manifest {
     }
 
     /// The pack targets its post passes write (`[[post]] output`), in the order first
-    /// written, with their scale.
+    /// written, with their scale; not the kept textures an `output` names.
     pub fn post_targets(&self) -> Vec<(&str, f32)> {
         let mut out: Vec<(&str, f32)> = Vec::new();
         for p in &self.post {
             if let Some(name) = &p.output
                 && !out.iter().any(|t| t.0 == name)
+                && !self.kept.resources.iter().any(|r| r.name == *name)
             {
                 out.push((name, p.scale.unwrap_or(1.0)));
             }
         }
         out
+    }
+
+    /// Whether the pack declares kept resources or compute passes.
+    pub fn computes(&self) -> bool {
+        !self.kept.resources.is_empty()
+            || !self.kept.before_world.is_empty()
+            || self.post.iter().any(|p| p.compute)
     }
 
     /// Every WGSL file the manifest names, shared files first, each once.
@@ -886,7 +1586,10 @@ impl Manifest {
             .chain(&self.material)
             .chain(&self.vertex)
             .chain(&self.weather)
-            .chain(&self.post);
+            .chain(&self.post)
+            .chain(&self.tonemap)
+            .chain(&self.entity)
+            .chain(&self.kept.before_world);
         for file in self
             .shared
             .iter()
@@ -898,6 +1601,23 @@ impl Manifest {
         }
         files
     }
+}
+
+/// Whether `id` is an `int` option or a `choice` whose every value stands for a number
+/// (`OptionKind::number`) that `valid` takes.
+fn numbers_in(options: &[PackOption], id: &str, valid: impl Fn(f64) -> bool) -> bool {
+    options.iter().any(|o| {
+        o.id == id
+            && match &o.kind {
+                OptionKind::Int { min, max, .. } => {
+                    valid(f64::from(*min)) && valid(f64::from(*max))
+                }
+                OptionKind::Choice { values, .. } => {
+                    (0..values.len()).all(|i| o.kind.number(i as f64).is_some_and(&valid))
+                }
+                _ => false,
+            }
+    })
 }
 
 /// A WGSL identifier the renderer leaves to packs: ASCII, not starting
@@ -1061,9 +1781,9 @@ impl RawOption {
         let float = |v: &toml::Value| {
             v.as_float()
                 .or_else(|| v.as_integer().map(|i| i as f64))
-                .filter(|f| f.is_finite())
                 .map(|f| f as f32)
-                .ok_or_else(|| format!("{v} is not a number"))
+                .filter(|f| f.is_finite())
+                .ok_or_else(|| format!("{v} is not a finite 32-bit number"))
         };
         let need = |v: Option<toml::Value>, key: &str| v.ok_or_else(|| format!("needs {key}"));
         let unused = |present: bool, key: &str| {
@@ -1091,11 +1811,13 @@ impl RawOption {
                     float(&need(self.max, "max")?)?,
                 );
                 let default = float(&self.default)?;
-                let step = self.step.map_or((max - min) / 100.0, |s| s as f32);
+                // The endpoints may both fit f32 even when their difference does not.
+                let range = f64::from(max) - f64::from(min);
+                let step = self.step.map_or((range / 100.0) as f32, |s| s as f32);
                 if !(min < max && (min..=max).contains(&default)) {
                     return Err(format!("needs min < max and default in [{min}, {max}]"));
                 }
-                if !(step > 0.0 && step <= max - min) {
+                if !(step.is_finite() && step > 0.0 && f64::from(step) <= range) {
                     return Err(format!("step {step} is not in (0, max - min]"));
                 }
                 OptionKind::Float {
@@ -1160,6 +1882,16 @@ impl OptionKind {
             OptionKind::Float { .. } => "f32",
             OptionKind::Int { .. } => "i32",
             OptionKind::Choice { .. } => "u32",
+        }
+    }
+
+    /// The number the pipeline constant `value` stands for: an `int`'s own, the value a
+    /// `choice` picks read as a number; none for other kinds, or a choice that is no number.
+    pub fn number(&self, value: f64) -> Option<f64> {
+        match self {
+            OptionKind::Int { .. } => Some(value),
+            OptionKind::Choice { values, .. } => values.get(value as usize)?.parse().ok(),
+            _ => None,
         }
     }
 

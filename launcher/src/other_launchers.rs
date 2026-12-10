@@ -83,22 +83,41 @@ const SHARED: [&str; 9] = [
     "servers.dat",
     "optionsshaders.txt",
 ];
-/// What is never copied from an instance's own game folder: logs, the CurseForge app's own
-/// files, and the BlueMap web maps the game asks for tiles around the player
-/// (`horizon_client_render::bluemap::SERVERS_FILE`): only the player names those, never a pack
-/// the other launcher installed.
+/// What is never copied from an instance's own game folder: logs and the CurseForge app's own
+/// files.
 const SKIPPED: [&str; 6] = [
     "logs",
     "crash-reports",
     "minecraftinstance.json",
     ".curseclient",
-    "horizon-bluemap.txt",
-    // Far terrain's copies of what servers sent, and of their web maps.
+    // Far terrain's copies of what servers sent.
     "server-terrain",
+    // The browser's list of what it installed (and may delete): only this launcher writes it.
+    "mod-browser.json",
 ];
 const CURSEFORGE: &str = "the CurseForge app";
 const MODRINTH_APP: &str = "the Modrinth App";
 const ATLAUNCHER: &str = "ATLauncher";
+
+/// The name a launcher goes by on its own window, for a list: `launcher` as [`Found`] names it.
+pub fn app_name(launcher: &'static str) -> &'static str {
+    match launcher {
+        OFFICIAL => "Minecraft Launcher",
+        CURSEFORGE => "CurseForge",
+        MODRINTH_APP => "Modrinth App",
+        other => other,
+    }
+}
+
+fn loader_of_name(name: &str) -> Option<&'static str> {
+    match name.to_ascii_lowercase().as_str() {
+        "fabric" => Some("fabric"),
+        "quilt" => Some("quilt"),
+        "neoforge" => Some("neoforge"),
+        "forge" => Some("forge"),
+        _ => None,
+    }
+}
 
 fn loader_of_uid(uid: &str) -> Option<&'static str> {
     match uid {
@@ -219,6 +238,63 @@ fn official_version(root: &Path, id: &str) -> (String, Option<Loader>) {
 
 /// The official launcher's profiles in its folder `root`.
 pub fn official_profiles(root: &Path) -> Vec<Found> {
+    official_profiles_in(root, dirs::home_dir().as_deref())
+}
+
+/// What a game folder holds once the game has started in it: vanilla makes `saves/` and
+/// `resourcepacks/` and writes `options.txt` on its first start.
+fn looks_like_a_game_folder(dir: &Path) -> bool {
+    ["saves", "mods", "resourcepacks"]
+        .iter()
+        .any(|d| dir.join(d).is_dir())
+        || dir.join("options.txt").is_file()
+}
+
+/// A profile's `gameDir` as the folder to copy and whether it is a launcher's own folder
+/// ([`Found::shared`]); relative to the launcher's folder `root` when it is relative.
+///
+/// The field may name any folder, and a real profile often names one outside `root`; but the
+/// folder may come from an archive, and copying the folder a profile names carries all of it into
+/// an instance (and from there into an export). So a profile is left out when its folder climbs
+/// with `..`, or is there but is a filesystem root, the user's `home` or a folder above it, a
+/// folder above `root`, or a folder holding files but none the game makes
+/// ([`looks_like_a_game_folder`]). One that isn't there or is empty stays: there is nothing to
+/// copy. A folder holding a `launcher_profiles.json` is a launcher's own, whose files hold its
+/// sign-in: only what an instance holds is copied from it.
+fn profile_game(root: &Path, dir: &str, home: Option<&Path>) -> Option<(PathBuf, bool)> {
+    let named = Path::new(dir);
+    if named
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        return None;
+    }
+    let game = root.join(named);
+    let Ok(real) = fs::canonicalize(&game) else {
+        return Some((game, false));
+    };
+    let real_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    if real == real_root {
+        return Some((game, true));
+    }
+    let above_home = home
+        .and_then(|h| fs::canonicalize(h).ok())
+        .is_some_and(|h| h.starts_with(&real));
+    let empty = fs::read_dir(&real)
+        .ok()
+        .is_none_or(|mut d| d.next().is_none());
+    if real.parent().is_none()
+        || above_home
+        || real_root.starts_with(&real)
+        || !(empty || looks_like_a_game_folder(&real))
+    {
+        return None;
+    }
+    let shared = real.join("launcher_profiles.json").is_file();
+    Some((game, shared))
+}
+
+fn official_profiles_in(root: &Path, home: Option<&Path>) -> Vec<Found> {
     let Some(text) = fs::read_to_string(root.join("launcher_profiles.json")).ok() else {
         return Vec::new();
     };
@@ -245,17 +321,17 @@ pub fn official_profiles(root: &Path) -> Vec<Found> {
                 ("", _) => id.to_string(),
                 (n, _) => n.to_string(),
             };
-            let game = p["gameDir"]
-                .as_str()
-                .filter(|d| !d.is_empty())
-                .map(PathBuf::from);
+            let (game, shared) = match p["gameDir"].as_str().filter(|d| !d.is_empty()) {
+                Some(dir) => profile_game(root, dir, home)?,
+                None => (root.to_path_buf(), true),
+            };
             Some(Found {
                 launcher: OFFICIAL,
                 name,
                 minecraft: Some(minecraft),
                 loader,
-                shared: game.as_ref().is_none_or(|g| g == root),
-                game: game.unwrap_or_else(|| root.to_path_buf()),
+                shared,
+                game,
             })
         })
         .collect();
@@ -292,7 +368,41 @@ fn game_folders(dir: &Path, launcher: &'static str) -> Vec<Found> {
 
 /// The CurseForge app's instances: in its modding folder's `Instances/`.
 pub fn curseforge_instances(root: &Path) -> Vec<Found> {
-    game_folders(&root.join("Instances"), CURSEFORGE)
+    curseforge_instances_in(&root.join("Instances"))
+}
+
+/// The CurseForge instances in `dir`, the app's `Instances/` folder itself.
+fn curseforge_instances_in(dir: &Path) -> Vec<Found> {
+    game_folders(dir, CURSEFORGE)
+        .into_iter()
+        .map(with_curseforge_target)
+        .collect()
+}
+
+/// One of the folders in `dir` holds `file`: `minecraftinstance.json` in a folder of CurseForge
+/// instances, `mmc-pack.json` in a Prism or MultiMC one.
+fn child_holds(dir: &Path, file: &str) -> bool {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|e| e.path().join(file).is_file())
+}
+
+/// `found` with the Minecraft version and loader its CurseForge instance records
+/// (`minecraftinstance.json`, else `manifest.json`). An instance that records neither, or a
+/// loader Horizon doesn't name, keeps none.
+fn with_curseforge_target(mut found: Found) -> Found {
+    let Some((minecraft, loader, version)) =
+        horizon_port_pack::import::curseforge_instance_target(&found.game)
+    else {
+        return found;
+    };
+    found.minecraft = Some(minecraft);
+    found.loader = loader_of_name(&loader)
+        .filter(|_| !version.is_empty())
+        .map(|name| Loader { name, version });
+    found
 }
 
 /// The Modrinth App's instances: in its folder's `profiles/`.
@@ -371,8 +481,8 @@ pub fn atlauncher_instances(root: &Path) -> Vec<Found> {
 }
 
 /// What one folder holds: an official launcher's profiles, a Prism or MultiMC root (or its
-/// `instances/`), the CurseForge app's modding folder, the Modrinth App's folder, or a single
-/// instance folder.
+/// `instances/`), the CurseForge app's modding folder (or its `Instances/`), the Modrinth App's
+/// folder, or a single instance folder.
 pub fn in_folder(dir: &Path, launcher: Option<&'static str>) -> Vec<Found> {
     if dir.join("launcher_profiles.json").is_file() {
         return official_profiles(dir);
@@ -383,6 +493,7 @@ pub fn in_folder(dir: &Path, launcher: Option<&'static str>) -> Vec<Found> {
         return game_folders(parent, CURSEFORGE)
             .into_iter()
             .filter(|f| f.game.file_name() == name)
+            .map(with_curseforge_target)
             .collect();
     }
     if dir.join("instance.json").is_file() {
@@ -392,8 +503,13 @@ pub fn in_folder(dir: &Path, launcher: Option<&'static str>) -> Vec<Found> {
     if !atlauncher.is_empty() {
         return atlauncher;
     }
-    if dir.join("Instances").is_dir() {
+    // Where names ignore case (Windows, macOS), a Prism root's `instances` is `Instances` too.
+    let instances = dir.join("Instances");
+    if instances.is_dir() && !child_holds(&instances, "mmc-pack.json") {
         return curseforge_instances(dir);
+    }
+    if child_holds(dir, "minecraftinstance.json") {
+        return curseforge_instances_in(dir);
     }
     if dir.join("profiles").is_dir() {
         return modrinth_app_profiles(dir);
@@ -414,6 +530,20 @@ pub fn in_folder(dir: &Path, launcher: Option<&'static str>) -> Vec<Found> {
         Some(one) => vec![one],
         None => prism_instances(dir, launcher),
     }
+}
+
+/// The folders [`scan`] looks in, whether they exist or not.
+pub fn scanned_folders(os: Os, folders: &Folders) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let known = sources::known_folders(os, folders)
+        .into_iter()
+        .map(|(_, d)| d);
+    for dir in known.chain(curseforge_folders(os, folders)) {
+        if !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    }
+    dirs
 }
 
 /// Every instance the launchers on this computer keep in their default folders.
@@ -444,8 +574,13 @@ pub fn scan(os: Os, folders: &Folders) -> Vec<Found> {
 /// The CurseForge app's default modding folder on `os`.
 pub fn curseforge_folders(os: Os, folders: &Folders) -> Vec<PathBuf> {
     match os {
-        Os::Windows => vec![folders.home.join("curseforge/minecraft")],
-        Os::MacOs | Os::Linux => vec![folders.home.join("Documents/curseforge/minecraft")],
+        // One component at a time, so the path shows with one kind of separator.
+        Os::Windows => vec![folders.home.join("curseforge").join("minecraft")],
+        Os::MacOs | Os::Linux => vec![folders
+            .home
+            .join("Documents")
+            .join("curseforge")
+            .join("minecraft")],
     }
 }
 
@@ -457,6 +592,7 @@ pub fn copy_game(found: &Found, to: &Path) -> std::io::Result<()> {
     let Ok(entries) = fs::read_dir(&found.game) else {
         return Ok(());
     };
+    let target = fs::canonicalize(to)?;
     for entry in entries {
         let entry = entry?;
         let name = entry.file_name();
@@ -469,16 +605,45 @@ pub fn copy_game(found: &Found, to: &Path) -> std::io::Result<()> {
         if !wanted {
             continue;
         }
-        if entry.file_type()?.is_dir() {
-            crate::backend::copy_dir(&entry.path(), &to.join(name.as_ref()))?;
-        } else {
-            fs::copy(entry.path(), to.join(name.as_ref()))?;
-        }
+        copy_entry(
+            &entry.path(),
+            &to.join(name.as_ref()),
+            entry.file_type()?,
+            &target,
+        )?;
     }
     Ok(())
 }
 
-/// The loader `found` runs, when Horizon installs it (Fabric, Quilt): at the same version.
+/// Copies one file or folder of another launcher's instance. A link is left out: the folder may
+/// come from an archive, and a link in it could carry a file of the player's from elsewhere
+/// into the new instance (and from there into an export). A folder holding `target`, the new
+/// instance's folder, is left out too: copying it would copy what it copies, without end.
+fn copy_entry(from: &Path, to: &Path, kind: fs::FileType, target: &Path) -> std::io::Result<()> {
+    if kind.is_symlink() {
+        return Ok(());
+    }
+    if kind.is_dir() {
+        if fs::canonicalize(from).is_ok_and(|from| target.starts_with(from)) {
+            return Ok(());
+        }
+        fs::create_dir_all(to)?;
+        for entry in fs::read_dir(from)? {
+            let entry = entry?;
+            copy_entry(
+                &entry.path(),
+                &to.join(entry.file_name()),
+                entry.file_type()?,
+                target,
+            )?;
+        }
+    } else {
+        fs::copy(from, to)?;
+    }
+    Ok(())
+}
+
+/// The loader `found` runs, at the same version, when Horizon installs it ([`loaders::Kind`]).
 pub fn loader(found: &Found) -> Option<loaders::Loader> {
     let l = found.loader.as_ref()?;
     Some(loaders::Loader {

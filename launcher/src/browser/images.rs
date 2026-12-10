@@ -9,8 +9,9 @@ use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
-/// Hosts images may come from.
-const HOSTS: [&str; 7] = [
+/// Hosts images may come from, besides the registry index's own images under its list's bases
+/// ([`super::horizon::listed_image`]).
+const HOSTS: [&str; 6] = [
     "https://cdn.modrinth.com/",
     // Fabric's and Forge's own icons, for instances that play them (no published logo licence:
     // drawn from their sites, never shipped).
@@ -18,10 +19,8 @@ const HOSTS: [&str; 7] = [
     "https://files.minecraftforge.net/static/images/",
     "https://media.forgecdn.net/",
     "https://edge.forgecdn.net/",
-    // Horizon's registry's icons (its GitHub Pages), and the mirror kept at the address it had
-    // before the repositories moved to the horizon-rust organization.
+    // Horizon's registry's icons on its GitHub Pages.
     "https://horizon-rust.github.io/horizon-mods/",
-    "https://ludovic111.github.io/horizon-mods/",
 ];
 /// The most an image may weigh before decoding.
 pub const MAX_DOWNLOAD: u64 = 8 << 20;
@@ -41,7 +40,7 @@ fn dir(home: &Path) -> PathBuf {
 
 /// Why `url` is never fetched.
 pub fn refuse(url: &str) -> Option<&'static str> {
-    if !HOSTS.iter().any(|h| url.starts_with(h)) {
+    if !HOSTS.iter().any(|h| url.starts_with(h)) && !super::horizon::listed_image(url) {
         return Some("not on Modrinth's or CurseForge's image servers over HTTPS");
     }
     if url.len() > 2048 || url.contains(char::is_whitespace) {
@@ -215,11 +214,21 @@ pub fn jar_icon_name(
                     .strip_prefix("logoFile")?
                     .trim()
                     .strip_prefix('=')?;
-                Some(value.trim().trim_matches('"').trim_matches('\'').to_owned())
+                Some(toml_line_value(value).to_owned())
             })
         })?;
     let named = named.trim_start_matches('/').to_owned();
     (!named.is_empty() && !named.contains("..")).then_some(named)
+}
+
+/// A TOML value on one line, as text: a quoted string up to its closing quote, or a bare value up
+/// to a `#`, which starts a comment outside a string (`logoFile="logo.png" #optional`).
+fn toml_line_value(value: &str) -> &str {
+    let value = value.trim();
+    match value.chars().next() {
+        Some(quote @ ('"' | '\'')) => value[1..].split(quote).next().unwrap_or_default(),
+        _ => value.split('#').next().unwrap_or_default().trim(),
+    }
 }
 
 /// A mod jar's own icon, scaled to fit `side` pixels, as PNG bytes: read from the jar, never
@@ -265,95 +274,6 @@ pub fn fit_png(bytes: Vec<u8>, side: u32, max_side: u32, max_alloc: u64) -> Opti
     Some(png)
 }
 
-/// Vanilla Minecraft's mark: a grass block drawn from the player's own prepared game files
-/// (`<resources>/assets/minecraft/textures/block/`), never shipped. Kept beside the cache.
-pub fn grass_block(home: &Path, resources: &Path) -> Option<PathBuf> {
-    let target = dir(home).join("grass-block.png");
-    if target.is_file() {
-        return Some(target);
-    }
-    let textures = resources.join("assets/minecraft/textures/block");
-    let load = |name: &str| image::open(textures.join(name)).ok().map(|i| i.to_rgba8());
-    let (top, side, overlay) = (
-        load("grass_block_top.png")?,
-        load("grass_block_side.png")?,
-        load("grass_block_side_overlay.png")?,
-    );
-    let icon = draw_block(&top, &side, &overlay);
-    fs::create_dir_all(dir(home)).ok()?;
-    icon.save(&target).ok()?;
-    Some(target)
-}
-
-/// The plains grass colour vanilla's grass block item shows (`GrassColor.getDefaultColor`
-/// is the colormap at 0.5, 1.0: `#91BD59`).
-const GRASS: [u8; 3] = [0x91, 0xBD, 0x59];
-
-/// An isometric block, 64 pixels a side, from 16x16 faces: the top tinted, the sides with their
-/// tinted overlay, the left side shaded as the game shades a side facing away from the light.
-fn draw_block(
-    top: &image::RgbaImage,
-    side: &image::RgbaImage,
-    overlay: &image::RgbaImage,
-) -> image::RgbaImage {
-    let size = 64u32;
-    let mut out = image::RgbaImage::new(size, size);
-    let at = |img: &image::RgbaImage, u: f32, v: f32| {
-        let (w, h) = (img.width().min(16), img.height().min(16));
-        let x = ((u * w as f32) as u32).min(w - 1);
-        let y = ((v * h as f32) as u32).min(h - 1);
-        *img.get_pixel(x, y)
-    };
-    let tint = |p: image::Rgba<u8>, shade: f32| {
-        let mut q = p;
-        for c in 0..3 {
-            q[c] = (p[c] as f32 * GRASS[c] as f32 / 255. * shade) as u8;
-        }
-        q
-    };
-    let shade = |p: image::Rgba<u8>, s: f32| {
-        let mut q = p;
-        for c in 0..3 {
-            q[c] = (p[c] as f32 * s) as u8;
-        }
-        q
-    };
-    let side_px = |u: f32, v: f32, s: f32| {
-        let o = at(overlay, u, v);
-        if o[3] > 0 {
-            tint(o, s)
-        } else {
-            shade(at(side, u, v), s)
-        }
-    };
-    // The cube: the top face a diamond, two sides below it.
-    let (cx, h) = (size as f32 / 2., size as f32 / 4.);
-    for y in 0..size {
-        for x in 0..size {
-            let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-            let dx = (px - cx) / cx;
-            let dy = (py - h) / h;
-            let u = (dy + dx) / 2. + 0.5;
-            let v = (dy - dx) / 2. + 0.5;
-            let pixel = if (0. ..1.).contains(&u) && (0. ..1.).contains(&v) {
-                Some(tint(at(top, u, v), 1.0))
-            } else if px < cx {
-                let u = px / cx;
-                let v = (py - h - u * h) / (2. * h);
-                (0. ..1.).contains(&v).then(|| side_px(u, v, 0.8))
-            } else {
-                let u = (px - cx) / cx;
-                let v = (py - 2. * h + u * h) / (2. * h);
-                (0. ..1.).contains(&v).then(|| side_px(u, v, 0.6))
-            };
-            if let Some(p) = pixel {
-                out.put_pixel(x, y, p);
-            }
-        }
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -385,6 +305,25 @@ mod tests {
             None
         );
         assert_eq!(jar_icon_name(Some("{}"), None, None), None);
+    }
+
+    /// TOML starts a comment at `#` outside a string, and mods ship
+    /// `logoFile="logo.png" #optional`: the icon is `logo.png`.
+    #[test]
+    fn a_comment_after_the_logo_file_is_not_part_of_its_name() {
+        for line in [
+            "logoFile=\"logo.png\" #optional",
+            "logoFile = 'logo.png' # the mod's logo",
+            "logoFile=\"logo.png\"#optional",
+            "logoFile = logo.png # not quoted",
+        ] {
+            let toml = format!("modLoader=\"javafml\"\n[[mods]]\nmodId=\"x\"\n{line}\n");
+            assert_eq!(
+                jar_icon_name(None, None, Some(&toml)).as_deref(),
+                Some("logo.png"),
+                "{line}"
+            );
+        }
     }
 
     #[test]
@@ -453,20 +392,5 @@ mod tests {
         prune(&dir(&home), 0);
         assert!(cached(&home, url, ICON).is_none());
         fs::remove_dir_all(&home).unwrap();
-    }
-
-    #[test]
-    fn a_grass_block_from_faces() {
-        let face = |c: [u8; 4]| image::RgbaImage::from_pixel(16, 16, image::Rgba(c));
-        let icon = draw_block(
-            &face([200, 200, 200, 255]),
-            &face([120, 80, 50, 255]),
-            &face([0, 0, 0, 0]),
-        );
-        // The top is tinted grass, the sides dirt shaded, the corners empty.
-        assert_eq!(icon.get_pixel(32, 16)[1], (200. * 0xBD as f32 / 255.) as u8);
-        assert_eq!(icon.get_pixel(4, 40).0, [96, 64, 40, 255]);
-        assert_eq!(icon.get_pixel(60, 40).0, [72, 48, 30, 255]);
-        assert_eq!(icon.get_pixel(1, 1)[3], 0);
     }
 }

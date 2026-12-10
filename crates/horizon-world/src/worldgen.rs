@@ -5,6 +5,7 @@ pub mod aquifer;
 pub mod bamboo;
 pub mod biome;
 pub mod biome_chunk;
+mod biome_chunks;
 pub mod biome_predicate;
 pub mod biome_source;
 pub mod biome_temperature;
@@ -41,8 +42,9 @@ pub mod fluid_predicate;
 pub mod fungus;
 pub mod generator;
 mod generator_blocks;
-mod generator_decoration;
+pub(crate) mod generator_decoration;
 mod generator_structures;
+pub(crate) use generator_structures::tag_json;
 pub mod height_provider;
 pub mod iceberg;
 pub mod live;
@@ -51,6 +53,9 @@ pub mod material_condition;
 pub mod material_extensions;
 pub mod material_stage;
 pub mod material_surface;
+pub mod mod_biome_sources;
+pub mod mod_density_functions;
+pub mod mod_generators;
 pub mod ore_feature;
 pub mod overrides;
 pub mod placement;
@@ -69,6 +74,7 @@ pub mod spike;
 pub mod spring;
 pub mod state_provider;
 pub mod structure;
+pub mod structure_terrain;
 pub mod tags;
 pub mod terrain;
 pub mod tree;
@@ -281,6 +287,13 @@ mod tests {
             let raw: Box<RawValue> = serde_json::from_str(text).unwrap();
             assert_eq!(integer(&raw).unwrap(), expected, "{text}");
         }
+    }
+    #[test]
+    fn a_muted_octave_decodes_to_a_silent_noise() {
+        let noise = decode_noise(r#"{"base_octave":0,"amplitude_modifiers":[0.0]}"#).unwrap();
+        assert!(noise.octaves().is_empty());
+        assert_eq!(noise.normalization_factor(), 0.0);
+        assert_eq!(noise.range(), [0.0, 0.0]);
     }
     #[test]
     fn codec_defaults_and_empty_modifiers_match_explicit_parameters() {

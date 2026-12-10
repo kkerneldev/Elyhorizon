@@ -41,9 +41,15 @@ struct Failure {
 }
 
 fn request(url: &str, range: Option<(u64, &str)>) -> Result<ureq::Response, Failure> {
-    let mut request = crate::backend::agent(url)
-        .get(url)
-        .set("Accept-Encoding", "identity");
+    request_with(&crate::backend::agent(url), url, range)
+}
+
+fn request_with(
+    agent: &ureq::Agent,
+    url: &str,
+    range: Option<(u64, &str)>,
+) -> Result<ureq::Response, Failure> {
+    let mut request = agent.get(url).set("Accept-Encoding", "identity");
     if url.starts_with("https://api.github.com/") {
         if let Ok(token) = std::env::var("HORIZON_GITHUB_TOKEN") {
             if !token.is_empty() {
@@ -71,7 +77,7 @@ fn describe(url: &str, error: &ureq::Error) -> Failure {
     match error {
         ureq::Error::Status(status, response) => {
             let limited = url.starts_with("https://api.github.com/")
-                && crate::github::rate_limited(*status, |h| response.header(h).map(str::to_owned));
+                && crate::backend::rate_limited(*status, |h| response.header(h).map(str::to_owned));
             Failure {
                 status: Some(*status),
                 message: if limited {
@@ -165,18 +171,18 @@ fn retry_get(
     unreachable!()
 }
 
-pub(crate) fn small(url: &str) -> Result<Option<Vec<u8>>, String> {
+pub(crate) fn small(agent: &ureq::Agent, url: &str, limit: u64) -> Result<Option<Vec<u8>>, String> {
     for attempt in 0..ATTEMPTS {
-        let result = request(url, None).and_then(|response| {
+        let result = request_with(agent, url, None).and_then(|response| {
             let expected = response
                 .header("Content-Length")
-                .and_then(|n| n.parse::<usize>().ok());
+                .and_then(|n| n.parse::<u64>().ok());
             let mut body = Vec::new();
             let read = response
                 .into_reader()
-                .take((1 << 20) + 1)
+                .take(limit.saturating_add(1))
                 .read_to_end(&mut body);
-            if body.len() > 1 << 20 {
+            if body.len() as u64 > limit {
                 return Err(Failure {
                     status: None,
                     message: trf(
@@ -187,7 +193,7 @@ pub(crate) fn small(url: &str) -> Result<Option<Vec<u8>>, String> {
                     after: None,
                 });
             }
-            if read.is_ok() && expected.is_none_or(|n| n == body.len()) {
+            if read.is_ok() && expected.is_none_or(|n| n == body.len() as u64) {
                 return Ok(body);
             }
             Err(interrupted(url))
@@ -234,29 +240,40 @@ fn bytes_with(
 }
 
 fn interrupted(url: &str) -> Failure {
-    Failure { status: None, message: trf("Download from {endpoint} was interrupted. Retry the installation; verified files are kept.", &[("endpoint", &endpoint(url))]), retry: true, after: None }
+    Failure {
+        status: None,
+        message: trf(
+            "Download from {endpoint} was interrupted. Retry the installation; verified files are kept.",
+            &[("endpoint", &endpoint(url))],
+        ),
+        retry: true,
+        after: None,
+    }
 }
 
 /// Only a verified complete file is promoted. Range resumes require the same strong ETag
 /// and the expected Content-Range; a server ignoring Range restarts from zero.
 pub(crate) fn download(
+    agent: &ureq::Agent,
     url: &str,
-    size: u64,
-    digest: &str,
+    pin: (u64, &str),
     to: &Path,
     progress: &impl Fn(f32),
-) -> Result<(), String> {
-    download_with(url, size, digest, to, progress, &std::thread::sleep)
+    stop: &dyn Fn() -> Result<(), String>,
+) -> Result<Option<()>, String> {
+    download_with(agent, url, pin, to, progress, stop, &std::thread::sleep)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_with(
+    agent: &ureq::Agent,
     url: &str,
-    size: u64,
-    digest: &str,
+    (size, digest): (u64, &str),
     to: &Path,
     progress: &impl Fn(f32),
+    stop: &dyn Fn() -> Result<(), String>,
     sleep: &dyn Fn(Duration),
-) -> Result<(), String> {
+) -> Result<Option<()>, String> {
     let mut random = [0u8; 12];
     getrandom::fill(&mut random).map_err(|e| e.to_string())?;
     let suffix: String = random.iter().map(|n| format!("{n:02x}")).collect();
@@ -274,17 +291,26 @@ fn download_with(
         .create_new(true)
         .open(&temporary)
         .map_err(|e| e.to_string())?;
-    let (mut done, mut total, mut etag) = (0u64, size, None::<String>);
+    let (mut done, mut etag) = (0u64, None::<String>);
     for attempt in 0..ATTEMPTS {
+        stop()?;
         let range = etag.as_deref().filter(|_| done > 0).map(|tag| (done, tag));
-        let response = match request(url, range) {
+        let response = match request_with(agent, url, range) {
             Ok(response) => response,
+            Err(error) if error.status == Some(404) && done == 0 => return Ok(None),
             Err(error) if pause(&error, attempt, sleep) => continue,
             Err(error) => return Err(error.message),
         };
         let length = response
             .header("Content-Length")
             .and_then(|n| n.parse::<u64>().ok());
+        if response.status() == 200 && length.is_some_and(|length| length != size) {
+            return Err(if length.is_some_and(|length| length > size) {
+                format!("{} is longer than {size} bytes", endpoint(url))
+            } else {
+                format!("{} is shorter than {size} bytes", endpoint(url))
+            });
+        }
         if response.status() == 206 {
             let valid = range.is_some()
                 && response
@@ -305,7 +331,7 @@ fn download_with(
                         start == done
                             && end >= start
                             && end < count
-                            && (total == 0 || count == total)
+                            && count == size
                             && length.is_none_or(|n| n == end - start + 1)
                     });
             if !valid {
@@ -324,9 +350,6 @@ fn download_with(
                 .header("ETag")
                 .filter(|tag| tag.starts_with('"'))
                 .map(str::to_owned);
-            if total == 0 {
-                total = length.unwrap_or(0);
-            }
         } else {
             return Err(trf(
                 "Download server {endpoint} returned HTTP {status}.",
@@ -341,6 +364,7 @@ fn download_with(
         let mut buf = [0u8; 65536];
         let mut complete = true;
         loop {
+            stop()?;
             let n = match reader.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
@@ -351,15 +375,12 @@ fn download_with(
             };
             file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
             done += n as u64;
-            if total > 0 && done > total {
-                return Err(trf(
-                    "Download from {endpoint} exceeded its expected size.",
-                    &[("endpoint", &endpoint(url))],
-                ));
+            if done > size {
+                return Err(format!("{} is longer than {size} bytes", endpoint(url)));
             }
-            progress((done as f32 / total.max(1) as f32).min(1.0) * 0.9);
+            progress((done as f32 / size.max(1) as f32).min(1.0) * 0.9);
         }
-        complete &= length.is_none_or(|n| done - before == n) && (total == 0 || done == total);
+        complete &= length.is_none_or(|n| done - before == n) && done == size;
         if !complete {
             let error = interrupted(url);
             if pause(&error, attempt, sleep) {
@@ -381,7 +402,7 @@ fn download_with(
         drop(input);
         horizon_release_sign::check(&endpoint(url), digest, &hash.hex())?;
         fs::rename(&temporary, to).map_err(|e| e.to_string())?;
-        return Ok(());
+        return Ok(Some(()));
     }
     unreachable!()
 }

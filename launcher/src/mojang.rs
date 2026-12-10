@@ -8,12 +8,12 @@
 //! stopped half way (cancelled, no network) keeps the files it finished: the next one fetches
 //! only the rest.
 
-use crate::sources::{fetch_checked, fetch_manifest, sha1_file, sha1_hex, write_file, Fetch, Pins};
+use crate::sources::{Fetch, Pins, fetch_checked, fetch_manifest, sha1_file, sha1_hex, write_file};
 use serde_json::Value;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::time::Duration;
 
 const OBJECTS: &str = "https://resources.download.minecraft.net";
@@ -28,19 +28,23 @@ static TOTAL: AtomicUsize = AtomicUsize::new(0);
 
 /// How far the download under way is, files done of how many; none when none runs.
 pub fn progress() -> Option<(usize, usize)> {
+    if let Some(p) = crate::downloads::current_progress() {
+        return Some((
+            p.completed as usize,
+            (p.completed + p.pending + p.active + p.failed) as usize,
+        ));
+    }
     let total = TOTAL.load(Relaxed);
     (total > 0).then(|| (DONE.load(Relaxed).min(total), total))
 }
 
-const CANCELLED: &str = "Download cancelled. Download again to go on where it stopped.";
+pub use crate::downloads::CANCELLED;
 
+/// Files downloaded at a time. Most of a version is thousands of small assets, so files in
+/// parallel over the shared HTTP pool is what fills the line.
+pub const JOBS: usize = 16;
 /// One file to download, with the size Mojang lists for it when it lists one.
-struct File {
-    url: String,
-    sha1: String,
-    size: Option<u64>,
-    path: PathBuf,
-}
+type File = crate::downloads::Artifact;
 
 /// Downloads the pinned version into `dir`, `jobs` files at a time; files already there and
 /// whole are kept. An asset that fails is a line in the log (the game is then partly silent),
@@ -54,11 +58,38 @@ pub fn download(
     cancel: &AtomicBool,
     log: &dyn Fn(String),
 ) -> Result<(), String> {
+    download_with(None, pins, dir, os, jobs, fetch, cancel, log)
+}
+
+pub fn download_http(
+    pins: &Pins,
+    dir: &Path,
+    os: &str,
+    jobs: usize,
+    fetch: Fetch,
+    cancel: &AtomicBool,
+    log: &dyn Fn(String),
+) -> Result<(), String> {
+    let http = crate::downloads::shared()?.session();
+    download_with(Some(&http), pins, dir, os, jobs, fetch, cancel, log)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn download_with(
+    http: Option<&crate::downloads::Downloader>,
+    pins: &Pins,
+    dir: &Path,
+    os: &str,
+    jobs: usize,
+    fetch: Fetch,
+    cancel: &AtomicBool,
+    log: &dyn Fn(String),
+) -> Result<(), String> {
     let v = &pins.version;
     let versions = dir.join("versions").join(v);
     let manifest = versions.join(format!("{v}.json"));
-    fetch_manifest(pins, &manifest, fetch, log)?;
-    let manifest = read_json(&manifest)?;
+    let manifest: Value = serde_json::from_slice(&fetch_manifest(pins, &manifest, fetch, log)?)
+        .map_err(|e| format!("{}: {e}", manifest.display()))?;
     let client = &manifest["downloads"]["client"];
     // A version Horizon doesn't pin takes its client's sha1 from its version file, itself
     // checked against the sha1 Mojang's version list gives (`Pins::for_version`).
@@ -111,7 +142,6 @@ pub fn download(
     log(format!(
         "Downloading Minecraft {v} from Mojang: the game and {libraries} libraries"
     ));
-    fetch_all(&game, jobs, fetch, cancel, log)?;
     let index = &manifest["assetIndex"];
     let index = File {
         url: text(index, "url")?,
@@ -121,6 +151,31 @@ pub fn download(
             .join("assets/indexes")
             .join(relative(&format!("{}.json", text(index, "id")?))?),
     };
+    if let Some(http) = http {
+        let discovered = crate::downloads::run(http.download(&index, cancel))
+            .and_then(|_| objects(&read_json(&index.path)?, dir));
+        let objects = match discovered {
+            Ok(objects) => objects,
+            Err(e) => {
+                if e == CANCELLED {
+                    return Err(e);
+                }
+                crate::downloads::run(http.batch(&game, cancel, log))?;
+                log(format!("The sounds could not all be downloaded: {e}"));
+                return Ok(());
+            }
+        };
+        log(format!("Downloading the sounds ({} files)", objects.len()));
+        let assets = crate::downloads::run(http.install(&game, &objects, cancel, log))?;
+        if let Err(e) = assets {
+            if e == CANCELLED {
+                return Err(e);
+            }
+            log(format!("The sounds could not all be downloaded: {e}"));
+        }
+        return Ok(());
+    }
+    fetch_all(&game, jobs, fetch, cancel, log)?;
     let assets = fetch_all(std::slice::from_ref(&index), 1, fetch, cancel, log)
         .and_then(|_| objects(&read_json(&index.path)?, dir))
         .and_then(|objects| {
@@ -157,6 +212,31 @@ pub(crate) fn java_platform() -> Option<&'static str> {
 /// files already there and whole are kept. These also include javac for older release preparers;
 /// current releases can use an already installed runtime without it.
 pub fn java_runtime(
+    component: &str,
+    runtime: &Path,
+    jobs: usize,
+    fetch: Fetch,
+    cancel: &AtomicBool,
+    log: &dyn Fn(String),
+) -> Result<PathBuf, String> {
+    java_runtime_with(None, component, runtime, jobs, fetch, cancel, log)
+}
+
+pub fn java_runtime_http(
+    component: &str,
+    runtime: &Path,
+    jobs: usize,
+    fetch: Fetch,
+    cancel: &AtomicBool,
+    log: &dyn Fn(String),
+) -> Result<PathBuf, String> {
+    let http = crate::downloads::shared()?.session();
+    java_runtime_with(Some(&http), component, runtime, jobs, fetch, cancel, log)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn java_runtime_with(
+    http: Option<&crate::downloads::Downloader>,
     component: &str,
     runtime: &Path,
     jobs: usize,
@@ -209,7 +289,10 @@ pub fn java_runtime(
         "Downloading Minecraft's Java {name} from Mojang ({} files)",
         downloads.len()
     ));
-    fetch_all(&downloads, jobs, fetch, cancel, log)?;
+    match http {
+        Some(http) => crate::downloads::run(http.batch(&downloads, cancel, log)),
+        None => fetch_all(&downloads, jobs, fetch, cancel, log),
+    }?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -353,7 +436,7 @@ fn fetch_file(fetch: Fetch, file: &File) -> Result<Vec<u8>, String> {
 
 /// Downloads the files not already there, `jobs` at a time, with a line every second; stops at
 /// the first error, or between files once `cancel` is set.
-fn fetch_all(
+pub(crate) fn fetch_all(
     files: &[File],
     jobs: usize,
     fetch: Fetch,

@@ -2,6 +2,8 @@
 //! progress (`PlayerAdvancements`) and the predicates criteria test
 //! (`EntityPredicate`, `ItemPredicate`, `LocationPredicate`, the loot
 //! conditions advancements use).
+mod state_ranges;
+
 use horizon_world::lazy_json::LazyJson;
 use serde_json::Value;
 use std::{
@@ -18,7 +20,8 @@ pub enum Frame {
 }
 #[derive(Clone, Debug)]
 pub struct Display {
-    pub icon: String,
+    /// `DisplayInfo.icon`, an `ItemStackTemplate`: the item with its count and components.
+    pub icon: crate::items::ItemStack,
     pub title: Value,
     pub description: Value,
     pub frame: Frame,
@@ -40,6 +43,7 @@ pub struct Rewards {
     pub recipes: Vec<String>,
     pub experience: i32,
     pub loot: Vec<String>,
+    pub function: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct Advancement {
@@ -61,6 +65,99 @@ pub struct Tree {
     /// those naming none in `recipes_any`.
     by_recipe: HashMap<String, Vec<(usize, usize)>>,
     recipes_any: Vec<(usize, usize)>,
+    /// The triggers with a criterion that may test what the player looks at
+    /// (`index_looking_at`).
+    looking_at_triggers: BTreeSet<String>,
+    /// The triggers with a criterion that may test an entity's `nbt`
+    /// (`index_nbt`).
+    nbt_triggers: BTreeSet<String>,
+    /// What the criteria of each trigger may ask of the player's level,
+    /// statistics, advancements and recipes (`index_player_facts`).
+    player_fact_triggers: HashMap<String, FactsAsked>,
+    /// Necessary pre-filters aligned with `by_trigger["minecraft:tick"]` so
+    /// unmet tick advancements are skipped before building an `EntityView`.
+    tick_filters: Vec<TickFilter>,
+}
+/// Necessary conjunctive requirements extracted from a `"minecraft:tick"`
+/// criterion's top-level player predicate. If any required flag or item slot is
+/// absent on the acting player, the full JSON predicate cannot pass.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TickFilter {
+    pub requires_sneaking: bool,
+    pub requires_sprinting: bool,
+    pub requires_swimming: bool,
+    pub requires_on_fire: bool,
+    pub requires_vehicle: bool,
+    pub requires_effects: bool,
+    /// Bitmask over `[mainhand, offhand, head, chest, legs, feet]`.
+    pub requires_equipment_mask: u8,
+    pub requires_location_block: Option<String>,
+}
+/// Which of `PlayerPredicate`'s level, `stats`, `advancements` and `recipes`
+/// a trigger's criteria may test: only those are filled in its player view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FactsAsked {
+    pub level: bool,
+    pub stats: bool,
+    pub advancements: bool,
+    pub recipes: bool,
+}
+impl FactsAsked {
+    pub const ALL: Self = Self {
+        level: true,
+        stats: true,
+        advancements: true,
+        recipes: true,
+    };
+    /// Asked by either.
+    pub fn or(self, other: Self) -> Self {
+        Self {
+            level: self.level || other.level,
+            stats: self.stats || other.stats,
+            advancements: self.advancements || other.advancements,
+            recipes: self.recipes || other.recipes,
+        }
+    }
+}
+/// What `v` (a predicate, a list of conditions or an item modifier) may ask
+/// of the player's level, statistics, advancements and recipes: the fields
+/// of its player predicates, and all four for a `minecraft:reference` to a
+/// predicate file. Walked without reading anything else, for the commands
+/// that test a predicate on the player.
+pub fn facts_asked_in(v: &Value) -> FactsAsked {
+    let mut asked = FactsAsked::default();
+    let mut todo = vec![v];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::Array(list) => todo.extend(list),
+            Value::Object(o) => {
+                // A predicate file, or (`function`) an item modifier file.
+                let kind =
+                    (o.get("condition").or_else(|| o.get("type"))).or_else(|| o.get("function"));
+                if kind
+                    .and_then(Value::as_str)
+                    .is_some_and(|k| full(k) == "minecraft:reference")
+                {
+                    return FactsAsked::ALL;
+                }
+                for (key, value) in o {
+                    if full(key) == "minecraft:type_specific/player"
+                        && let Some(p) = value.as_object()
+                    {
+                        asked = asked.or(FactsAsked {
+                            level: p.contains_key("level"),
+                            stats: p.contains_key("stats"),
+                            advancements: p.contains_key("advancements"),
+                            recipes: p.contains_key("recipes"),
+                        });
+                    }
+                    todo.push(value);
+                }
+            }
+            _ => {}
+        }
+    }
+    asked
 }
 fn frame(v: &Value) -> Frame {
     match v.as_str() {
@@ -70,27 +167,28 @@ fn frame(v: &Value) -> Frame {
     }
 }
 impl Tree {
-    /// [`Tree::load`], shared while anyone holds it: a server's advancement
-    /// packets (`ServerAdvancements`) and its game's criteria read the same
-    /// files, and each kept its own copy (7 MB). A world whose data packs bring
-    /// advancements gets its own tree ([`Tree::load_with`]).
+    /// [`Tree::load`], shared while anyone holds it: a server's advancement packets
+    /// (`ServerAdvancements`) and its game's criteria read the same files, and each kept its own
+    /// copy (7 MB). A world whose packs bring advancements gets its own ([`Tree::load_with`]).
     pub fn shared(data: &Path, overlay: &horizon_world::loot::PackOverlay) -> Arc<Tree> {
-        if overlay.kind("advancement").next().is_some() {
+        if overlay.kind("advancement").next().is_some() || !overlay.hidden.is_empty() {
             return Arc::new(Tree::load_with(data, overlay));
         }
-        static TREES: Mutex<Vec<(PathBuf, Weak<Tree>)>> = Mutex::new(Vec::new());
+        type TreeKey = (PathBuf, horizon_world::conditions::LoadConditions);
+        static TREES: Mutex<Vec<(TreeKey, Weak<Tree>)>> = Mutex::new(Vec::new());
         // Held while loading: a second reader waits for the first one's tree.
+        let key = (data.to_path_buf(), overlay.conditions.clone());
         let mut trees = TREES.lock().unwrap_or_else(|e| e.into_inner());
         trees.retain(|(_, tree)| tree.strong_count() > 0);
         if let Some(tree) = trees
             .iter()
-            .find(|(path, _)| path == data)
+            .find(|(held, _)| held == &key)
             .and_then(|(_, tree)| tree.upgrade())
         {
             return tree;
         }
-        let tree = Arc::new(Tree::load(data));
-        trees.push((data.to_path_buf(), Arc::downgrade(&tree)));
+        let tree = Arc::new(Tree::load_with(data, overlay));
+        trees.push((key, Arc::downgrade(&tree)));
         tree
     }
     /// Loads `<data>/<namespace>/advancement/**/*.json`.
@@ -114,8 +212,13 @@ impl Tree {
             };
             let ns = ns.file_name().to_string_lossy().into_owned();
             for file in &folder.files {
+                // A pack's filter hides the game's own file.
+                let id = format!("{ns}:{}", file.name);
+                if overlay.hides_id("advancement", &id) {
+                    continue;
+                }
                 if let Ok(v) = serde_json::from_slice::<Value>(file.bytes().unwrap_or_default()) {
-                    json.insert(format!("{ns}:{}", file.name), v);
+                    json.insert(id, v);
                 }
             }
         }
@@ -128,6 +231,9 @@ impl Tree {
             }
         }
         for (id, v) in json {
+            if !overlay.conditions.allows_id(&v, "advancement", &id) {
+                continue;
+            }
             if let Some(a) = parse(&id, &v) {
                 let index = tree.list.len();
                 for (ci, c) in a.criteria.iter().enumerate() {
@@ -141,6 +247,10 @@ impl Tree {
             }
         }
         tree.index_recipes();
+        tree.index_looking_at();
+        tree.index_nbt();
+        tree.index_player_facts();
+        tree.index_tick_filters();
         tree
     }
     /// Index the `recipe_unlocked` criteria by recipe: a grant that unlocks
@@ -159,12 +269,110 @@ impl Tree {
             match self.list[ai].criteria[ci].conditions.read()["recipes"].as_str() {
                 Some(r) => self
                     .by_recipe
-                    .entry(r.to_owned())
+                    .entry(full(r).into_owned())
                     .or_default()
                     .push((ai, ci)),
                 None => self.recipes_any.push((ai, ci)),
             }
         }
+    }
+    /// Index the triggers whose criteria name `looking_at`, or a
+    /// `minecraft:reference` to a predicate file that might: the text is
+    /// searched, nothing is read.
+    pub fn index_looking_at(&mut self) {
+        let reference = ["\"minecraft:reference\"", "\"reference\""];
+        self.looking_at_triggers = (self.list.iter().flat_map(|a| &a.criteria))
+            .filter(|c| {
+                let json = c.conditions.json();
+                json.contains("\"looking_at\"") || reference.iter().any(|r| json.contains(r))
+            })
+            .map(|c| c.trigger.clone())
+            .collect();
+    }
+    /// Whether a criterion of `trigger` may test what the player looks at.
+    pub fn may_look(&self, trigger: &str) -> bool {
+        self.looking_at_triggers.contains(trigger)
+    }
+    /// Index the triggers whose criteria name `nbt`, or a
+    /// `minecraft:reference` to a predicate file that might: the text is
+    /// searched, nothing is read.
+    pub fn index_nbt(&mut self) {
+        let keys = [
+            "\"nbt\"",
+            "\"minecraft:nbt\"",
+            "\"minecraft:reference\"",
+            "\"reference\"",
+        ];
+        self.nbt_triggers = (self.list.iter().flat_map(|a| &a.criteria))
+            .filter(|c| {
+                let json = c.conditions.json();
+                keys.iter().any(|k| json.contains(k))
+            })
+            .map(|c| c.trigger.clone())
+            .collect();
+    }
+    /// Whether a criterion of `trigger` may test an entity's `nbt`.
+    pub fn may_test_nbt(&self, trigger: &str) -> bool {
+        self.nbt_triggers.contains(trigger)
+    }
+    /// Whether any criterion may test an entity's `nbt`.
+    pub fn tests_nbt(&self) -> bool {
+        !self.nbt_triggers.is_empty()
+    }
+    /// Index what each trigger's criteria may ask of the player's level,
+    /// statistics, advancements and recipes: a player predicate naming the
+    /// field, or a `minecraft:reference` to a predicate file that might (all
+    /// four). The text is searched, nothing is read.
+    pub fn index_player_facts(&mut self) {
+        let reference = ["\"minecraft:reference\"", "\"reference\""];
+        let mut out: HashMap<String, FactsAsked> = HashMap::new();
+        for c in self.list.iter().flat_map(|a| &a.criteria) {
+            let json = c.conditions.json();
+            let asked = if reference.iter().any(|r| json.contains(r)) {
+                FactsAsked::ALL
+            } else if json.contains("type_specific/player") {
+                FactsAsked {
+                    level: json.contains("\"level\""),
+                    stats: json.contains("\"stats\""),
+                    advancements: json.contains("\"advancements\""),
+                    recipes: json.contains("\"recipes\""),
+                }
+            } else {
+                continue;
+            };
+            if asked == FactsAsked::default() {
+                continue;
+            }
+            let e = out.entry(c.trigger.clone()).or_default();
+            *e = e.or(asked);
+        }
+        self.player_fact_triggers = out;
+    }
+    /// What a criterion of `trigger` may ask of the player's level,
+    /// statistics, advancements and recipes.
+    pub fn player_facts_asked(&self, trigger: &str) -> FactsAsked {
+        self.player_fact_triggers
+            .get(trigger)
+            .copied()
+            .unwrap_or_default()
+    }
+    /// Pre-compile necessary conjunctive filters aligned with `by_trigger["minecraft:tick"]`.
+    pub fn index_tick_filters(&mut self) {
+        self.tick_filters.clear();
+        let Some(list) = self.by_trigger.get("minecraft:tick") else {
+            return;
+        };
+        self.tick_filters.reserve(list.len());
+        for &(ai, ci) in list {
+            let conditions = self.list[ai].criteria[ci].conditions.read();
+            let mut filter = TickFilter::default();
+            collect_tick_player_filter(&conditions["player"], &mut filter);
+            self.tick_filters.push(filter);
+        }
+    }
+    /// Necessary pre-filters aligned with `by_trigger["minecraft:tick"]`.
+    pub fn tick_filters(&self) -> &[TickFilter] {
+        &self.tick_filters
     }
     /// The `recipe_unlocked` criteria that could pass for `recipe`, in tree
     /// order (the others name another recipe).
@@ -174,8 +382,17 @@ impl Tree {
         out.sort_unstable();
         out
     }
+    pub fn find_id(&self, id: &str) -> Option<usize> {
+        self.by_id.get(id).copied().or_else(|| {
+            if let Some(rest) = id.strip_prefix("minecraft:") {
+                self.by_id.get(rest).copied()
+            } else {
+                self.by_id.get(full(id).as_ref()).copied()
+            }
+        })
+    }
     pub fn get(&self, id: &str) -> Option<&Advancement> {
-        self.by_id.get(id).map(|&i| &self.list[i])
+        self.find_id(id).map(|i| &self.list[i])
     }
 }
 
@@ -198,8 +415,8 @@ impl InventoryIndex {
         fn ids<'t>(v: &Value, tag: &impl Fn(&str) -> Vec<&'t str>, out: &mut Vec<String>) {
             match v {
                 Value::String(s) => match s.strip_prefix('#') {
-                    Some(t) => out.extend(tag(t).into_iter().map(str::to_owned)),
-                    None => out.push(s.clone()),
+                    Some(t) => out.extend(tag(&full(t)).into_iter().map(str::to_owned)),
+                    None => out.push(full(s).into_owned()),
                 },
                 Value::Array(a) => a.iter().for_each(|x| ids(x, tag, out)),
                 _ => {}
@@ -247,37 +464,55 @@ impl InventoryIndex {
         out
     }
 }
+/// `Advancement.CODEC`: `None` for a file vanilla refuses to load (`CRITERIA_CODEC`, then
+/// `Advancement.validate`), which `SimpleJsonResourceReloadListener.scanDirectory` logs and skips.
 fn parse(id: &str, v: &Value) -> Option<Advancement> {
-    let criteria: Vec<Criterion> = v["criteria"]
-        .as_object()?
+    let criteria = v["criteria"].as_object()?;
+    // `CRITERIA_CODEC`: "Advancement criteria cannot be empty".
+    if criteria.is_empty() {
+        log::warn!("Couldn't parse data file '{id}': Advancement criteria cannot be empty");
+        return None;
+    }
+    let criteria: Vec<Criterion> = criteria
         .iter()
         .map(|(name, c)| Criterion {
             name: name.clone(),
-            trigger: c["trigger"].as_str().unwrap_or("").to_owned(),
+            trigger: c["trigger"]
+                .as_str()
+                .map_or(String::new(), |t| full(t).into_owned()),
             conditions: LazyJson::new(&c["conditions"]),
         })
         .collect();
-    let requirements = match v["requirements"].as_array() {
-        Some(r) => r
+    let requirements: Vec<Vec<String>> = match &v["requirements"] {
+        // AdvancementRequirements.allOf: every criterion.
+        Value::Null => criteria.iter().map(|c| vec![c.name.clone()]).collect(),
+        // `AdvancementRequirements.CODEC`: a list of lists of strings.
+        r => r
+            .as_array()?
             .iter()
             .map(|group| {
-                group
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|s| s.as_str().map(str::to_owned))
-                    .collect()
+                (group.as_array()?.iter())
+                    .map(|s| s.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
             })
-            .collect(),
-        // AdvancementRequirements.allOf: every criterion.
-        None => criteria.iter().map(|c| vec![c.name.clone()]).collect(),
+            .collect::<Option<_>>()?,
     };
+    // `AdvancementRequirements.validate`: the requirements name exactly the criteria defined.
+    let named: BTreeSet<&str> = requirements.iter().flatten().map(String::as_str).collect();
+    let defined: BTreeSet<&str> = criteria.iter().map(|c| c.name.as_str()).collect();
+    if named != defined {
+        log::warn!(
+            "Couldn't parse data file '{id}': Advancement completion requirements did not exactly \
+             match specified criteria. Missing: {:?}. Unknown: {:?}",
+            defined.difference(&named).collect::<Vec<_>>(),
+            named.difference(&defined).collect::<Vec<_>>()
+        );
+        return None;
+    }
     let d = &v["display"];
     let display = d.is_object().then(|| Display {
-        icon: d["icon"]["id"]
-            .as_str()
-            .unwrap_or("minecraft:air")
-            .to_owned(),
+        icon: crate::crafting::recipe_result(&d["icon"])
+            .unwrap_or_else(|| crate::items::ItemStack::new("minecraft:air", 1)),
         title: d["title"].clone(),
         description: d["description"].clone(),
         frame: frame(&d["frame"]),
@@ -286,6 +521,24 @@ fn parse(id: &str, v: &Value) -> Option<Advancement> {
         announce: d["announce_to_chat"].as_bool().unwrap_or(true),
         hidden: d["hidden"].as_bool().unwrap_or(false),
     });
+    let parent = v["parent"].as_str().map(|p| full(p).into_owned());
+    // `Advancement.validate`: only a root has a background, and a shown root must have one.
+    let background = display.as_ref().is_some_and(|d| d.background.is_some());
+    match (&parent, &display) {
+        (None, Some(_)) if !background => {
+            log::warn!(
+                "Couldn't parse data file '{id}': Visible advancement roots must have background"
+            );
+            return None;
+        }
+        (Some(_), _) if background => {
+            log::warn!(
+                "Couldn't parse data file '{id}': Only advancement roots can have background"
+            );
+            return None;
+        }
+        _ => {}
+    }
     let r = &v["rewards"];
     let strings = |v: &Value| -> Vec<String> {
         v.as_array()
@@ -296,7 +549,7 @@ fn parse(id: &str, v: &Value) -> Option<Advancement> {
     };
     Some(Advancement {
         id: id.to_owned(),
-        parent: v["parent"].as_str().map(str::to_owned),
+        parent,
         display,
         criteria,
         requirements,
@@ -304,6 +557,7 @@ fn parse(id: &str, v: &Value) -> Option<Advancement> {
             recipes: strings(&r["recipes"]),
             experience: r["experience"].as_i64().unwrap_or(0) as i32,
             loot: strings(&r["loot"]),
+            function: r["function"].as_str().map(|id| full(id).into_owned()),
         },
     })
 }
@@ -344,21 +598,35 @@ pub fn date_millis(text: &str) -> Option<i64> {
     let zone = zone.trim_start_matches(['+', '-']);
     let offset =
         zone.get(0..2)?.parse::<i64>().ok()? * 3600 + zone.get(2..4)?.parse::<i64>().ok()? * 60;
-    // Days from civil (Howard Hinnant's algorithm).
-    let y = if m <= 2 { y - 1 } else { y };
+    // Days from civil (Howard Hinnant's algorithm), checked: a text outside the range of a date is `None`.
+    if !(1..=12).contains(&m) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let y = if m <= 2 { y.checked_sub(1)? } else { y };
     let era = y.div_euclid(400);
     let yoe = y - era * 400;
     let mp = (m + 9) % 12;
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some((days * 86400 + h * 3600 + min * 60 + sec - sign * offset) * 1000)
+    let days = era
+        .checked_mul(146_097)?
+        .checked_add(doe)?
+        .checked_sub(719_468)?;
+    let secs = days
+        .checked_mul(86400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(min.checked_mul(60)?)?
+        .checked_add(sec)?
+        .checked_sub(sign * offset)?;
+    secs.checked_mul(1000)
 }
 
 /// The player's progress: advancement -> criterion -> obtained date.
 #[derive(Default, Clone)]
 pub struct Progress {
     pub criteria: BTreeMap<String, BTreeMap<String, String>>,
+    /// What the game keeps with the player's progress (it travels with the player).
+    pub memo: Option<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
 }
 impl Progress {
     pub fn has(&self, adv: &str, criterion: &str) -> bool {
@@ -368,17 +636,25 @@ impl Progress {
     }
     /// `AdvancementProgress.isDone`.
     pub fn done(&self, a: &Advancement) -> bool {
-        !a.requirements.is_empty()
-            && a.requirements
-                .iter()
-                .all(|group| group.iter().any(|c| self.has(&a.id, c)))
+        if a.requirements.is_empty() {
+            return false;
+        }
+        let Some(got) = self.criteria.get(&a.id) else {
+            return false;
+        };
+        a.requirements
+            .iter()
+            .all(|group| group.iter().any(|c| got.contains_key(c)))
     }
     /// Completed requirement groups and their count (the screen's tooltip).
     pub fn counts(&self, a: &Advancement) -> (usize, usize) {
+        let Some(got) = self.criteria.get(&a.id) else {
+            return (0, a.requirements.len());
+        };
         let done = a
             .requirements
             .iter()
-            .filter(|g| g.iter().any(|c| self.has(&a.id, c)))
+            .filter(|g| g.iter().any(|c| got.contains_key(c)))
             .count();
         (done, a.requirements.len())
     }
@@ -391,6 +667,7 @@ impl Progress {
         true
     }
     pub fn revoke(&mut self, adv: &str, criterion: &str) -> bool {
+        self.memo = None;
         self.criteria
             .get_mut(adv)
             .is_some_and(|m| m.remove(criterion).is_some())
@@ -432,15 +709,38 @@ impl Progress {
 /// What predicates may ask about the world.
 pub trait World {
     fn dimension(&self) -> &str;
+    /// Effective rain/thunder booleans, including the level's dimension rules.
+    fn weather(&self) -> (bool, bool);
     fn biome(&self, pos: [i32; 3]) -> String;
+    /// Evaluate `f` with the biome id at `pos` without forcing a `String` allocation.
+    fn check_biome(&self, pos: [i32; 3], f: &mut dyn FnMut(&str) -> bool) -> bool {
+        f(&self.biome(pos))
+    }
     fn structures(&self, pos: [i32; 3]) -> Vec<String>;
+    /// True when any structure at `pos` satisfies `f`, without cloning the list per criterion.
+    fn any_structure(&self, pos: [i32; 3], f: &mut dyn FnMut(&str) -> bool) -> bool {
+        self.structures(pos).iter().any(|s| f(s))
+    }
     /// Block name and properties.
     fn block(&self, pos: [i32; 3]) -> (String, BTreeMap<String, String>);
+    /// Legal values of the actual registered property, unavailable without registry access.
+    fn block_property_values(&self, _block: &str, _property: &str) -> Option<Vec<String>> {
+        None
+    }
     fn fluid(&self, pos: [i32; 3]) -> Option<String>;
     fn can_see_sky(&self, pos: [i32; 3]) -> bool;
     fn light(&self, pos: [i32; 3]) -> i32;
     fn smokey(&self, pos: [i32; 3]) -> bool;
     fn in_tag(&self, registry: &str, tag: &str, id: &str) -> bool;
+    /// The block entity's `saveWithFullMetadata` at `pos`, `None` without one.
+    fn block_entity_nbt(&self, _pos: [i32; 3]) -> Option<horizon_core::nbt::Tag> {
+        None
+    }
+    /// Read-only contents of a loaded named predicate, when this context
+    /// supplies a predicate registry. Other contexts keep references absent.
+    fn predicate(&self, _id: &str) -> Option<&Value> {
+        None
+    }
 }
 /// An item stack as predicates see it.
 #[derive(Clone, Debug, Default)]
@@ -451,10 +751,22 @@ pub struct ItemView {
     pub enchantments: Vec<(String, u32)>,
     pub potion: Option<String>,
     pub custom_name: bool,
+    /// Typed snapshot for supported mob equipment views. `None` leaves this
+    /// family unprojected and unsupported; an empty compound is actual absence.
+    pub custom_data: Option<horizon_core::nbt::Tag>,
 }
+/// Query snapshot of supported known movement, in blocks/tick, and actual fall distance.
+#[derive(Clone, Copy, Debug)]
+pub struct MovementView {
+    pub per_tick: [f64; 3],
+    pub fall_distance: f64,
+}
+
 /// An entity as predicates see it.
 #[derive(Clone, Debug, Default)]
 pub struct EntityView {
+    /// None is unprojected/unsupported, not a fabricated stationary entity.
+    pub movement: Option<MovementView>,
     pub kind: String,
     pub position: [f64; 3],
     pub on_fire: bool,
@@ -477,6 +789,9 @@ pub struct EntityView {
     /// Player: the sneak input is held (`Input.shift`, what `input.sneak`
     /// asks; not the sneaking pose).
     pub input_sneak: bool,
+    /// Player: its level, statistics, advancements and recipes, as far as
+    /// they were filled.
+    pub player_facts: PlayerFacts,
     /// Lightning: entities it struck.
     pub struck: Vec<EntityView>,
     /// Lightning: blocks it set on fire (`LightningBolt.blocksSetOnFire`).
@@ -485,6 +800,52 @@ pub struct EntityView {
     pub variant: Option<String>,
     /// The data components the entity reports (`Entity.get`): id and value.
     pub components: Vec<(String, String)>,
+    /// `Entity.get(CUSTOM_NAME)`: the live Text component, preserving styles
+    /// and siblings rather than treating its contents as a registry id.
+    pub custom_name: Option<Value>,
+    /// The entity as saved (`NbtPredicate.getEntityTagToCompare`), for
+    /// `minecraft:nbt`; built only when a criterion may ask (`Tree::tests_nbt`).
+    pub nbt: Option<horizon_core::nbt::Tag>,
+    /// `Entity.getTeam().getName()` (a tamed pet answers its owner's team);
+    /// `None` without a team or where the identity is not bound.
+    pub team: Option<String>,
+    /// Existing objective scores for the bound command source holder. `None`
+    /// means this context did not bind a scoreboard holder; an empty map is a
+    /// real holder without scores. Named predicates snapshot current values.
+    pub scores: Option<BTreeMap<String, i32>>,
+}
+/// What `PlayerPredicate` reads of a player beyond its entity. Each record
+/// is filled only when a criterion may ask for it (`Tree::player_facts_asked`),
+/// the food always (two numbers); a predicate that asks for a part left
+/// `None` fails.
+#[derive(Clone, Default)]
+pub struct PlayerFacts {
+    /// `Player.experienceLevel`.
+    pub level: Option<i32>,
+    /// `Player.getFoodData`: `FoodData.getFoodLevel` and
+    /// `FoodData.getSaturationLevel`.
+    pub food: Option<(i32, f32)>,
+    /// `ServerStatsCounter`: stat type -> stat id -> value, both namespaced.
+    pub stats: Option<BTreeMap<String, BTreeMap<String, i32>>>,
+    /// `PlayerAdvancements`: the loaded advancements and the player's
+    /// progress in them.
+    pub advancements: Option<(Arc<Tree>, Progress)>,
+    /// `ServerRecipeBook`: the known recipe ids.
+    pub recipes: Option<BTreeSet<String>>,
+}
+impl std::fmt::Debug for PlayerFacts {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlayerFacts")
+            .field("level", &self.level)
+            .field("food", &self.food)
+            .field("stats", &self.stats)
+            .field(
+                "advancements",
+                &self.advancements.as_ref().map(|(_, p)| p.criteria.len()),
+            )
+            .field("recipes", &self.recipes.as_ref().map(BTreeSet::len))
+            .finish()
+    }
 }
 fn range_f(v: &Value, x: f64) -> bool {
     match v {
@@ -500,13 +861,29 @@ fn range_f(v: &Value, x: f64) -> bool {
 pub fn range_i(v: &Value, x: i64) -> bool {
     range_f(v, x as f64)
 }
+/// `Identifier.parse`: an id written without a namespace is a `minecraft:` one.
+pub fn full(id: &str) -> std::borrow::Cow<'_, str> {
+    if id.contains(':') {
+        id.into()
+    } else {
+        format!("minecraft:{id}").into()
+    }
+}
+/// The entry of a map keyed by registry ids (`Identifier.parse` on the key),
+/// such as an item predicate's `components` or `predicates`.
+fn keyed<'a>(map: &'a Value, id: &str) -> Option<&'a Value> {
+    map.as_object()?
+        .iter()
+        .find(|(k, _)| full(k) == id)
+        .map(|(_, v)| v)
+}
 /// A registry id, `#tag`, or list matched against one id.
 pub fn id_matches(v: &Value, registry: &str, id: &str, w: &dyn World) -> bool {
     match v {
         Value::Null => true,
         Value::String(s) => match s.strip_prefix('#') {
-            Some(tag) => w.in_tag(registry, tag, id),
-            None => s == id,
+            Some(tag) => w.in_tag(registry, &full(tag), id),
+            None => full(s) == id,
         },
         Value::Array(a) => a.iter().any(|x| id_matches(x, registry, id, w)),
         _ => false,
@@ -538,12 +915,14 @@ pub fn potions(v: &Value, potion: Option<&str>, w: &dyn World) -> bool {
     // `MobEffectsPredicate.test`: the one listed effect, amplifier and duration.
     let test = |pred: &Value, e: &(String, i32, i32)| {
         pred.as_object().is_some_and(|m| {
-            m.get(&e.0).is_some_and(|want| {
-                range_i(&want["amplifier"], i64::from(e.1))
-                    && range_i(&want["duration"], i64::from(e.2))
-                    && want["ambient"].as_bool().is_none_or(|b| !b)
-                    && want["visible"].as_bool().is_none_or(|b| b)
-            })
+            m.iter()
+                .find(|(k, _)| full(k) == e.0)
+                .is_some_and(|(_, want)| {
+                    range_i(&want["amplifier"], i64::from(e.1))
+                        && range_i(&want["duration"], i64::from(e.2))
+                        && want["ambient"].as_bool().is_none_or(|b| !b)
+                        && want["visible"].as_bool().is_none_or(|b| b)
+                })
         })
     };
     c["contains"]
@@ -570,18 +949,18 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
     }
     // Data components: exact matches on the few the data uses.
     let comps = &v["components"];
-    if let Some(p) = comps["minecraft:potion_contents"].as_str()
-        && it.potion.as_deref() != Some(p)
+    if let Some(p) = keyed(comps, "minecraft:potion_contents").and_then(Value::as_str)
+        && !it.potion.as_deref().is_some_and(|h| full(h) == full(p))
     {
         return false;
     }
-    if let Some(d) = comps["minecraft:damage"].as_u64()
+    if let Some(d) = keyed(comps, "minecraft:damage").and_then(Value::as_u64)
         && u64::from(it.damage) != d
     {
         return false;
     }
     let preds = &v["predicates"];
-    if let Some(list) = preds["minecraft:enchantments"].as_array() {
+    if let Some(list) = keyed(preds, "minecraft:enchantments").and_then(Value::as_array) {
         for e in list {
             let ok = it.enchantments.iter().any(|(id, lvl)| {
                 id_matches(&e["enchantments"], "enchantment", id, w)
@@ -592,9 +971,23 @@ pub fn item(v: &Value, it: &ItemView, w: &dyn World) -> bool {
             }
         }
     }
-    if let Some(d) = preds["minecraft:damage"].as_object() {
+    if let Some(d) = keyed(preds, "minecraft:damage").and_then(Value::as_object) {
         let damage = Value::Object(d.clone());
         if !range_i(&damage["damage"], i64::from(it.damage)) {
+            return false;
+        }
+    }
+    // `CustomDataPredicate.matches`: typed subset matching of a projected
+    // stack snapshot. Unprojected consumers keep their unsupported behavior.
+    if let Some(pattern) = keyed(preds, "minecraft:custom_data").and_then(Value::as_str)
+        && let Some(actual) = it.custom_data.as_ref()
+    {
+        let Ok(pattern @ horizon_core::nbt::Tag::Compound(_)) =
+            crate::command::snbt::parse_fully(pattern)
+        else {
+            return false;
+        };
+        if !crate::nbt_path::compare_nbt(&pattern, Some(actual)) {
             return false;
         }
     }
@@ -629,12 +1022,24 @@ pub fn block(v: &Value, pos: [i32; 3], w: &dyn World) -> bool {
                 Value::String(s) => have == *s,
                 Value::Bool(b) => have == b.to_string(),
                 Value::Number(n) => have == n.to_string(),
-                Value::Object(_) => have.parse::<f64>().is_ok_and(|h| range_f(want, h)),
+                Value::Object(bounds) => w
+                    .block_property_values(&name, k)
+                    .is_some_and(|domain| state_ranges::matches(bounds, &have, &domain)),
                 _ => false,
             };
             if !ok {
                 return false;
             }
+        }
+    }
+    // `matchesBlockEntity`: the block entity's data holds the pattern
+    // (`NbtPredicate.matches`, `NbtUtils.compareNbt`); no block entity fails.
+    if let Some(nbt) = v["nbt"].as_str() {
+        let Ok((pattern, _)) = horizon_core::nbt::parse_snbt(nbt) else {
+            return false;
+        };
+        if !crate::nbt_path::compare_nbt(&pattern, w.block_entity_nbt(pos).as_ref()) {
+            return false;
         }
     }
     true
@@ -654,21 +1059,23 @@ pub fn location(v: &Value, p: [f64; 3], w: &dyn World) -> bool {
         return false;
     }
     if let Some(d) = v["dimension"].as_str()
-        && d != w.dimension()
+        && full(d) != w.dimension()
     {
         return false;
     }
-    if !v["biomes"].is_null() && !id_matches(&v["biomes"], "worldgen/biome", &w.biome(pos), w) {
+    if !v["biomes"].is_null()
+        && !w.check_biome(pos, &mut |b| {
+            id_matches(&v["biomes"], "worldgen/biome", b, w)
+        })
+    {
         return false;
     }
-    if !v["structures"].is_null() {
-        let here = w.structures(pos);
-        if !here
-            .iter()
-            .any(|s| id_matches(&v["structures"], "worldgen/structure", s, w))
-        {
-            return false;
-        }
+    if !v["structures"].is_null()
+        && !w.any_structure(pos, &mut |s| {
+            id_matches(&v["structures"], "worldgen/structure", s, w)
+        })
+    {
+        return false;
     }
     if let Some(b) = v["can_see_sky"].as_bool()
         && b != w.can_see_sky(pos)
@@ -698,19 +1105,20 @@ pub fn location(v: &Value, p: [f64; 3], w: &dyn World) -> bool {
 }
 /// `DataComponentExactPredicate.test` on an entity: every expected
 /// component equals what the entity reports (absent ones never match).
-fn components(expected: &Value, have: &[(String, String)]) -> bool {
-    let full = |id: &str| {
-        if id.contains(':') {
-            id.to_owned()
-        } else {
-            format!("minecraft:{id}")
-        }
-    };
+fn components(expected: &Value, entity: &EntityView) -> bool {
     expected.as_object().is_some_and(|o| {
         o.iter().all(|(id, want)| {
             let id = full(id);
+            if id == "minecraft:custom_name" {
+                return entity.custom_name.as_ref().is_some_and(|have| {
+                    crate::scoreboard::canonical_component(have)
+                        == crate::scoreboard::canonical_component(want)
+                });
+            }
             want.as_str().is_some_and(|want| {
-                have.iter()
+                entity
+                    .components
+                    .iter()
                     .any(|(k, v)| full(k) == id && full(v) == full(want))
             })
         })
@@ -728,6 +1136,51 @@ pub fn distance(v: &Value, a: [f64; 3], b: [f64; 3]) -> bool {
             (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(),
         )
 }
+/// `MinMaxBounds.Doubles.matches` and `matchesSqr`, only for movement predicates.
+fn movement_range(v: &Value, value: f64, squared: bool) -> bool {
+    let (mut min, mut max) = match v {
+        Value::Null => (None, None),
+        Value::Number(n) => {
+            let Some(n) = n.as_f64() else { return false };
+            (Some(n), Some(n))
+        }
+        Value::Object(o) => {
+            let read = |key| match o.get(key) {
+                None => Some(None),
+                Some(n) => n.as_f64().map(Some),
+            };
+            let (Some(min), Some(max)) = (read("min"), read("max")) else {
+                return false;
+            };
+            (min, max)
+        }
+        _ => return false,
+    };
+    if squared {
+        min = min.map(|n| n * n);
+        max = max.map(|n| n * n);
+    }
+    if min.is_some_and(|n| n > value) {
+        return false;
+    }
+    max.is_none_or(|n| n >= value)
+}
+
+/// `MovementPredicate.matches`: known movement is scaled by 20 before the ordered tests.
+fn movement(p: &Value, m: MovementView) -> bool {
+    if !p.is_object() {
+        return false;
+    }
+    let [x, y, z] = m.per_tick.map(|v| v * 20.0);
+    movement_range(&p["x"], x, false)
+        && movement_range(&p["y"], y, false)
+        && movement_range(&p["z"], z, false)
+        && movement_range(&p["speed"], x * x + y * y + z * z, true)
+        && movement_range(&p["horizontal_speed"], x * x + z * z, true)
+        && movement_range(&p["vertical_speed"], y.abs(), false)
+        && movement_range(&p["fall_distance"], m.fall_distance, false)
+}
+
 /// `EntityPredicate` (26.x keyed sub-predicates).
 pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> bool {
     if v.is_null() {
@@ -737,14 +1190,16 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
         return false;
     };
     for (key, p) in o {
-        let ok = match key.as_str() {
-            "minecraft:entity_type" | "type" => id_matches(p, "entity_type", &e.kind, w),
-            "minecraft:location" | "location" => location(p, e.position, w),
+        // `EntityPredicate.CODEC`: the keys are sub-predicate type ids.
+        let ok = match &*full(key) {
+            "minecraft:entity_type" => id_matches(p, "entity_type", &e.kind, w),
+            "minecraft:location" => location(p, e.position, w),
             "minecraft:stepping_on" => {
                 location(p, [e.position[0], e.position[1] - 0.5, e.position[2]], w)
             }
-            "minecraft:distance" | "distance" => distance(p, e.position, origin),
-            "minecraft:flags" | "flags" => {
+            "minecraft:distance" => distance(p, e.position, origin),
+            "minecraft:movement" => e.movement.is_some_and(|m| movement(p, m)),
+            "minecraft:flags" => {
                 let f = |k: &str, have: bool| p[k].as_bool().is_none_or(|want| want == have);
                 f("is_on_fire", e.on_fire)
                     && f("is_sneaking", e.sneaking)
@@ -754,7 +1209,7 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                     && f("is_baby", e.baby)
                     && f("is_on_ground", e.on_ground)
             }
-            "minecraft:equipment" | "equipment" => {
+            "minecraft:equipment" => {
                 let slots = [
                     "mainhand", "offhand", "head", "chest", "legs", "feet", "body",
                 ];
@@ -765,22 +1220,29 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                             .is_some_and(|it| item(&p[*s], it, w))
                 })
             }
-            "minecraft:vehicle" | "vehicle" => e
+            "minecraft:vehicle" => e
                 .vehicle
                 .as_ref()
                 .is_some_and(|veh| entity(p, veh, w, origin)),
             // PassengerPredicate.matches: any passenger matches the nested predicate.
-            "minecraft:passenger" | "passenger" => e
+            "minecraft:passenger" => e
                 .passengers
                 .iter()
                 .any(|passenger| entity(p, passenger, w, origin)),
-            "minecraft:effects" | "effects" => p.as_object().is_some_and(|m| {
+            "minecraft:effects" => p.as_object().is_some_and(|m| {
                 m.iter().all(|(id, want)| {
                     e.effects.iter().any(|(eid, amp, dur)| {
-                        eid == id
+                        *eid == full(id)
                             && range_i(&want["amplifier"], i64::from(*amp))
                             && range_i(&want["duration"], i64::from(*dur))
                     })
+                })
+            }),
+            // `EntityNbtPredicate.matches`: the entity's compound holds the
+            // pattern (`NbtUtils.compareNbt`); no compound known fails.
+            "minecraft:nbt" => p.as_str().is_some_and(|s| {
+                horizon_core::nbt::parse_snbt(s).is_ok_and(|(pattern, _)| {
+                    crate::nbt_path::compare_nbt(&pattern, e.nbt.as_ref())
                 })
             }),
             "minecraft:type_specific/player" => {
@@ -797,6 +1259,7 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
                             .as_ref()
                             .is_some_and(|t| entity(&p["looking_at"], t, w, origin)))
                     && (p["input"].is_null() || input(&p["input"], e))
+                    && player_facts(p, &e.player_facts)
             }
             "minecraft:type_specific/lightning" => {
                 range_i(&p["blocks_set_on_fire"], i64::from(e.blocks_set_on_fire))
@@ -808,10 +1271,112 @@ pub fn entity(v: &Value, e: &EntityView, w: &dyn World, origin: [f64; 3]) -> boo
             "minecraft:type_specific/fishing_hook" => p["in_open_water"]
                 .as_bool()
                 .is_none_or(|want| e.fishing_open_water == Some(want)),
-            "minecraft:components" => components(p, &e.components),
+            "minecraft:components" => components(p, e),
+            // `TeamPredicate.matches`: a non-null effective team whose name
+            // equals the string exactly.
+            "minecraft:team" => {
+                matches!((p.as_str(), &e.team), (Some(want), Some(have)) if want == have)
+            }
             "minecraft:predicates" => true,
             _ => false,
         };
+        if !ok {
+            return false;
+        }
+    }
+    true
+}
+/// The rest of `PlayerPredicate.matches` (expected from it): the experience
+/// level in the `level` bounds; the food (`FoodPredicate.matches`); each
+/// `stats` entry's value (0 when never counted) in its bounds; each listed
+/// recipe known or not as asked; each listed advancement loaded, and done or
+/// not, or each named criterion of it granted or not. A field asked of facts
+/// that weren't filled fails.
+fn player_facts(p: &Value, f: &PlayerFacts) -> bool {
+    let level = &p["level"];
+    if !level.is_null() && !f.level.is_some_and(|l| range_i(level, i64::from(l))) {
+        return false;
+    }
+    // `FoodPredicate.matches`: the food level in `level`, then the
+    // saturation (a float, compared as a double) in `saturation`.
+    let food = &p["food"];
+    if !food.is_null() {
+        let Some((level, saturation)) = f.food else {
+            return false;
+        };
+        if !range_i(&food["level"], i64::from(level))
+            || !range_f(&food["saturation"], f64::from(saturation))
+        {
+            return false;
+        }
+    }
+    let stats = &p["stats"];
+    if !stats.is_null() {
+        let Some(list) = stats.as_array() else {
+            return false;
+        };
+        // `StatMatcher.matches`: the counter's value for the type's stat.
+        let ok = list.is_empty()
+            || f.stats.as_ref().is_some_and(|counts| {
+                list.iter().all(|m| {
+                    let (Some(ty), Some(stat)) = (m["type"].as_str(), m["stat"].as_str()) else {
+                        return false;
+                    };
+                    let value = counts
+                        .get(&*full(ty))
+                        .and_then(|of| of.get(&*full(stat)))
+                        .copied()
+                        .unwrap_or(0);
+                    range_i(&m["value"], i64::from(value))
+                })
+            });
+        if !ok {
+            return false;
+        }
+    }
+    let recipes = &p["recipes"];
+    if !recipes.is_null() {
+        let Some(map) = recipes.as_object() else {
+            return false;
+        };
+        let ok = map.is_empty()
+            || f.recipes.as_ref().is_some_and(|known| {
+                map.iter().all(|(id, want)| {
+                    want.as_bool()
+                        .is_some_and(|want| known.contains(&*full(id)) == want)
+                })
+            });
+        if !ok {
+            return false;
+        }
+    }
+    let advancements = &p["advancements"];
+    if !advancements.is_null() {
+        let Some(map) = advancements.as_object() else {
+            return false;
+        };
+        let ok = map.is_empty()
+            || f.advancements.as_ref().is_some_and(|(tree, progress)| {
+                map.iter().all(|(id, want)| {
+                    // An advancement that isn't loaded matches nothing.
+                    let Some(a) = tree.get(&full(id)) else {
+                        return false;
+                    };
+                    match want {
+                        // `AdvancementDonePredicate`.
+                        Value::Bool(want) => progress.done(a) == *want,
+                        // `AdvancementCriterionsPredicate`: a criterion the
+                        // advancement doesn't have matches nothing.
+                        Value::Object(criteria) => criteria.iter().all(|(name, want)| {
+                            want.as_bool().is_some_and(|want| {
+                                a.criteria.iter().any(|c| c.name == *name)
+                                    && progress.has(&a.id, name) == want
+                            })
+                        }),
+                        _ => false,
+                    }
+                })
+            });
         if !ok {
             return false;
         }
@@ -861,6 +1426,56 @@ pub fn killed_by_arrow(
     let kinds: BTreeSet<&str> = victims.iter().map(|e| e.kind.as_str()).collect();
     range_i(&c["unique_entity_types"], kinds.len() as i64)
 }
+/// `KilledTrigger.TriggerInstance.matches`: the player, the other entity
+/// (the one killed, or the killer for `entity_killed_player`) and the
+/// killing blow (none: any `killing_blow` fails).
+pub fn killed(
+    c: &Value,
+    me: &EntityView,
+    target: &EntityView,
+    blow: Option<&DamageView>,
+    w: &dyn World,
+) -> bool {
+    let pctx = Entities {
+        this: Some(me),
+        origin: me.position,
+        tool: None,
+        block_pos: None,
+    };
+    let ectx = Entities {
+        this: Some(target),
+        ..pctx
+    };
+    let blow_ok = c["killing_blow"].is_null()
+        || blow.is_some_and(|d| damage_source(&c["killing_blow"], d, w, me.position));
+    conditions(&c["player"], &pctx, w) && conditions(&c["entity"], &ectx, w) && blow_ok
+}
+/// A blow recorded by its damage type and causing entity, as `killing_blow`
+/// sees it: the projectile those types name is the direct entity, at `at`;
+/// otherwise the causing entity dealt it itself (`DamageSource.isDirect`).
+pub fn recorded_blow(kind: String, source: Option<EntityView>, at: [f64; 3]) -> DamageView {
+    let projectile = match kind.as_str() {
+        "minecraft:arrow" => Some("minecraft:arrow"),
+        "minecraft:fireball" | "minecraft:small_fireball" => Some("minecraft:fireball"),
+        "minecraft:wither_skull" => Some("minecraft:wither_skull"),
+        "minecraft:fireworks" => Some("minecraft:firework_rocket"),
+        _ => None,
+    };
+    DamageView {
+        kind,
+        is_direct: projectile.is_none(),
+        direct: match projectile {
+            Some(kind) => Some(EntityView {
+                kind: kind.into(),
+                position: at,
+                ..Default::default()
+            }),
+            None => source.clone(),
+        },
+        source,
+        ..Default::default()
+    }
+}
 /// A damage event as `DamagePredicate` sees it.
 #[derive(Clone, Debug, Default)]
 pub struct DamageView {
@@ -899,9 +1514,8 @@ pub fn damage_source(ty: &Value, d: &DamageView, w: &dyn World, origin: [f64; 3]
         return true;
     }
     let tags_ok = ty["tags"].as_array().into_iter().flatten().all(|t| {
-        let tag = t["id"].as_str().unwrap_or("");
-        let tag = tag.strip_prefix('#').unwrap_or(tag);
-        w.in_tag("damage_type", tag, &d.kind) == t["expected"].as_bool().unwrap_or(true)
+        // `TagPredicate`: a `HolderSet`, like `id_matches`.
+        id_matches(&t["id"], "damage_type", &d.kind, w) == t["expected"].as_bool().unwrap_or(true)
     });
     let direct_ok = ty["direct_entity"].is_null()
         || d.direct
@@ -960,17 +1574,254 @@ pub fn recipe_ingredients(v: &Value, used: &[ItemView], w: &dyn World) -> bool {
 }
 
 /// A `ContextAwarePredicate`: a list of loot conditions (or one condition).
+/// Invalid references are distinct from false: inversion must not accept them.
 pub fn conditions(v: &Value, ctx: &Entities, w: &dyn World) -> bool {
+    references_valid(v, w) && conditions_with(v, ctx, &mut |v, ctx| condition_leaf(v, ctx, w))
+}
+
+fn collect_tick_player_filter(v: &Value, filter: &mut TickFilter) {
     match v {
-        Value::Null => true,
-        Value::Array(list) => list.iter().all(|c| conditions(c, ctx, w)),
+        Value::Array(list) => {
+            for item in list {
+                collect_tick_player_filter(item, filter);
+            }
+        }
         Value::Object(o) if o.contains_key("condition") || o.contains_key("type") => {
             let ty = o
                 .get("condition")
                 .or_else(|| o.get("type"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
-            match ty {
+            match &*full(ty) {
+                "minecraft:all_of" => {
+                    for term in terms(v) {
+                        collect_tick_player_filter(term, filter);
+                    }
+                }
+                "minecraft:entity_properties"
+                    if o.get("entity")
+                        .and_then(Value::as_str)
+                        .is_none_or(|e| e == "this") =>
+                {
+                    collect_entity_filter(&v["predicate"], filter)
+                }
+                _ => {}
+            }
+        }
+        Value::Object(_) => collect_entity_filter(v, filter),
+        _ => {}
+    }
+}
+
+fn collect_entity_filter(predicate: &Value, filter: &mut TickFilter) {
+    let Some(o) = predicate.as_object() else {
+        return;
+    };
+    for (key, p) in o {
+        match &*full(key) {
+            "minecraft:flags" => {
+                if p["is_sneaking"].as_bool() == Some(true) {
+                    filter.requires_sneaking = true;
+                }
+                if p["is_sprinting"].as_bool() == Some(true) {
+                    filter.requires_sprinting = true;
+                }
+                if p["is_swimming"].as_bool() == Some(true) {
+                    filter.requires_swimming = true;
+                }
+                if p["is_on_fire"].as_bool() == Some(true) {
+                    filter.requires_on_fire = true;
+                }
+            }
+            "minecraft:vehicle" if !p.is_null() => {
+                filter.requires_vehicle = true;
+            }
+            "minecraft:effects" if p.as_object().is_some_and(|m| !m.is_empty()) => {
+                filter.requires_effects = true;
+            }
+            "minecraft:equipment" => {
+                const SLOTS: [&str; 6] = ["mainhand", "offhand", "head", "chest", "legs", "feet"];
+                for (bit, slot) in SLOTS.iter().enumerate() {
+                    if !p[*slot].is_null() {
+                        filter.requires_equipment_mask |= 1 << bit;
+                    }
+                }
+            }
+            "minecraft:location" => {
+                if let Some(block) = p["block"]["blocks"].as_str()
+                    && !block.starts_with('#')
+                {
+                    filter.requires_location_block = Some(full(block).into_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn has_string_reference(v: &Value) -> bool {
+    match v {
+        Value::String(_) => true,
+        Value::Array(list) => list.iter().any(has_string_reference),
+        Value::Object(o) => {
+            let kind = o
+                .get("condition")
+                .or_else(|| o.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match &*full(kind) {
+                "minecraft:inverted" => has_string_reference(&v["term"]),
+                "minecraft:all_of" | "minecraft:any_of" => {
+                    terms(v).iter().any(has_string_reference)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Every named predicate `v` reaches is loaded, and none reaches itself.
+pub fn references_valid(v: &Value, w: &dyn World) -> bool {
+    if !has_string_reference(v) {
+        return true;
+    }
+    predicate_references(v, w, &mut BTreeSet::new()).is_ok()
+}
+
+enum InvalidReference {
+    Missing,
+    Cycle,
+}
+
+/// `Validatable.validateHolder`'s active-name rule, as a defensive check on
+/// this evaluation context. Check every typed reference before boolean
+/// short-circuiting; this does not implement registry/startup admission.
+fn predicate_references(
+    v: &Value,
+    w: &dyn World,
+    active: &mut BTreeSet<String>,
+) -> Result<(), InvalidReference> {
+    match v {
+        Value::String(id) => {
+            let id = full(id).into_owned();
+            if !active.insert(id.clone()) {
+                return Err(InvalidReference::Cycle);
+            }
+            let result = w
+                .predicate(&id)
+                .ok_or(InvalidReference::Missing)
+                .and_then(|v| predicate_references(v, w, active));
+            active.remove(&id);
+            result
+        }
+        Value::Array(list) => list
+            .iter()
+            .try_for_each(|v| predicate_references(v, w, active)),
+        Value::Object(o) => {
+            let kind = o
+                .get("condition")
+                .or_else(|| o.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match &*full(kind) {
+                "minecraft:inverted" => predicate_references(&v["term"], w, active),
+                "minecraft:all_of" | "minecraft:any_of" => terms(v)
+                    .iter()
+                    .try_for_each(|v| predicate_references(v, w, active)),
+                _ => Ok(()),
+            }
+        }
+        _ => Ok(()),
+    }
+}
+
+/// `terms` as `HolderSetCodec` reads it: a list, or one holder alone; a `#tag` is not expanded.
+fn terms(v: &Value) -> &[Value] {
+    match &v["terms"] {
+        Value::Array(list) => list,
+        Value::Null => &[],
+        Value::String(tag) if tag.starts_with('#') => &[],
+        one => std::slice::from_ref(one),
+    }
+}
+
+/// The existing condition traversal with a caller-owned leaf context.
+/// Leaves run synchronously, in order, with normal boolean short-circuiting.
+pub fn conditions_with(
+    v: &Value,
+    ctx: &Entities,
+    test: &mut dyn FnMut(&Value, &Entities) -> bool,
+) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Array(list) => list.iter().all(|c| conditions_with(c, ctx, test)),
+        Value::Object(o) if o.contains_key("condition") || o.contains_key("type") => {
+            let ty = o
+                .get("condition")
+                .or_else(|| o.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match &*full(ty) {
+                "minecraft:inverted" => !conditions_with(&v["term"], ctx, test),
+                "minecraft:all_of" => terms(v).iter().all(|t| conditions_with(t, ctx, test)),
+                "minecraft:any_of" => terms(v).iter().any(|t| conditions_with(t, ctx, test)),
+                _ => test(v, ctx),
+            }
+        }
+        _ => test(v, ctx),
+    }
+}
+
+/// `LootItemRandomChanceCondition.test`: evaluate a literal float chance,
+/// then always draw once, including at zero and one. Other provider forms
+/// and additional fields are not supported by this bounded context.
+pub fn literal_random_chance(v: &Value, draw: &mut dyn FnMut() -> f32) -> Option<bool> {
+    let o = v.as_object()?;
+    let ty = o.get("condition").or_else(|| o.get("type"))?.as_str()?;
+    if full(ty) != "minecraft:random_chance"
+        || o.keys()
+            .any(|k| !matches!(k.as_str(), "condition" | "type" | "chance"))
+    {
+        return None;
+    }
+    let chance = o.get("chance")?.as_f64()? as f32;
+    Some(draw() < chance)
+}
+
+fn condition_leaf(v: &Value, ctx: &Entities, w: &dyn World) -> bool {
+    match v {
+        Value::Object(o) if o.contains_key("condition") || o.contains_key("type") => {
+            let ty = o
+                .get("condition")
+                .or_else(|| o.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            match &*full(ty) {
+                // EntityHasScoreCondition.test/hasScore: missing objective or
+                // score fails; this bounded path supports constant integer ranges.
+                "minecraft:entity_scores" if v["entity"].as_str() == Some("this") => {
+                    let scores = ctx.this.and_then(|e| e.scores.as_ref());
+                    v["scores"].as_object().is_some_and(|tests| {
+                        scores.is_some_and(|scores| {
+                            tests.iter().all(|(objective, range)| {
+                                // Do not treat unsupported number providers as
+                                // absent min/max bounds in the shared range helper.
+                                let numeric = range.as_i64().is_some()
+                                    || range.as_object().is_some_and(|bounds| {
+                                        bounds.iter().all(|(key, value)| {
+                                            matches!(key.as_str(), "min" | "max")
+                                                && value.as_i64().is_some()
+                                        })
+                                    });
+                                numeric
+                                    && scores
+                                        .get(objective)
+                                        .is_some_and(|score| range_i(range, i64::from(*score)))
+                            })
+                        })
+                    })
+                }
                 "minecraft:entity_properties" => ctx
                     .this
                     .is_some_and(|e| entity(&v["predicate"], e, w, ctx.origin)),
@@ -1003,22 +1854,21 @@ pub fn conditions(v: &Value, ctx: &Entities, w: &dyn World) -> bool {
                     block(&Value::Object(pred), b, w)
                 }),
                 "minecraft:match_tool" => ctx.tool.is_some_and(|t| item(&v["predicate"], t, w)),
-                "minecraft:inverted" => !conditions(&v["term"], ctx, w),
-                "minecraft:all_of" => v["terms"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .all(|t| conditions(t, ctx, w)),
-                "minecraft:any_of" => v["terms"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .any(|t| conditions(t, ctx, w)),
+                "minecraft:weather_check" => {
+                    // WeatherCheck.test: absent fields impose no constraint.
+                    let (rain, thunder) = w.weather();
+                    v["raining"].as_bool().is_none_or(|r| r == rain)
+                        && v["thundering"].as_bool().is_none_or(|t| t == thunder)
+                }
                 _ => false,
             }
         }
         // An inline entity predicate (old-style).
         Value::Object(_) => ctx.this.is_some_and(|e| entity(v, e, w, ctx.origin)),
+        // A named predicate reference: its loaded definition, walked like any other.
+        Value::String(id) => w
+            .predicate(&full(id))
+            .is_some_and(|v| conditions_with(v, ctx, &mut |v, ctx| condition_leaf(v, ctx, w))),
         _ => false,
     }
 }
@@ -1225,8 +2075,8 @@ impl Tree {
             pending.retain(|&i| {
                 let parent = match &self.list[i].parent {
                     None => None,
-                    Some(p) => match self.by_id.get(p) {
-                        Some(&p) if inserted[p] => Some(p),
+                    Some(p) => match self.find_id(p) {
+                        Some(p) if inserted[p] => Some(p),
                         _ => return true,
                     },
                 };
@@ -1319,487 +2169,4 @@ impl Tree {
     }
 }
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The criteria an inventory change and a recipe unlock test, on vanilla's tree:
-    /// `cargo test -p horizon-client --lib -- --ignored --nocapture index_on_vanilla_tree`
-    /// with HORIZON_RESOURCES set to the prepared resources.
-    #[test]
-    #[ignore = "needs the prepared resources"]
-    fn index_on_vanilla_tree() {
-        let Some(root) = std::env::var_os("HORIZON_RESOURCES").map(std::path::PathBuf::from) else {
-            return;
-        };
-        let data = root.join("data");
-        let t = std::time::Instant::now();
-        let tree = Tree::load(&data);
-        let load = t.elapsed();
-        let tags = data.join("minecraft/tags/item");
-        let tag_items: HashMap<String, Vec<String>> = std::fs::read_dir(&tags)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|e| {
-                let v: Value =
-                    serde_json::from_str(&std::fs::read_to_string(e.path()).ok()?).ok()?;
-                let name = format!("minecraft:{}", e.path().file_stem()?.to_string_lossy());
-                let values = v["values"]
-                    .as_array()?
-                    .iter()
-                    .filter_map(|x| x.as_str().map(str::to_owned));
-                Some((name, values.collect()))
-            })
-            .collect();
-        let t = std::time::Instant::now();
-        let index = InventoryIndex::build(&tree, |tag| {
-            tag_items
-                .get(tag)
-                .map(|v| v.iter().map(String::as_str).collect())
-                .unwrap_or_default()
-        });
-        let build = t.elapsed();
-        let all = tree
-            .by_trigger
-            .get("minecraft:inventory_changed")
-            .map_or(0, Vec::len);
-        let held = [
-            "minecraft:iron_ingot",
-            "minecraft:oak_log",
-            "minecraft:cobblestone",
-            "minecraft:diamond_pickaxe",
-            "minecraft:bread",
-            "minecraft:torch",
-            "minecraft:oak_planks",
-            "minecraft:stick",
-            "minecraft:coal",
-        ];
-        let t = std::time::Instant::now();
-        let mut candidates = 0;
-        for _ in 0..1000 {
-            candidates = index.candidates(held).len();
-        }
-        let per_change = t.elapsed() / 1000;
-        let recipes = tree
-            .by_trigger
-            .get("minecraft:recipe_unlocked")
-            .map_or(0, Vec::len);
-        let per_recipe = tree.recipe_criteria("minecraft:iron_pickaxe").len();
-        eprintln!(
-            "tree {load:?}; inventory_changed: {all} criteria, index built in {build:?}, \
-             a 9-stack inventory tests {candidates} (looked up in {per_change:?}); \
-             recipe_unlocked: {recipes} criteria, iron_pickaxe tests {per_recipe}"
-        );
-        assert!(candidates < all / 10);
-    }
-    struct Flat;
-    impl World for Flat {
-        fn dimension(&self) -> &str {
-            "minecraft:overworld"
-        }
-        fn biome(&self, _: [i32; 3]) -> String {
-            "minecraft:plains".into()
-        }
-        fn structures(&self, _: [i32; 3]) -> Vec<String> {
-            vec!["minecraft:village_plains".into()]
-        }
-        fn block(&self, _: [i32; 3]) -> (String, BTreeMap<String, String>) {
-            ("minecraft:stone".into(), BTreeMap::new())
-        }
-        fn fluid(&self, _: [i32; 3]) -> Option<String> {
-            None
-        }
-        fn can_see_sky(&self, _: [i32; 3]) -> bool {
-            true
-        }
-        fn light(&self, _: [i32; 3]) -> i32 {
-            15
-        }
-        fn smokey(&self, _: [i32; 3]) -> bool {
-            false
-        }
-        fn in_tag(&self, _: &str, tag: &str, id: &str) -> bool {
-            (tag == "minecraft:stone_tool_materials" && id == "minecraft:cobblestone")
-                || (tag == "minecraft:sulfur_cube_archetype/explosive" && id == "minecraft:tnt")
-                || (tag == "minecraft:is_projectile"
-                    && matches!(id, "minecraft:fireball" | "minecraft:arrow"))
-        }
-    }
-    /// A `recipe_crafted` criterion names `minecraft:x`; the craft hands
-    /// the recipe book and the trigger the same whole id (`award_crafted`
-    /// qualifies). The bare name the crafting copy uses never matched —
-    /// the second half of #7186.
-    #[test]
-    fn a_recipe_crafted_criterion_matches_the_whole_id_only() {
-        let w = Flat;
-        let criterion = serde_json::json!({"recipes": "minecraft:folder_recipe"});
-        assert!(
-            !id_matches(&criterion["recipes"], "recipe", "folder_recipe", &w),
-            "the crafting copy's bare name never matched the criterion"
-        );
-        assert!(
-            id_matches(
-                &criterion["recipes"],
-                "recipe",
-                &crate::crafting::qualified("folder_recipe"),
-                &w
-            ),
-            "the whole id award_crafted passes matches"
-        );
-    }
-
-    /// `LockCode.canUnlock` for a chest with
-    /// `lock:{items:"minecraft:gold_ingot"}`: a gold ingot opens it, an empty
-    /// hand or another item does not, and a spectator always does.
-    #[test]
-    fn a_lock_takes_its_item_and_any_spectator() {
-        let lock = serde_json::json!({"items": "minecraft:gold_ingot"});
-        let gold = ItemView {
-            id: "minecraft:gold_ingot".into(),
-            count: 1,
-            ..Default::default()
-        };
-        let stick = ItemView {
-            id: "minecraft:stick".into(),
-            count: 1,
-            ..Default::default()
-        };
-        assert!(can_unlock(&lock, false, Some(&gold), &Flat));
-        assert!(!can_unlock(&lock, false, Some(&stick), &Flat));
-        assert!(!can_unlock(&lock, false, None, &Flat));
-        assert!(can_unlock(&lock, true, None, &Flat));
-        assert!(can_unlock(&lock, true, Some(&stick), &Flat));
-        // `LockCode.NO_LOCK` is the empty predicate: it takes any stack, and
-        // `unlocksWith(EMPTY)` too.
-        let none = serde_json::json!({});
-        assert!(can_unlock(&none, false, None, &Flat));
-    }
-    /// `PassengerPredicate.matches`: ride_a_boat_with_a_goat's vehicle holds a goat.
-    #[test]
-    fn passenger_predicate_needs_a_matching_passenger() {
-        let want = serde_json::json!({
-            "minecraft:entity_type": "minecraft:oak_boat",
-            "minecraft:passenger": {"minecraft:entity_type": "minecraft:goat"}
-        });
-        let entity = |kind: &str| EntityView {
-            kind: kind.into(),
-            ..Default::default()
-        };
-        let mut boat = entity("minecraft:oak_boat");
-        assert!(!super::entity(&want, &boat, &Flat, [0.0; 3]));
-        boat.passengers = vec![entity("minecraft:player")];
-        assert!(!super::entity(&want, &boat, &Flat, [0.0; 3]));
-        boat.passengers.push(entity("minecraft:goat"));
-        assert!(super::entity(&want, &boat, &Flat, [0.0; 3]));
-    }
-    /// Return to Sender's `killing_blow`: only the ghast's own fireball, as a
-    /// projectile, kills it for the advancement; a sword or an arrow does not.
-    #[test]
-    fn killing_blow_needs_the_fireball() {
-        let blow = serde_json::json!({
-            "direct_entity": {"minecraft:entity_type": "minecraft:fireball"},
-            "tags": [{"expected": true, "id": "#minecraft:is_projectile"}]
-        });
-        let entity = |kind: &str| EntityView {
-            kind: kind.into(),
-            ..Default::default()
-        };
-        let player = entity("minecraft:player");
-        let fireball = DamageView {
-            kind: "minecraft:fireball".into(),
-            direct: Some(entity("minecraft:fireball")),
-            source: Some(player.clone()),
-            ..Default::default()
-        };
-        assert!(damage_source(&blow, &fireball, &Flat, [0.0; 3]));
-        let sword = DamageView {
-            kind: "minecraft:player_attack".into(),
-            direct: Some(player.clone()),
-            source: Some(player.clone()),
-            is_direct: true,
-            ..Default::default()
-        };
-        assert!(!damage_source(&blow, &sword, &Flat, [0.0; 3]));
-        let arrow = DamageView {
-            kind: "minecraft:arrow".into(),
-            direct: Some(entity("minecraft:arrow")),
-            source: Some(player),
-            ..Default::default()
-        };
-        assert!(!damage_source(&blow, &arrow, &Flat, [0.0; 3]));
-        assert!(damage_source(&Value::Null, &sword, &Flat, [0.0; 3]));
-    }
-    #[test]
-    fn uh_oh_accepts_either_tnt_event_only_for_adult_sulfur_cubes() {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-            "../../.local/horizon-client/26.3/data/minecraft/advancement/husbandry/uh_oh.json",
-        );
-        if !path.exists() {
-            return;
-        }
-        let json = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
-        let advancement = parse("minecraft:husbandry/uh_oh", &json).unwrap();
-        assert_eq!(advancement.criteria.len(), 2);
-        let player = EntityView {
-            kind: "minecraft:player".into(),
-            ..Default::default()
-        };
-        let mut target = EntityView {
-            kind: "minecraft:sulfur_cube".into(),
-            ..Default::default()
-        };
-        let mut stack = ItemView {
-            id: "minecraft:tnt".into(),
-            count: 1,
-            ..Default::default()
-        };
-        for criterion in &advancement.criteria {
-            assert!(item_entity(
-                &criterion.conditions,
-                &player,
-                &target,
-                &stack,
-                &Flat
-            ));
-            let mut progress = Progress::default();
-            progress.grant(&advancement.id, &criterion.name, "test");
-            assert!(
-                progress.done(&advancement),
-                "either criterion must award Uh Oh"
-            );
-            target.baby = true;
-            assert!(!item_entity(
-                &criterion.conditions,
-                &player,
-                &target,
-                &stack,
-                &Flat
-            ));
-            target.baby = false;
-            target.kind = "minecraft:pig".into();
-            assert!(!item_entity(
-                &criterion.conditions,
-                &player,
-                &target,
-                &stack,
-                &Flat
-            ));
-            target.kind = "minecraft:sulfur_cube".into();
-            stack.id = "minecraft:stone".into();
-            assert!(!item_entity(
-                &criterion.conditions,
-                &player,
-                &target,
-                &stack,
-                &Flat
-            ));
-            stack.id = "minecraft:tnt".into();
-        }
-    }
-    /// Only the criteria the held items could pass are tested; those that
-    /// need no particular item always are.
-    #[test]
-    fn inventory_index_keeps_the_criteria_the_items_could_pass() {
-        let criteria = [
-            serde_json::json!({"items": [{"items": "minecraft:diamond"}]}),
-            serde_json::json!({"items": [{"items": "#minecraft:planks"}]}),
-            serde_json::json!({"items": [{"count": {"min": 2}}]}),
-            serde_json::json!({"items": [{"count": 1}, {"items": ["minecraft:stick", "minecraft:apple"]}]}),
-            serde_json::json!({"slots": {"empty": 0}}),
-            serde_json::json!({"items": [{"items": "#minecraft:no_such_tag"}]}),
-        ];
-        let mut tree = Tree::default();
-        for (i, conditions) in criteria.into_iter().enumerate() {
-            tree.list.push(Advancement {
-                id: format!("test:{i}"),
-                parent: None,
-                display: None,
-                criteria: vec![Criterion {
-                    name: "c".into(),
-                    trigger: "minecraft:inventory_changed".into(),
-                    conditions: LazyJson::new(&conditions),
-                }],
-                requirements: vec![vec!["c".into()]],
-                rewards: Rewards::default(),
-            });
-            tree.by_trigger
-                .entry("minecraft:inventory_changed".into())
-                .or_default()
-                .push((i, 0));
-        }
-        let index = InventoryIndex::build(&tree, |tag| match tag {
-            "minecraft:planks" => vec!["minecraft:oak_planks", "minecraft:birch_planks"],
-            _ => Vec::new(),
-        });
-        let found = |held: &[&str]| -> Vec<usize> {
-            index
-                .candidates(held.iter().copied())
-                .into_iter()
-                .map(|(ai, _)| ai)
-                .collect()
-        };
-        assert_eq!(found(&[]), [2, 4]);
-        assert_eq!(found(&["minecraft:dirt"]), [2, 4]);
-        assert_eq!(
-            found(&["minecraft:oak_planks", "minecraft:diamond"]),
-            [0, 1, 2, 4]
-        );
-        assert_eq!(found(&["minecraft:apple", "minecraft:apple"]), [2, 3, 4]);
-    }
-    /// A recipe unlocked tests only the criteria that name it.
-    #[test]
-    fn recipe_index_keeps_the_criteria_of_the_recipe() {
-        let mut tree = Tree::default();
-        for (i, conditions) in [
-            serde_json::json!({"recipes": "minecraft:oak_planks"}),
-            serde_json::json!({"recipes": "minecraft:stick"}),
-            serde_json::json!({}),
-            serde_json::json!({"recipes": "minecraft:oak_planks"}),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            tree.list.push(Advancement {
-                id: format!("test:{i}"),
-                parent: None,
-                display: None,
-                criteria: vec![Criterion {
-                    name: "c".into(),
-                    trigger: "minecraft:recipe_unlocked".into(),
-                    conditions: LazyJson::new(&conditions),
-                }],
-                requirements: vec![vec!["c".into()]],
-                rewards: Rewards::default(),
-            });
-            tree.by_trigger
-                .entry("minecraft:recipe_unlocked".into())
-                .or_default()
-                .push((i, 0));
-        }
-        tree.index_recipes();
-        assert_eq!(
-            tree.recipe_criteria("minecraft:oak_planks"),
-            [(0, 0), (2, 0), (3, 0)]
-        );
-        assert_eq!(tree.recipe_criteria("minecraft:stick"), [(1, 0), (2, 0)]);
-        assert_eq!(tree.recipe_criteria("minecraft:torch"), [(2, 0)]);
-    }
-    #[test]
-    fn bucket_axolotl_block_advancements_require_the_placed_block() {
-        let ctx = Entities {
-            this: None,
-            origin: [0.0; 3],
-            tool: None,
-            block_pos: Some([0; 3]),
-        };
-        let stone = serde_json::json!({"type":"minecraft:match_block","blocks":"minecraft:stone"});
-        let wheat = serde_json::json!({"type":"minecraft:match_block","blocks":"minecraft:wheat"});
-        assert!(conditions(&stone, &ctx, &Flat));
-        assert!(!conditions(&wheat, &ctx, &Flat));
-        let absent = Entities {
-            block_pos: None,
-            ..ctx
-        };
-        assert!(!conditions(&stone, &absent, &Flat));
-    }
-    #[test]
-    fn predicates_match_tags_ranges_and_locations() {
-        let w = Flat;
-        let stone = ItemView {
-            id: "minecraft:cobblestone".into(),
-            count: 3,
-            ..Default::default()
-        };
-        assert!(item(
-            &serde_json::json!({"items": "#minecraft:stone_tool_materials"}),
-            &stone,
-            &w
-        ));
-        assert!(!item(
-            &serde_json::json!({"items": "minecraft:dirt"}),
-            &stone,
-            &w
-        ));
-        assert!(item(&serde_json::json!({"count": {"min": 2}}), &stone, &w));
-        let player = EntityView {
-            kind: "minecraft:player".into(),
-            position: [0.5, 64.0, 0.5],
-            ..Default::default()
-        };
-        let cond = serde_json::json!({
-            "type": "minecraft:entity_properties",
-            "entity": "this",
-            "predicate": {"minecraft:location": {"structures": "minecraft:village_plains"}}
-        });
-        let ctx = Entities {
-            this: Some(&player),
-            origin: player.position,
-            tool: None,
-            block_pos: None,
-        };
-        assert!(conditions(&cond, &ctx, &w));
-        let mut p = Progress::default();
-        let a = parse(
-            "minecraft:t",
-            &serde_json::json!({"criteria": {"a": {"trigger": "minecraft:tick"}, "b": {"trigger": "minecraft:tick"}},
-                "requirements": [["a", "b"]]}),
-        )
-        .unwrap();
-        assert!(!p.done(&a));
-        p.grant("minecraft:t", "b", "now");
-        assert!(p.done(&a));
-    }
-    #[test]
-    fn layout_spreads_children_like_tree_node_position() {
-        let mut tree = Tree::default();
-        let shown = Display {
-            icon: String::new(),
-            title: Value::Null,
-            description: Value::Null,
-            frame: Frame::Task,
-            background: None,
-            show_toast: true,
-            announce: true,
-            hidden: false,
-        };
-        // Sorted ids; "b" names a parent that sorts after it.
-        for (id, parent) in [
-            ("a", Some("r")),
-            ("b", Some("e")),
-            ("c", Some("a")),
-            ("d", Some("a")),
-            ("e", Some("r")),
-            ("r", None),
-        ] {
-            tree.by_id.insert(id.into(), tree.list.len());
-            tree.list.push(Advancement {
-                id: id.into(),
-                parent: parent.map(Into::into),
-                display: Some(shown.clone()),
-                criteria: Vec::new(),
-                requirements: Vec::new(),
-                rewards: Rewards::default(),
-            });
-        }
-        let kids = tree.children();
-        assert_eq!(kids[5], vec![0, 4]);
-        let l = tree.layout();
-        assert_eq!(l[5], Some((0, 1.25)));
-        assert_eq!(l[0], Some((1, 0.5)));
-        assert_eq!(l[2], Some((2, 0.0)));
-        assert_eq!(l[3], Some((2, 1.0)));
-        assert_eq!(l[4], Some((1, 2.0)));
-        assert_eq!(l[1], Some((2, 2.0)));
-    }
-    #[test]
-    fn saved_dates_read_back_to_their_instant() {
-        for secs in [0, 951_782_400, 1_792_216_800, 4_107_542_399] {
-            assert_eq!(date_millis(&date_text(secs)), Some(secs * 1000));
-        }
-        assert_eq!(
-            date_millis("2026-10-17 07:30:00 +0200"),
-            date_millis("2026-10-17 05:30:00 +0000")
-        );
-        assert_eq!(date_millis("not a date"), None);
-    }
-}
+mod tests;

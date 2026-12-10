@@ -2,7 +2,7 @@
 //! decodes from a `show_dialog` packet, the values its inputs hold, and the
 //! click event an action makes of them (`Action.createAction`).
 use crate::text::Text;
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 use serde_json::{Value, json};
 
 /// `CommonDialogData` and the type's own fields.
@@ -186,6 +186,11 @@ fn number(t: Option<&Tag>) -> Option<f64> {
 fn int(t: &Tag, key: &str, default: i32) -> i32 {
     number(t.get(key)).map_or(default, |v| v as i32)
 }
+/// `ExtraCodecs.POSITIVE_INT.optionalFieldOf(key, default)`: `None` for a value
+/// below 1, which fails the dialog.
+fn positive(t: &Tag, key: &str, default: i32) -> Option<i32> {
+    Some(int(t, key, default)).filter(|n| *n > 0)
+}
 fn boolean(t: &Tag, key: &str, default: bool) -> bool {
     number(t.get(key)).map_or(default, |v| v != 0.0)
 }
@@ -227,7 +232,10 @@ impl Click {
     pub fn parse(t: &Tag, kind: &str) -> Option<Self> {
         let s = |key| string(t.get(key));
         Some(match path(kind) {
-            "open_url" => Self::OpenUrl(s("url")?),
+            // ClickEvent.OpenUrl's url is an ExtraCodecs.UNTRUSTED_URI.
+            "open_url" => {
+                Self::OpenUrl(s("url").filter(|url| crate::component::untrusted_http_url(url))?)
+            }
             "run_command" => Self::RunCommand(s("command")?),
             "suggest_command" => Self::SuggestCommand(s("command")?),
             "show_dialog" => Self::ShowDialog(t.get("dialog")?.clone()),
@@ -527,7 +535,7 @@ pub fn number_string(v: f32) -> String {
     if v == (v as i32) as f32 {
         (v as i32).to_string()
     } else {
-        crate::snbt::java_float(v)
+        horizon_core::java_number::float_to_string(v)
     }
 }
 
@@ -582,18 +590,18 @@ impl Dialog {
                     .collect::<Option<Vec<_>>>()
                     .filter(|a| !a.is_empty())?,
                 exit: button("exit_action"),
-                columns: int(t, "columns", 2),
+                columns: positive(t, "columns", 2)?,
             },
             "server_links" => Kind::ServerLinks {
                 exit: button("exit_action"),
-                columns: int(t, "columns", 2),
+                columns: positive(t, "columns", 2)?,
                 button_width: int(t, "button_width", 150),
             },
             "dialog_list" => Kind::DialogList {
                 dialogs: t.get("dialogs")?.clone(),
                 entries: Vec::new(),
                 exit: button("exit_action"),
-                columns: int(t, "columns", 2),
+                columns: positive(t, "columns", 2)?,
                 button_width: int(t, "button_width", 150),
             },
             _ => return None,
@@ -637,6 +645,19 @@ impl Dialog {
             Kind::MultiAction { exit, .. }
             | Kind::ServerLinks { exit, .. }
             | Kind::DialogList { exit, .. } => exit.as_ref().and_then(|b| b.action.as_ref()),
+        }
+    }
+    /// Which of [`Self::buttons`] does what Escape does, if Escape does anything.
+    pub fn escape_button(&self) -> Option<usize> {
+        if !self.can_close_with_escape {
+            return None;
+        }
+        let last = self.buttons().len().checked_sub(1);
+        match &self.kind {
+            Kind::Notice(_) | Kind::Confirmation { .. } => last,
+            Kind::MultiAction { exit, .. }
+            | Kind::ServerLinks { exit, .. }
+            | Kind::DialogList { exit, .. } => exit.as_ref().and(last),
         }
     }
     /// The buttons it draws, in order: the list, then the footer's.
@@ -794,6 +815,25 @@ mod tests {
     }
 
     #[test]
+    fn columns_below_one_fail_the_dialog() {
+        // ExtraCodecs.POSITIVE_INT, as MultiActionDialog, ServerLinksDialog and
+        // DialogListDialog read it.
+        let links = |columns: i32| {
+            Dialog::parse(&Tag::compound([
+                ("type", s("minecraft:server_links")),
+                ("title", s("Links")),
+                ("columns", Tag::Int(columns)),
+            ]))
+        };
+        assert!(links(0).is_none());
+        assert!(links(-1).is_none());
+        assert!(matches!(
+            links(3).map(|d| d.kind),
+            Some(Kind::ServerLinks { columns: 3, .. })
+        ));
+    }
+
+    #[test]
     fn decodes_a_multi_action_dialog_with_defaults() {
         let d = Dialog::parse(&register()).unwrap();
         assert_eq!(d.title.plain(), "Register");
@@ -830,6 +870,28 @@ mod tests {
     }
 
     #[test]
+    fn open_url_actions_take_only_web_links() {
+        let open = |url: &str| {
+            let action = Tag::compound([("type", s("minecraft:open_url")), ("url", s(url))]);
+            Action::parse(&action).and_then(|a| a.click(&[], &[]))
+        };
+        assert_eq!(
+            open("https://example.com/a"),
+            Some(Click::OpenUrl("https://example.com/a".into()))
+        );
+        assert!(open("HTTP://example.com").is_some());
+        for url in [
+            "file:///C:/Windows/System32/cmd.exe",
+            "\\\\attacker\\share\\x.exe",
+            "search-ms:query=x&crumb=location:\\\\attacker\\share",
+            "javascript:alert(1)",
+            "/usr/bin/xterm",
+        ] {
+            assert_eq!(open(url), None, "{url}");
+        }
+    }
+
+    #[test]
     fn actions_carry_the_input_values() {
         let d = Dialog::parse(&register()).unwrap();
         let values = [InputValue::Text("p\"w".into())];
@@ -855,6 +917,22 @@ mod tests {
             .unwrap()
             .click(&d.inputs, &values);
         assert_eq!(command, Some(Click::RunCommand("say p\\\"w !".into())));
+    }
+
+    #[test]
+    fn the_button_that_does_what_escape_does() {
+        let notice = |escape: i8| {
+            Dialog::parse(&Tag::compound([
+                ("type", s("notice")),
+                ("title", s("Hi")),
+                ("can_close_with_escape", Tag::Byte(escape)),
+            ]))
+            .unwrap()
+        };
+        assert_eq!(notice(1).escape_button(), Some(0));
+        assert_eq!(notice(0).escape_button(), None);
+        // Multi-action with no exit button: Escape has no button to be.
+        assert_eq!(Dialog::parse(&register()).unwrap().escape_button(), None);
     }
 
     #[test]

@@ -4,7 +4,7 @@ use super::{Mob, MobEvent, MobWorld, Seen, Species, Who, world::TargetInfo};
 use horizon_core::{
     geometry::{Aabb, Vec3},
     jmath,
-    random::{LegacyRandom, RandomSource},
+    random::RandomSource,
 };
 use std::sync::Arc;
 
@@ -13,15 +13,40 @@ pub const LOOK: u8 = 2;
 pub const JUMP: u8 = 4;
 pub const TARGET: u8 = 8;
 
+/// The facts of a target one mob may take, as far as [`Mob::valid_target`]
+/// reads them (arismoko/horizon#1175): another mob — what a tick's snapshot carries, or the
+/// game's own state — or a player. One rule set; both the write handle and a
+/// goal tick's view fill these from where they stand.
+pub enum TargetFacts {
+    /// A mob target: `asValidTarget`'s facts of it.
+    Mob {
+        id: u32,
+        species: Species,
+        alive: bool,
+        /// `invulnerable_flag`, the flag `asValidTarget` refuses.
+        invulnerable: bool,
+        baby: bool,
+    },
+    /// A player target: its survival liveness, its `invulnerable` ability,
+    /// the modes that cannot be attacked (creative, spectator) and its uuid.
+    Player {
+        alive: bool,
+        invulnerable: bool,
+        creative: bool,
+        spectator: bool,
+        uuid: [i32; 4],
+    },
+}
+
 /// What goals may read and emit during a tick.
-pub struct Cx<'a, 'w> {
+pub struct Cx<'a, 'w, 'l> {
     pub w: &'a MobWorld<'w>,
-    /// The level's random (`level.getRandom()`), for the draws vanilla's
-    /// behaviours make from it rather than from the mob's own.
-    pub lr: &'a mut LegacyRandom,
+    /// The level: its random (`level.getRandom()`), for the draws vanilla's
+    /// behaviours make from it rather than from the mob's own, and the damage hooks.
+    pub level: &'a mut crate::health::DamageLevel<'l>,
     pub events: &'a mut Vec<MobEvent>,
 }
-pub trait Goal: std::fmt::Debug {
+pub trait Goal: std::fmt::Debug + Send + Sync {
     fn flags(&self) -> u8;
     /// A goal that draws its first start delay in its constructor (a schooling fish's
     /// `FollowFlockLeaderGoal`): the delay again, when the mob's random is seeded afterwards.
@@ -39,6 +64,14 @@ pub trait Goal: std::fmt::Debug {
         false
     }
     fn tick(&mut self, _m: &mut Mob, _cx: &mut Cx) {}
+    /// `RandomStrollGoal.trigger`: the goal's next `canUse` skips the
+    /// interval's draw (only a stroll has one).
+    fn trigger(&mut self) {}
+    /// `GuardianAttackGoal.stop` triggers the guardian's `randomStrollGoal`
+    /// when it stops; the selector is what holds the goals then, so it asks.
+    fn strolls_on_stop(&self) -> bool {
+        false
+    }
     fn box_clone(&self) -> Box<dyn Goal>;
     /// The goal's name for debugging (`Goal.toString`).
     fn name(&self) -> &'static str {
@@ -84,9 +117,13 @@ pub struct GoalSelector {
 }
 impl GoalSelector {
     pub fn add(&mut self, priority: i32, goal: impl Goal + 'static) {
+        self.add_boxed(priority, Box::new(goal));
+    }
+    /// `add` for a goal built at runtime (`Box<dyn Goal>`).
+    pub fn add_boxed(&mut self, priority: i32, goal: Box<dyn Goal>) {
         self.goals.push(Wrapped {
             priority,
-            goal: Box::new(goal),
+            goal,
             running: false,
         });
     }
@@ -122,6 +159,16 @@ impl GoalSelector {
         if self.goals[i].running {
             self.goals[i].running = false;
             self.goals[i].goal.stop(m, cx);
+            if self.goals[i].goal.strolls_on_stop() {
+                self.trigger_stroll();
+            }
+        }
+    }
+    /// `RandomStrollGoal.trigger` of the mob's stroll goals: the guardian's
+    /// attack goal asks for one when its beam ends, and its hurt too.
+    pub fn trigger_stroll(&mut self) {
+        for g in &mut self.goals {
+            g.goal.trigger();
         }
     }
     /// GoalSelector.tick
@@ -185,6 +232,41 @@ impl GoalSelector {
         }
         self.locked = [None; 4];
     }
+    /// `GoalSelector.removeAllGoals(predicate)`: every goal `predicate`
+    /// picks goes, a running one stopped first (`removeGoal` stops it), and
+    /// the flag locks it held move with the list. How many went.
+    pub fn remove_all(
+        &mut self,
+        predicate: impl Fn(&dyn Goal) -> bool,
+        m: &mut Mob,
+        cx: &mut Cx,
+    ) -> usize {
+        let mut removed = 0;
+        let mut i = 0;
+        while i < self.goals.len() {
+            if predicate(&*self.goals[i].goal) {
+                self.stop(i, m, cx);
+                self.goals.remove(i);
+                removed += 1;
+                for slot in &mut self.locked {
+                    match *slot {
+                        Some(j) if j == i => *slot = None,
+                        Some(j) if j > i => *slot = Some(j - 1),
+                        _ => {}
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+        removed
+    }
+    /// Every goal as (priority, name, running), in registration order.
+    pub fn entries(&self) -> impl Iterator<Item = (i32, &'static str, bool)> + '_ {
+        self.goals
+            .iter()
+            .map(|g| (g.priority, g.goal.name(), g.running))
+    }
 }
 
 // --- random positions (DefaultRandomPos / LandRandomPos / RandomPos) -------
@@ -209,11 +291,12 @@ fn move_up_to_above_solid(w: &MobWorld, mut p: [i32; 3], above: i32) -> [i32; 3]
     }
     p
 }
-/// `Mob.isWithinHome(BlockPos)`.
+/// `Mob.isWithinHome(BlockPos)`: `Vec3i.distSqr` in doubles, so no
+/// coordinate pair overflows, against the radius squared as a Java `int`
+/// (which wraps past 46 340, as vanilla's does).
 pub fn within_home(c: [i32; 3], r: i32, p: [i32; 3]) -> bool {
-    let d = |i: usize| i64::from(c[i] - p[i]);
-    let r = i64::from(r);
-    d(0) * d(0) + d(1) * d(1) + d(2) * d(2) < r * r
+    let d = |i: usize| f64::from(c[i]) - f64::from(p[i]);
+    d(0) * d(0) + d(1) * d(1) + d(2) * d(2) < f64::from(r.wrapping_mul(r))
 }
 
 impl Mob {
@@ -380,6 +463,15 @@ impl Mob {
         }
         let water = w.fluid(p[0], p[1], p[2]) == crate::blocks::Fluid::Water;
         (!water && self.malus(w.path_type_static(p[0], p[1], p[2])) == 0.0).then_some(p)
+    }
+    /// Where the mob stands and looks (`getViewVector(1)`: its head's pitch and yaw), as a
+    /// hit's [`crate::health::Victim`].
+    pub fn victim(&self) -> crate::health::Victim {
+        let view = horizon_world::view_direction::view_vector(self.head_pitch, self.head_yaw);
+        crate::health::Victim {
+            position: [self.position.x, self.position.y, self.position.z],
+            view: [view.x, view.y, view.z],
+        }
     }
     /// `Entity.getViewVector(0)`: `calculateViewVector(xRotO, yHeadRotO)`.
     pub fn view_vector(&self) -> [f64; 3] {
@@ -643,19 +735,83 @@ impl Mob {
         if let Some(v) = self.ai.seen_cache.iter().find(|(k, _)| *k == who) {
             return v.1;
         }
-        let Some(t) = w.target_info(who) else {
+        let Some(t) = w.target_info(who).filter(|_| !super::ravager::blind(self)) else {
             return false;
         };
         let eye = Vec3::new(self.position.x, self.eye_y(), self.position.z);
-        let v = w.line_of_sight(eye, Vec3::new(t.position.x, t.eye_y, t.position.z));
+        let v = w.line_of_sight_for(
+            Some(self.position.y),
+            eye,
+            Vec3::new(t.position.x, t.eye_y, t.position.z),
+        );
         self.ai.seen_cache.push((who, v));
         v
     }
-    /// Mob.isWithinMeleeAttackRange: the box inflated by sqrt(2.04) - 0.6.
-    pub fn within_melee_range(&self, t: &TargetInfo) -> bool {
-        let reach = 2.04f32.sqrt() as f64 - 0.6;
-        let b = self.bounds().inflate(Vec3::new(reach, 0.0, reach));
-        b.intersects(t.bounds)
+    /// Mob.isWithinMeleeAttackRange: the box inflated by sqrt(2.04) - 0.6, or
+    /// for an active item with `attack_range` (the spears) by its
+    /// `effectiveMaxRange` for a mob (`max_reach * mob_factor`), and not
+    /// within its `effectiveMinRange` (`min_reach * mob_factor`).
+    pub fn within_melee_range(&self, w: &MobWorld, t: &TargetInfo) -> bool {
+        self.melee_reaches(w, t.hitbox)
+    }
+    /// [`Self::within_melee_range`] for a target's box (`getHitbox`).
+    pub fn melee_reaches(&self, w: &MobWorld, target: Aabb) -> bool {
+        // getVehicle().getBoundingBox() now: a mob vehicle's box as the
+        // snapshot has it after its own tick, else the box positionRider
+        // left for this same vehicle (a boat, a minecart, primed TNT).
+        let vehicle = self.extra.mount.and_then(|v| {
+            w.seen(v)
+                .map(|s| s.bounds)
+                .or_else(|| self.extra.seat.filter(|s| s.0 == v).map(|s| s.2))
+        });
+        self.melee_reaches_beside(vehicle, target)
+    }
+    /// [`Self::melee_reaches`] with the vehicle's box given.
+    pub fn melee_reaches_beside(&self, vehicle: Option<Aabb>, target: Aabb) -> bool {
+        let (max, min) = match self.active_attack_range() {
+            Some((max, min)) => (f64::from(max), f64::from(min)),
+            None => (2.04f32.sqrt() as f64 - 0.6, 0.0),
+        };
+        let reaches = |range: f64| self.attack_box(range, vehicle).intersects(target);
+        reaches(max) && (min <= 0.0 || !reaches(min))
+    }
+    /// The active item's `attack_range` for a mob: `effectiveMaxRange` and
+    /// `effectiveMinRange` (`max_reach` and `min_reach` times `mob_factor`).
+    /// A patch on the held stack wins (`!minecraft:attack_range` removes it;
+    /// the codec's defaults are 0, 3 and a factor of 1); else the spears'.
+    fn active_attack_range(&self) -> Option<(f32, f32)> {
+        let item = self.active_item()?;
+        let patch = (self.extra.main_hand_id() == Some(item))
+            .then(|| self.extra.main_hand_stack().and_then(|s| s.data()))
+            .flatten();
+        if patch.is_some_and(|d| d.other("!minecraft:attack_range").is_some()) {
+            return None;
+        }
+        if let Some(range) = patch.and_then(|d| d.other("minecraft:attack_range")) {
+            let float = |key: &str, default: f32| match range.get(key) {
+                Some(horizon_core::nbt::Tag::Float(bits)) => f32::from_bits(*bits),
+                Some(horizon_core::nbt::Tag::Double(bits)) => f64::from_bits(*bits) as f32,
+                Some(horizon_core::nbt::Tag::Int(v)) => *v as f32,
+                _ => default,
+            };
+            let factor = float("mob_factor", 1.0);
+            return Some((
+                float("max_reach", 3.0) * factor,
+                float("min_reach", 0.0) * factor,
+            ));
+        }
+        crate::spear::Kinetic::of(item).map(|_| {
+            let r = &crate::spear::REACH;
+            (r.max * r.mob_factor, r.min * r.mob_factor)
+        })
+    }
+    /// `LivingEntity.getActiveItem`: the item being used, else the main hand's.
+    pub fn active_item(&self) -> Option<&str> {
+        if super::spear_use::is_using_item(self) && self.extra.using_off_hand {
+            self.extra.off_hand_id()
+        } else {
+            self.extra.main_hand_id()
+        }
     }
     /// Whether the species is a `TamableAnimal` (not the horses and llamas,
     /// which are tamed another way).
@@ -669,6 +825,12 @@ impl Mob {
                 | Species::ZombieNautilus
         )
     }
+    /// A `TamableAnimal` or an `AbstractHorse` (camels and llamas too): the
+    /// mobs `isTame` (`isTamed`) and an owner belong to. An allay's liked
+    /// player is kept as an owner but is not one.
+    pub fn is_tamable(&self) -> bool {
+        self.is_tamable_animal() || super::equine::is_equine(self.species())
+    }
     /// `IronGolem.isPlayerCreated`: a golem a player built, which
     /// `IronGolem.canAttack` never lets attack a player.
     pub fn built_by_player(&self) -> bool {
@@ -676,13 +838,15 @@ impl Mob {
     }
     /// `canAttack` for the player: a golem a player built never attacks
     /// players (`IronGolem.canAttack`), and a pet never attacks its owner
-    /// (`TamableAnimal.canAttack`: `isOwnedBy`).
+    /// (`TamableAnimal.canAttack`: `isOwnedBy`). In Peaceful nothing attacks a
+    /// player (`LivingEntity.canAttack`, `TargetingConditions.test`: combat
+    /// conditions fail when the difficulty is PEACEFUL).
     pub fn spares_players(&self, w: &MobWorld) -> bool {
-        self.built_by_player()
+        (w.difficulty.base == 0 && w.selected_player().is_some())
+            || self.built_by_player()
             || (self.is_tamable_animal()
                 && self.extra.tame
-                && w.player
-                    .as_ref()
+                && w.selected_player()
                     .is_some_and(|p| super::tame::owned_by(self.extra.owner, p.uuid)))
     }
     /// `canAttack` of any target: the player rules above, and
@@ -697,15 +861,98 @@ impl Mob {
         match who {
             Who::Player => self.spares_players(w),
             Who::Mob(id) => {
-                self.species() == Species::IronGolem
-                    && w.seen(id).is_some_and(|s| s.species == Species::Creeper)
+                // `Mob.canAttack` refuses a Ghast for every mob (`refuses_attack_type`), and a mod can
+                // switch a mob out of every selector (`BehaviourFlags::untargetable`).
+                w.seen(id).is_some_and(|s| {
+                    !s.targetable || refuses_attack_type(self.species(), s.species)
+                })
+            }
+        }
+    }
+    /// The setter's own refusal (arismoko/horizon#1175), one rule both the write handle and
+    /// a goal tick's `set_target` ask: a brain-backed species' target is its
+    /// brain's to write (`getTarget` overrides it, arismoko/horizon#934). The read path does
+    /// not ask this — it reads a brain's own target back.
+    pub fn refuses_set_target(&self) -> bool {
+        super::ai::brain_target(self).is_some()
+    }
+    /// Apply an AI target change after listeners have had a chance to alter it.
+    pub fn set_ai_target(&mut self, w: &MobWorld, target: Option<Who>) -> super::TargetChange {
+        let is_brain = super::ai::brain_target(self).is_some();
+        let change = w.change_target(self, is_brain, target);
+        if let super::TargetChange::Set(target) = change {
+            self.set_target(target);
+        }
+        change
+    }
+    /// `Mob.asValidTarget` and the modeled `canAttack` overrides over the
+    /// target's facts (arismoko/horizon#1175): one rule set both the write handle and a goal
+    /// tick's view ask — the facts of the target, not where they were read.
+    /// The warden's own override (`Warden.canTargetEntity`) reads the
+    /// scoreboard and the world border, so the write handle answers it around
+    /// this; a goal tick refuses the brain-backed warden before it.
+    pub fn valid_target(&self, w: &MobWorld, target: &TargetFacts) -> bool {
+        match target {
+            TargetFacts::Mob {
+                id,
+                species,
+                alive,
+                invulnerable,
+                baby,
+            } => {
+                // `asValidTarget`: dead, invulnerable and ghast targets never
+                // store.
+                if !*alive || *invulnerable || *species == Species::Ghast {
+                    return false;
+                }
+                // Breeze.canAttack names only an iron golem.
+                if self.species() == Species::Breeze && *species != Species::IronGolem {
+                    return false;
+                }
+                // Illager.canAttack spares a baby villager or trader.
+                if matches!(
+                    self.species(),
+                    Species::Evoker | Species::Vindicator | Species::Illusioner | Species::Pillager
+                ) && matches!(*species, Species::Villager | Species::WanderingTrader)
+                    && *baby
+                {
+                    return false;
+                }
+                // Creeper.canAttack never names a goat.
+                if self.species() == Species::Creeper && *species == Species::Goat {
+                    return false;
+                }
+                !self.spares_target(w, Who::Mob(*id))
+            }
+            TargetFacts::Player {
+                alive,
+                invulnerable,
+                creative,
+                spectator,
+                uuid,
+            } => {
+                // The player rules the write handle always asked: a target
+                // that cannot fight, Peaceful, a player-built golem, and a
+                // pet never attacking its owner.
+                *alive
+                    && !*invulnerable
+                    && !*creative
+                    && !*spectator
+                    && w.difficulty.base != 0
+                    && !self.built_by_player()
+                    && !(self.is_tamable_animal()
+                        && self.extra.tame
+                        && super::tame::owned_by(self.extra.owner, *uuid))
+                    && !(self.species() == Species::Dolphin && self.is_baby())
             }
         }
     }
     /// TargetingConditions.forCombat().test for the player: alive, not
     /// creative, within range scaled by visibility, optionally visible.
     pub fn can_target_player(&mut self, w: &MobWorld, range: f64, check_sight: bool) -> bool {
-        let Some(p) = &w.player else { return false };
+        let Some(p) = w.selected_player() else {
+            return false;
+        };
         if self.spares_players(w) {
             return false;
         }
@@ -718,7 +965,9 @@ impl Mob {
     /// forCombat().ignoreInvisibilityTesting() for the player: the check for
     /// a target the mob already has, which ignores the visibility scaling.
     pub fn can_keep_target_player(&mut self, w: &MobWorld, range: f64) -> bool {
-        let Some(p) = &w.player else { return false };
+        let Some(p) = w.selected_player() else {
+            return false;
+        };
         if self.spares_players(w) {
             return false;
         }
@@ -746,26 +995,18 @@ impl Mob {
         check_sight: bool,
         scale: bool,
     ) -> bool {
-        let Some(p) = &w.player else { return false };
+        let Some(p) = w.selected_player() else {
+            return false;
+        };
         if !p.alive || p.spectator {
             return false;
         }
         // LivingEntity.getVisibilityPercent
-        let mut visibility = if scale { p.visibility_percent() } else { 1.0 };
-        if let Some(head) = p.head.as_ref().filter(|_| scale) {
-            let skull = match self.species() {
-                Species::Zombie | Species::Husk | Species::Drowned | Species::ZombieVillager => {
-                    "minecraft:zombie_head"
-                }
-                Species::Skeleton | Species::Stray | Species::Bogged => "minecraft:skeleton_head",
-                Species::Creeper => "minecraft:creeper_head",
-                Species::Piglin | Species::PiglinBrute => "minecraft:piglin_head",
-                _ => "",
-            };
-            if &**head == skull {
-                visibility *= 0.5;
-            }
-        }
+        let visibility = if scale {
+            w.player_visibility(p, self.id, p.visibility_percent(self.species()))
+        } else {
+            1.0
+        };
         let dist = (range * visibility).max(2.0);
         if self.distance_sqr(p.position) > dist * dist {
             return false;
@@ -785,7 +1026,7 @@ impl Goal for Float {
         JUMP
     }
     fn can_use(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        m.fluids.water > m.fluid_jump_threshold() || m.fluids.in_lava
+        m.floats()
     }
     fn every_tick(&self) -> bool {
         true
@@ -833,12 +1074,12 @@ impl Goal for ClimbOnTopOfPowderSnow {
         m.ai.jump = true;
     }
 }
-/// PanicGoal: flee to a random position after panic-causing damage (or
-/// towards water while burning).
+/// PanicGoal: flee to a random position after panic-causing damage (towards
+/// water while burning).
 #[derive(Clone, Debug)]
 pub struct Panic {
     pub speed: f64,
-    /// Only the damage of `#panic_environmental_causes` (an armadillo).
+    /// Only the damage of `#panic_environmental_causes` (a wolf).
     pub environmental: bool,
     /// `TurtlePanicGoal`: always look for water this far away, not only
     /// when on fire.
@@ -860,10 +1101,14 @@ impl Panic {
         self
     }
 }
+#[path = "animal_panic.rs"]
+mod animal_panic;
+pub(crate) use animal_panic::animal_water_pos;
+pub use animal_panic::{AnimalPanic, water_pos};
+
 pub fn should_panic(m: &Mob) -> bool {
     m.last_damage
         .is_some_and(|(d, t)| d.causes_panic() && i64::from(m.age) - t <= 40)
-        || m.fire_ticks > 0 && !m.kind.flags.fire_immune
 }
 impl Goal for Panic {
     goal_clone!();
@@ -874,40 +1119,18 @@ impl Goal for Panic {
         let wanted = if self.environmental {
             m.last_damage.is_some_and(|(d, t)| {
                 super::armadillo::environmental(d.kind) && i64::from(m.age) - t <= 40
-            }) || m.fire_ticks > 0 && !m.kind.flags.fire_immune
+            })
         } else {
             should_panic(m)
         };
         if !wanted {
             return false;
         }
-        let range = self.water_range.or((m.fire_ticks > 0).then_some(5));
-        if let Some(range) = range {
-            let (bx, by, bz) = (
-                m.position.x.floor() as i32,
-                m.position.y.floor() as i32,
-                m.position.z.floor() as i32,
-            );
-            if cx.w.data.state(cx.w.world.block(bx, by, bz)).top == 0.0 {
-                // findBlocksInBoxByManhattanDistance(pos, range, 1) for water.
-                let mut best: Option<([i32; 3], i32)> = None;
-                for dy in -1i32..=1 {
-                    for dx in -range..=range {
-                        for dz in -range..=range {
-                            let d = dx.abs() + dy.abs() + dz.abs();
-                            if cx.w.fluid(bx + dx, by + dy, bz + dz) == crate::blocks::Fluid::Water
-                                && best.is_none_or(|b| d < b.1)
-                            {
-                                best = Some(([bx + dx, by + dy, bz + dz], d));
-                            }
-                        }
-                    }
-                }
-                if let Some((p, _)) = best {
-                    self.pos = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
-                    return true;
-                }
-            }
+        if let Some(range) = self.water_range.or((m.fire_ticks > 0).then_some(5))
+            && let Some(p) = water_pos(m, cx.w, range)
+        {
+            self.pos = [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])];
+            return true;
         }
         match m.default_random_pos(cx.w, 5, 4) {
             Some(p) => {
@@ -928,173 +1151,9 @@ impl Goal for Panic {
         m.ai.panicking = false;
     }
 }
-/// RandomStrollGoal / WaterAvoidingRandomStrollGoal.
-#[derive(Clone, Debug)]
-pub struct Stroll {
-    pub speed: f64,
-    pub interval: i32,
-    pub check_no_action: bool,
-    /// WaterAvoidingRandomStrollGoal probability of a plain stroll.
-    pub water_avoiding: Option<f32>,
-    /// RandomSwimmingGoal: BehaviorUtils.getRandomSwimmablePos.
-    pub swim: bool,
-    /// WaterAvoidingRandomFlyingGoal: a hover spot, else an air or water pos.
-    pub flying: bool,
-    /// `Parrot.ParrotWanderGoal`: to a tree, else as `flying`.
-    pub parrot: bool,
-    pub force: bool,
-    wanted: [f64; 3],
-    /// A subclass's `getPosition` in place of the default pick
-    /// (`GolemRandomStrollInVillageGoal`, `MoveBackToVillageGoal`).
-    position: Option<fn(&mut Mob, &mut Cx) -> Option<[f64; 3]>>,
-    /// A subclass's own `canUse` test, run before the interval's draw.
-    gate: Option<fn(&Mob, &MobWorld) -> bool>,
-    label: Option<&'static str>,
-}
-impl Stroll {
-    /// `RandomStrollGoal.<init>` (interval 120, checks the no-action time).
-    pub fn new(speed: f64) -> Self {
-        Self {
-            speed,
-            interval: 120,
-            check_no_action: true,
-            water_avoiding: None,
-            swim: false,
-            flying: false,
-            parrot: false,
-            force: false,
-            wanted: [0.0; 3],
-            position: None,
-            gate: None,
-            label: None,
-        }
-    }
-    /// The stroll's spot comes from `f` (an overridden `getPosition`).
-    pub fn position(mut self, f: fn(&mut Mob, &mut Cx) -> Option<[f64; 3]>) -> Self {
-        self.position = Some(f);
-        self
-    }
-    /// The stroll may only start while `f` holds (an overridden `canUse`).
-    pub fn gate(mut self, f: fn(&Mob, &MobWorld) -> bool) -> Self {
-        self.gate = Some(f);
-        self
-    }
-    /// The goal's class name, for debugging.
-    pub fn named(mut self, label: &'static str) -> Self {
-        self.label = Some(label);
-        self
-    }
-    pub fn avoiding_water(speed: f64) -> Self {
-        Self {
-            water_avoiding: Some(0.001),
-            ..Self::new(speed)
-        }
-    }
-    pub fn interval(mut self, i: i32) -> Self {
-        self.interval = i;
-        self
-    }
-    /// WaterAvoidingRandomFlyingGoal (a nearby air position).
-    pub fn flying(speed: f64) -> Self {
-        Self {
-            flying: true,
-            ..Self::new(speed)
-        }
-    }
-    /// `Parrot.ParrotWanderGoal(speed)`, a WaterAvoidingRandomFlyingGoal.
-    pub fn parrot(speed: f64) -> Self {
-        Self {
-            water_avoiding: Some(0.001),
-            parrot: true,
-            ..Self::new(speed)
-        }
-    }
-    /// RandomSwimmingGoal(speed, interval)
-    pub fn swimming(speed: f64, interval: i32) -> Self {
-        Self {
-            swim: true,
-            ..Self::new(speed).interval(interval)
-        }
-    }
-}
-impl Goal for Stroll {
-    goal_clone!();
-    fn name(&self) -> &'static str {
-        if let Some(label) = self.label {
-            label
-        } else if self.parrot {
-            "ParrotWander"
-        } else if self.water_avoiding.is_some() {
-            "Stroll"
-        } else if self.swim {
-            "RandomSwimming"
-        } else {
-            "RandomStroll"
-        }
-    }
-    fn flags(&self) -> u8 {
-        MOVE
-    }
-    fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if self.gate.is_some_and(|gate| !gate(m, cx.w)) {
-            return false;
-        }
-        if !self.force {
-            if self.check_no_action && m.ai.no_action_time >= 100 {
-                return false;
-            }
-            if m.random.next_int_bound(reduced(self.interval)).unwrap_or(1) != 0 {
-                return false;
-            }
-        }
-        let pos = match self.water_avoiding {
-            _ if self.position.is_some() => self.position.and_then(|pick| pick(m, cx)),
-            Some(_) if self.parrot => super::parrot::wander_pos(m, cx.w),
-            Some(prob) => {
-                if m.fluids.in_water {
-                    m.land_random_pos(cx.w, 15, 7)
-                        .or_else(|| m.default_random_pos(cx.w, 10, 7))
-                } else if m.random.next_float() >= prob {
-                    m.land_random_pos(cx.w, 10, 7)
-                } else {
-                    m.default_random_pos(cx.w, 10, 7)
-                }
-            }
-            None if self.swim => {
-                let mut p = m.default_random_pos(cx.w, 10, 7);
-                let mut count = 0;
-                while let Some(q) = p {
-                    let s = cx.w.world.block(
-                        q[0].floor() as i32,
-                        q[1].floor() as i32,
-                        q[2].floor() as i32,
-                    );
-                    if cx.w.data.state(s).flags & super::data::WATER != 0 || count >= 10 {
-                        break;
-                    }
-                    count += 1;
-                    p = m.default_random_pos(cx.w, 10, 7);
-                }
-                p
-            }
-            None if self.flying => m.flying_stroll_pos(cx.w),
-            None => m.default_random_pos(cx.w, 10, 7),
-        };
-        let Some(p) = pos else { return false };
-        self.wanted = p;
-        self.force = false;
-        true
-    }
-    fn can_continue(&mut self, m: &mut Mob, _: &mut Cx) -> bool {
-        !m.ai.nav.is_done()
-    }
-    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.nav_move_to(cx.w, self.wanted, self.speed);
-    }
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.nav_stop();
-    }
-}
+#[path = "goals/stroll.rs"]
+mod stroll;
+pub use stroll::Stroll;
 /// LookAtPlayerGoal (player targets only).
 #[derive(Clone, Debug)]
 pub struct LookAtPlayer {
@@ -1103,8 +1162,8 @@ pub struct LookAtPlayer {
     pub only_horizontal: bool,
     /// `LookAtPlayerGoal(Mob.class, ...)`: the nearest mob, not the player.
     pub mobs: bool,
-    /// `LookAtPlayerGoal(Strider.class, ...)`: only mobs of this species.
-    pub only: Option<Species>,
+    /// `LookAtPlayerGoal(<species class>, ...)`: only these species, subclasses too.
+    pub only: &'static [Species],
     /// InteractGoal: LOOK and MOVE.
     pub interact: bool,
     look_at: Option<Who>,
@@ -1117,7 +1176,7 @@ impl LookAtPlayer {
             probability: 0.02,
             only_horizontal: false,
             mobs: false,
-            only: None,
+            only: &[],
             interact: false,
             look_at: None,
             look_time: 0,
@@ -1131,9 +1190,9 @@ impl LookAtPlayer {
         }
     }
     /// `LookAtPlayerGoal(this, <species class>, range)`.
-    pub fn species(species: Species, range: f32) -> Self {
+    pub fn species(list: &'static [Species], range: f32) -> Self {
         Self {
-            only: Some(species),
+            only: list,
             ..Self::mobs(range)
         }
     }
@@ -1152,8 +1211,7 @@ impl LookAtPlayer {
     fn look_target(&self, w: &MobWorld) -> Option<(Vec3, f64)> {
         match self.look_at? {
             Who::Player => w
-                .player
-                .as_ref()
+                .selected_player()
                 .filter(|p| p.alive)
                 .map(|p| (p.position, p.eye[1])),
             Who::Mob(id) => w
@@ -1182,8 +1240,8 @@ impl Goal for LookAtPlayer {
         self.look_at = None;
         let range = f64::from(self.range);
         if !self.mobs {
-            // level.getNearestPlayer(forNonCombat().range(lookDistance)).
-            if m.can_see_player(cx.w, range) {
+            // `EntitySelector.notRiding(mob)`: never the player riding it.
+            if !super::riders::player_rides(m, cx.w) && m.can_see_player(cx.w, range) {
                 self.look_at = Some(Who::Player);
             }
             return self.look_at.is_some();
@@ -1195,7 +1253,7 @@ impl Goal for LookAtPlayer {
         let candidates: Vec<(u32, Vec3)> =
             cx.w.others_near(area)
                 .filter(|s| s.id != id && s.alive && s.bounds.intersects(area))
-                .filter(|s| only.is_none_or(|o| s.species == o))
+                .filter(|s| only.is_empty() || only.contains(&s.species))
                 .map(|s| (s.id, s.position))
                 .collect();
         let mut best: Option<(u32, f64)> = None;
@@ -1345,7 +1403,7 @@ impl Goal for MeleeAttack {
             return false;
         }
         let path = m.create_path_to_entity(cx.w, [t.position.x, t.position.y, t.position.z], 0);
-        let ok = path.is_some() || m.within_melee_range(&t);
+        let ok = path.is_some() || m.within_melee_range(cx.w, &t);
         m.ai.pending_path = path;
         ok
     }
@@ -1359,7 +1417,17 @@ impl Goal for MeleeAttack {
         if !self.follow_unseen {
             return !m.ai.nav.is_done();
         }
-        !(t.is_player && t.creative)
+        // `MeleeAttackGoal.canContinueToUse`'s follow branch re-checks
+        // `isWithinHome(target.blockPosition())` and refuses a spectator or
+        // creative player.
+        let target_block = [
+            t.position.x.floor() as i32,
+            t.position.y.floor() as i32,
+            t.position.z.floor() as i32,
+        ];
+        m.ai.home
+            .is_none_or(|(center, radius)| within_home(center, radius, target_block))
+            && !(t.is_player && (t.creative || cx.w.selected_player().is_some_and(|p| p.spectator)))
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         let path = m.ai.pending_path.take();
@@ -1374,7 +1442,7 @@ impl Goal for MeleeAttack {
             && t.is_player
             && t.creative
         {
-            m.ai.target = None;
+            m.set_ai_target(cx.w, None);
         }
         m.ai.aggressive = false;
         m.nav_stop();
@@ -1424,17 +1492,17 @@ impl Goal for MeleeAttack {
                 &t,
                 cx,
             );
-        } else if self.until_attack <= 0 && m.within_melee_range(&t) && m.sees(cx.w, who) {
+        } else if self.until_attack <= 0 && m.within_melee_range(cx.w, &t) && m.sees(cx.w, who) {
             let interval = match self.baby_interval {
                 Some(baby) if m.is_baby() => baby,
                 _ => self.interval,
             };
             self.until_attack = adjusted(true, interval);
-            m.swing();
+            m.swing_for_attack(false);
             super::ai::do_hurt_target(m, who, cx);
+            // `Fox.this.playSound(FOX_BITE, 1.0F, 1.0F)`: `Entity.playSound`, skipped when silent.
             if let Some(sound) = self.bite {
-                let at = [m.position.x, m.position.y, m.position.z];
-                cx.events.push(MobEvent::Sound(sound, at, 1.0, 1.0));
+                m.sound(sound, cx.events);
             }
         }
         if self.zombie {
@@ -1501,6 +1569,13 @@ pub enum Prey {
     Species(Vec<Species>),
     /// Any mob matching a predicate on its snapshot.
     Filter(fn(&Seen) -> bool),
+    /// The player and the mobs of these species in one search, the nearest
+    /// of them all (`LivingEntity.class` with a selector naming `Player` and
+    /// some mob classes, as `GuardianAttackSelector`).
+    PlayerOrSpecies(Vec<Species>),
+    /// Any mob matching a predicate on its snapshot and the level, for a selector that reads
+    /// what the level's packs bind (an entity type tag).
+    InLevel(fn(&Seen, &MobWorld) -> bool),
 }
 /// NearestAttackableTargetGoal (+ TargetGoal's continue rules).
 #[derive(Clone, Debug)]
@@ -1519,6 +1594,11 @@ pub struct NearestTarget {
     pub gate: Option<fn(&Mob, &MobWorld) -> bool>,
     /// The vanilla class name of a subclass (`Goal::name`).
     pub label: Option<&'static str>,
+    /// `NearestAttackableTargetGoal.getTargetSearchArea` overridden: the box,
+    /// from the attacker and its follow distance, that a mob's bounding box
+    /// must touch to be a candidate (`ShulkerDefenseAttackGoal`). Players are
+    /// found without it, as `findTarget` asks `getNearestPlayer`.
+    pub area: Option<fn(&Mob, f64) -> Aabb>,
     found: Option<Who>,
     target_goal: TargetState,
 }
@@ -1549,6 +1629,7 @@ impl NearestTarget {
             beyond_sqr: None,
             gate: None,
             label: None,
+            area: None,
             found: None,
             target_goal: TargetState {
                 unseen_memory: 60,
@@ -1564,6 +1645,11 @@ impl NearestTarget {
     }
     pub fn interval(mut self, i: i32) -> Self {
         self.interval = reduced(i);
+        self
+    }
+    /// `TargetGoal.setUnseenMemoryTicks`.
+    pub fn unseen_memory(mut self, ticks: i32) -> Self {
+        self.target_goal.unseen_memory = ticks;
         self
     }
     /// Scale the follow distance (llamas hunt wolves within a quarter of it).
@@ -1587,6 +1673,11 @@ impl NearestTarget {
         self.gate = Some(f);
         self
     }
+    /// A subclass's `getTargetSearchArea`, for mob prey.
+    pub fn search_area(mut self, f: fn(&Mob, f64) -> Aabb) -> Self {
+        self.area = Some(f);
+        self
+    }
     /// A subclass's name, e.g. `NearestAttackableWitchTargetGoal`.
     pub fn named(mut self, label: &'static str) -> Self {
         self.label = Some(label);
@@ -1601,6 +1692,13 @@ fn illager_spares(attacker: Species, target: &Seen) -> bool {
     ) && target.baby
         && matches!(target.species, Species::Villager | Species::WanderingTrader)
 }
+/// `Mob.canAttackType` (`IronGolem.canAttackType`): a Ghast is never a mob's target, and a
+/// Creeper never an iron golem's. `TargetingConditions.test` asks it when a target is found
+/// and when it is kept.
+pub fn refuses_attack_type(attacker: Species, target: Species) -> bool {
+    target == Species::Ghast || (attacker == Species::IronGolem && target == Species::Creeper)
+}
+
 /// TargetGoal.canContinueToUse
 pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &mut Cx) -> bool {
     let Some(who) = m.ai.target else { return false };
@@ -1622,6 +1720,11 @@ pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &m
     {
         return false;
     }
+    // A target on the mob's own team is dropped (`mobTeam != null && targetTeam == mobTeam`).
+    let own = cx.w.teams.of(Who::Mob(m.id));
+    if own.is_some() && crate::scoreboard::teams_allied(own, cx.w.teams.of(who)) {
+        return false;
+    }
     let follow = m.attrs.follow_range * st.follow_scale;
     if m.distance_sqr(t.position) > follow * follow {
         return false;
@@ -1636,6 +1739,7 @@ pub fn target_continue(st: &mut TargetState, must_see: bool, m: &mut Mob, cx: &m
             }
         }
     }
+    m.set_ai_target(cx.w, Some(who));
     true
 }
 impl Goal for NearestTarget {
@@ -1675,21 +1779,44 @@ impl Goal for NearestTarget {
                 let pos = Vec3::new(m.position.x, m.eye_y(), m.position.z);
                 let id = m.id;
                 let attacker = m.species();
-                let candidates: Vec<(u32, Vec3)> =
-                    cx.w.nearby(pos, range, move |s| {
-                        s.id != id
-                            && !s.playing_dead
-                            && !illager_spares(attacker, s)
-                            && match prey {
-                                Prey::Species(list) => list.contains(&s.species),
-                                Prey::Filter(f) => f(s),
-                                Prey::Player => false,
+                let area = self.area.map(|f| f(m, range));
+                // `TargetingConditions.test` for combat: never an ally (`isAlliedTo`, the teams).
+                let teams = &cx.w.teams;
+                let own = teams.of(Who::Mob(id));
+                let w = cx.w;
+                let accepts = move |s: &Seen| {
+                    s.id != id
+                        && s.targetable
+                        && !s.playing_dead
+                        && !illager_spares(attacker, s)
+                        && !refuses_attack_type(attacker, s.species)
+                        && area.is_none_or(|a| s.bounds.intersects(a))
+                        && (own.is_none()
+                            || !crate::scoreboard::teams_allied(own, teams.of(Who::Mob(s.id))))
+                        && match prey {
+                            Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
+                                list.contains(&s.species)
                             }
-                    })
-                    .map(|s| (s.id, s.position))
-                    .collect();
+                            Prey::Filter(f) => f(s),
+                            Prey::InLevel(f) => f(s, w),
+                            Prey::Player => false,
+                        }
+                };
+                let mut nearest = None;
+                let candidates: Vec<(u32, Vec3)> = match prey {
+                    Prey::Species(list) | Prey::PlayerOrSpecies(list) => {
+                        cx.w.nearby_species(pos, range, list, accepts)
+                            .map(|s| (s.id, s.position))
+                            .collect()
+                    }
+                    _ => {
+                        cx.w.nearby(pos, range, accepts)
+                            .map(|s| (s.id, s.position))
+                            .collect()
+                    }
+                };
                 for (cid, cpos) in candidates {
-                    if m.distance_sqr(cpos) > range * range {
+                    if m.distance_sqr(cpos) > cx.w.reach_sqr(cid, m, range) {
                         continue;
                     }
                     if self.beyond_sqr.is_some_and(|d| m.distance_sqr(cpos) <= d) {
@@ -1699,7 +1826,19 @@ impl Goal for NearestTarget {
                         continue;
                     }
                     self.found = Some(Who::Mob(cid));
+                    nearest = Some(cpos.distance_squared(pos));
                     break;
+                }
+                // `getNearestEntity` over one list of players and mobs: the
+                // player wins only when it is nearer to the eyes than the
+                // nearest mob that passed.
+                if matches!(prey, Prey::PlayerOrSpecies(_))
+                    && let Some(p) = cx.w.selected_player().map(|p| p.position)
+                    && nearest.is_none_or(|d| p.distance_squared(pos) < d)
+                    && !self.beyond_sqr.is_some_and(|d| m.distance_sqr(p) <= d)
+                    && m.can_target_player(cx.w, range, true)
+                {
+                    self.found = Some(Who::Player);
                 }
             }
         }
@@ -1708,12 +1847,12 @@ impl Goal for NearestTarget {
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         target_continue(&mut self.target_goal, self.must_see, m, cx)
     }
-    fn start(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.target = self.found;
+    fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, self.found);
         self.target_goal.unseen = 0;
     }
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.target = None;
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, None);
     }
 }
 /// HurtByTargetGoal (optionally alerting others of the same species).
@@ -1799,6 +1938,11 @@ impl Goal for HurtByTarget {
         if m.ai.last_hurt_by_time == self.timestamp {
             return false;
         }
+        // `HurtByTargetGoal.canUse`: with universal anger on, a player's hit
+        // is left to the anger goals, never a direct retaliation.
+        if by == Who::Player && cx.w.universal_anger {
+            return false;
+        }
         if let Who::Mob(id) = by
             && cx
                 .w
@@ -1815,6 +1959,8 @@ impl Goal for HurtByTarget {
             && !(t.is_player && t.creative)
             // HurtByTargetGoal.canUse ends with canAttack(lastHurtByMob).
             && !m.spares_target(cx.w, by)
+            // TargetGoal.canAttack: Mob.isWithinHome(target.blockPosition()).
+            && m.within_home_at(t.position)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if self.bee && !super::bee::angry(m, cx.w) {
@@ -1823,7 +1969,7 @@ impl Goal for HurtByTarget {
         target_continue(&mut self.st, true, m, cx)
     }
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
-        m.ai.target = m.ai.last_hurt_by;
+        m.set_ai_target(cx.w, m.ai.last_hurt_by);
         self.timestamp = m.ai.last_hurt_by_time;
         self.st.unseen_memory = 300;
         self.st.unseen = 0;
@@ -1840,7 +1986,7 @@ impl Goal for HurtByTarget {
             // whether it is a pet at all.
             let tamable = m.is_tamable_animal();
             let owner = m.extra.tame.then_some(m.extra.owner).flatten();
-            let player = cx.w.player.as_ref().map(|p| p.uuid);
+            let player = cx.w.selected_player().map(|p| p.uuid);
             let ids: Vec<u32> =
                 cx.w.others
                     .iter()
@@ -1877,18 +2023,21 @@ impl Goal for HurtByTarget {
                 return;
             }
             for other in ids {
-                cx.events.push(MobEvent::SetTarget {
+                // A target-change hook may have switched the selected player:
+                // the alert carries the one this mob now targets.
+                cx.events.push(cx.w.route_player_event(MobEvent::SetTarget {
                     mob: other,
                     target: by,
-                });
+                    player: None,
+                }));
             }
         }
         if cub {
-            m.ai.target = None;
+            m.set_ai_target(cx.w, None);
         }
     }
-    fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
-        m.ai.target = None;
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
+        m.set_ai_target(cx.w, None);
     }
 }
 /// What an AvoidEntityGoal flees from.
@@ -1940,6 +2089,48 @@ impl AvoidEntity {
         self.seen_when = Some(f);
         self
     }
+    /// The target the goal flees from, before the random retreat position and
+    /// the path. `AvoidEntityGoal` finds it with `TargetingConditions.forCombat()`:
+    /// for the player that is `canAttack` (`LivingEntity.canAttack` refuses a
+    /// player in Peaceful), the range scaled by `getVisibilityPercent` with a
+    /// floor of 2 and line of sight required; the species arm needs the line of
+    /// sight too, because `checkLineOfSight` defaults to true. Without them an
+    /// animal fled a player behind a wall, a sneaking or invisible one from the
+    /// full range, and in Peaceful where vanilla animals ignore the player.
+    fn avoid_target(&mut self, m: &mut Mob, cx: &mut Cx) -> Option<Vec3> {
+        let max = f64::from(self.max_dist);
+        if matches!(self.what, Avoid::Player) {
+            let wanted = cx.w.selected_player().is_none_or(|p| {
+                self.player_when.is_none_or(|f| f(m, p))
+                    && (p.position.y - m.position.y).abs() <= max + 3.0
+            });
+            // `can_target_player` refuses a player in Peaceful (`spares_players`).
+            if !wanted || !m.can_target_player(cx.w, max, true) {
+                return None;
+            }
+            return cx.w.selected_player().map(|p| p.position);
+        }
+        let Avoid::Species(list) = &self.what else {
+            return None;
+        };
+        let id = m.id;
+        let y = m.position.y;
+        let seen_when = self.seen_when;
+        let mut hit = None;
+        for s in cx.w.nearby(m.position, max, move |s| {
+            s.id != id
+                && list.contains(&s.species)
+                && seen_when.is_none_or(|f| f(s))
+                && (s.position.y - y).abs() <= 3.0 + max
+        }) {
+            if m.sees(cx.w, Who::Mob(s.id)) {
+                hit = Some((s.id, s.position));
+                break;
+            }
+        }
+        self.found = hit.map(|h| h.0);
+        hit.map(|h| h.1)
+    }
 }
 impl Goal for AvoidEntity {
     goal_clone!();
@@ -1953,38 +2144,12 @@ impl Goal for AvoidEntity {
             return false;
         }
         let max = f64::from(self.max_dist);
-        let found = match &self.what {
-            Avoid::Player => {
-                cx.w.player
-                    .as_ref()
-                    .filter(|p| {
-                        p.alive
-                            && !p.creative
-                            && self.player_when.is_none_or(|f| f(m, p))
-                            && m.distance_sqr(p.position) <= max * max
-                            && (p.position.y - m.position.y).abs() <= max + 3.0
-                    })
-                    .map(|p| p.position)
-            }
-            Avoid::Species(list) => {
-                let id = m.id;
-                let y = m.position.y;
-                let seen_when = self.seen_when;
-                let hit =
-                    cx.w.nearby(m.position, max, move |s| {
-                        s.id != id
-                            && list.contains(&s.species)
-                            && seen_when.is_none_or(|f| f(s))
-                            && (s.position.y - y).abs() <= 3.0 + max
-                    })
-                    .map(|s| (s.id, s.position))
-                    .next();
-                self.found = hit.map(|h| h.0);
-                hit.map(|h| h.1)
-            }
+        let Some(from) = self.avoid_target(m, cx) else {
+            return false;
         };
-        let Some(from) = found else { return false };
-        if m.distance_sqr(from) > max * max {
+        // The player arm already applied the visibility-scaled range (floor 2);
+        // the species arm only got a box test from `nearby`.
+        if !matches!(self.what, Avoid::Player) && m.distance_sqr(from) > max * max {
             return false;
         }
         let Some(pos) = m.default_random_pos_away(cx.w, 16, 7, [from.x, from.y, from.z]) else {
@@ -2018,8 +2183,7 @@ impl Goal for AvoidEntity {
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         let from = match &self.what {
             Avoid::Player => {
-                cx.w.player
-                    .as_ref()
+                cx.w.selected_player()
                     .map(|p| p.position)
                     .unwrap_or(self.from)
             }
@@ -2070,15 +2234,19 @@ impl Goal for Tempt {
             self.calm_down -= 1;
             return false;
         }
-        let Some(p) = &cx.w.player else { return false };
-        // Attributes.TEMPT_RANGE default 10.
+        let Some(p) = cx.w.selected_player() else {
+            return false;
+        };
+        let range =
+            cx.w.player_visibility(p, m.id, p.visibility_percent(m.species()));
         p.alive
+            && !p.spectator
             && (self.wants(&p.main_hand) || self.wants(&p.off_hand))
-            && m.distance_sqr(p.position) <= 100.0
+            && m.distance_sqr(p.position) <= (10.0 * range).max(2.0).powi(2)
     }
     fn can_continue(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         if self.can_scare
-            && let Some(p) = &cx.w.player
+            && let Some(p) = cx.w.selected_player()
         {
             if m.distance_sqr(p.position) < 36.0 {
                 let moved = (p.position.x - self.p[0]).powi(2)
@@ -2100,7 +2268,7 @@ impl Goal for Tempt {
         self.can_use(m, cx)
     }
     fn start(&mut self, _: &mut Mob, cx: &mut Cx) {
-        if let Some(p) = &cx.w.player {
+        if let Some(p) = cx.w.selected_player() {
             self.p = [p.position.x, p.position.y, p.position.z];
         }
     }
@@ -2109,7 +2277,9 @@ impl Goal for Tempt {
         self.calm_down = reduced(100);
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
-        let Some(p) = cx.w.player.clone() else { return };
+        let Some(p) = cx.w.selected_player().cloned() else {
+            return;
+        };
         let (y, x) = (m.kind.max_head_y_rot + 20.0, m.max_head_x_rot());
         m.look_at_speed(p.eye, y, x);
         if m.distance_sqr(p.position) < self.stop_distance * self.stop_distance {
@@ -2124,6 +2294,11 @@ impl Goal for Tempt {
         }
     }
 }
+
+mod brain_look;
+
+pub use brain_look::BrainLookAround;
+
 fn look_angles(look: [f64; 3]) -> (f64, f64) {
     let yaw = (-look[0]).atan2(look[2]).to_degrees();
     let pitch = (-look[1]).asin().to_degrees();
@@ -2155,13 +2330,15 @@ impl Goal for Breed {
             return false;
         }
         let species = m.species();
-        // Wolf.canMate: both tame and standing.
+        // Wolf.canMate and Cat.canMate: both tame. The sitting pose sits on the
+        // partner side only, and only for a wolf (`wolf.isInSittingPose()`), so
+        // a tamed mob ordered to sit still walks off to breed.
         let tamable = matches!(species, Species::Wolf | Species::Cat);
-        if tamable && (!m.extra.tame || m.extra.sitting) {
+        if tamable && !m.extra.tame {
             return false;
         }
-        // AbstractHorse.canMate is false and Mule keeps it: mules never breed.
-        if species == Species::Mule {
+        // Mule keeps AbstractHorse.canMate; CamelHusk.canMate and canFallInLove are false.
+        if matches!(species, Species::Mule | Species::CamelHusk) {
             return false;
         }
         // TurtleBreedGoal.canUse: not while carrying an egg.
@@ -2177,9 +2354,12 @@ impl Goal for Breed {
         }
         let llama = super::llama::is_llama(species);
         let equine = matches!(species, Species::Horse | Species::Donkey) || llama;
+        // Camel.canMate asks AbstractHorse.canParent of both sides: not a
+        // vehicle or a passenger and at full health (a camel is always tame).
+        let camel = species == Species::Camel;
         // AbstractHorse.canParent: tame, an adult, not a vehicle or passenger
         // and at full health.
-        if equine
+        if (equine || camel)
             && (!m.extra.tame
                 || m.is_baby()
                 || m.rider.is_some()
@@ -2202,17 +2382,20 @@ impl Goal for Breed {
                     // Wolf.canMate: a sitting wolf is no partner.
                     && !(species == Species::Wolf && s.sitting)
                     // AbstractHorse.canParent of the partner.
-                    && (!equine || s.tame && !s.ridden && s.health >= s.stats[0] as f32)
+                    && (!(equine || camel) || s.tame && !s.ridden && s.health >= s.stats[0] as f32)
                     && (!sniffer || super::sniffer::can_mate_state(s.variant))
+                    // BreedGoal.getFreePartner: `!potentialPartner.isPanicking()`.
+                    && !s.panicking
             })
-            .map(|s| s.id)
-            .next();
+            .find(|s| m.distance_sqr(s.position) <= 64.0)
+            .map(|s| s.id);
         self.partner.is_some()
     }
     fn can_continue(&mut self, _: &mut Mob, cx: &mut Cx) -> bool {
         self.partner
             .and_then(|p| cx.w.seen(p))
-            .is_some_and(|s| s.alive && s.in_love)
+            // BreedGoal.canContinueToUse: `!this.partner.isPanicking()`.
+            .is_some_and(|s| s.alive && s.in_love && !s.panicking)
             && self.love_time < 60
     }
     fn stop(&mut self, _: &mut Mob, _: &mut Cx) {
@@ -2233,17 +2416,14 @@ impl Goal for Breed {
         );
         self.love_time += 1;
         if self.love_time >= reduced(60) && m.distance_sqr(p.position) < 9.0 {
-            // Llama.getBreedOffspring and finalizeSpawnChildFromBreeding's
-            // experience, from the parent's random.
-            let llama = super::llama::is_llama(m.species()).then(|| {
-                let o = super::llama::breed_offspring(m, &p);
-                let xp = 1 + m.random.next_int_bound(7).unwrap_or(0);
-                cx.events.push(MobEvent::Experience {
-                    at: [m.position.x, m.position.y, m.position.z],
-                    amount: xp as u32,
-                });
-                Box::new(o)
-            });
+            let equine = super::equine::breed_offspring(m, &p).map(Box::new);
+            let parent_variant =
+                super::draws_parent_variant(m.species()).then(|| m.random.next_boolean());
+            let (wolf_voice, experience) = super::breeding::voice_and_experience(
+                m,
+                cx.w,
+                equine.is_some() || parent_variant.is_some(),
+            );
             m.extra.in_love = 0;
             m.extra.age = 6000;
             // TurtleBreedGoal.breed: the mother carries an egg, not a baby.
@@ -2257,7 +2437,10 @@ impl Goal for Breed {
             cx.events.push(MobEvent::Breed {
                 parent: m.id,
                 partner: p.id,
-                llama,
+                equine,
+                parent_variant,
+                wolf_voice,
+                experience,
             });
         }
     }
@@ -2386,13 +2569,10 @@ impl Goal for FollowMob {
         let area = m
             .bounds()
             .inflate(Vec3::new(self.area, self.area, self.area));
-        let found = cx
-            .w
-            .others_near(area)
-            .find(|s| {
-                s.species != species && s.bounds.intersects(area) && !s.has_effect("invisibility")
-            })
-            .map(|s| s.id);
+        let found =
+            cx.w.others_near(area)
+                .find(|s| s.species != species && s.bounds.intersects(area) && !s.invisible)
+                .map(|s| s.id);
         self.following = found;
         found.is_some()
     }
@@ -2464,7 +2644,7 @@ impl Goal for RestrictSun {
         0
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        cx.w.daylight && m.extra.head.is_none()
+        cx.w.daylight && m.extra.head_id().is_none()
     }
     fn start(&mut self, m: &mut Mob, _: &mut Cx) {
         m.ai.nav.avoid_sun = true;
@@ -2517,7 +2697,11 @@ impl Goal for FleeSun {
         MOVE
     }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
-        if m.ai.target.is_some() || !cx.w.daylight || m.fire_ticks <= 0 || m.extra.head.is_some() {
+        if m.ai.target.is_some()
+            || !cx.w.daylight
+            || m.fire_ticks <= 0
+            || m.extra.head_id().is_some()
+        {
             return false;
         }
         let (bx, by, bz) = (
@@ -2599,16 +2783,18 @@ impl Goal for EatBlock {
             // MOB_GRIEFING (`ifeq 89`, `ifeq 182` in the bytecode); `Mob.ate`
             // runs either way, so a sheep still sheds its wool and ages up.
             if cx.w.has_tag("minecraft:edible_for_sheep", &here) {
-                if cx.w.mob_griefing {
+                if cx.w.can_grief(m.id) {
                     cx.events.push(MobEvent::BreakBlock {
                         pos: [x, y, z],
+                        by: None,
                         drop: false,
+                        breaker: None,
                     });
                 }
-                super::ai::ate(m);
+                super::ai::ate(m, cx.events);
             } else if cx.w.block_name(x, y - 1, z) == "minecraft:grass_block" {
                 // The particles and the dirt `setBlock` are the same gate.
-                if cx.w.mob_griefing {
+                if cx.w.can_grief(m.id) {
                     cx.events.push(MobEvent::SetBlockName {
                         mob: Some(m.id),
                         pos: [x, y - 1, z],
@@ -2617,7 +2803,7 @@ impl Goal for EatBlock {
                         flags: horizon_world::level::flags::UPDATE_CLIENTS,
                     });
                 }
-                super::ai::ate(m);
+                super::ai::ate(m, cx.events);
             }
         }
     }
@@ -2627,24 +2813,38 @@ impl Goal for EatBlock {
 #[derive(Clone, Debug, Default)]
 pub struct BreathAir;
 impl BreathAir {
+    /// `BreathAirGoal.findAirPosition`: `BlockPos.neighborColumn` walks the
+    /// center, north, east, south and west columns, each bottom to top.
+    fn air_position(
+        [x, y, z]: [i32; 3],
+        mut gives_air: impl FnMut([i32; 3]) -> bool,
+    ) -> Option<[i32; 3]> {
+        for (dx, dz) in [(0, 0), (0, -1), (1, 0), (0, 1), (-1, 0)] {
+            for yy in y..=y + 8 {
+                let pos = [x + dx, yy, z + dz];
+                if gives_air(pos) {
+                    return Some(pos);
+                }
+            }
+        }
+        None
+    }
     fn find_air(m: &mut Mob, cx: &mut Cx) {
         let (x, y, z) = (
             m.position.x.floor() as i32,
             m.position.y.floor() as i32,
             m.position.z.floor() as i32,
         );
-        let mut dest = None;
-        for yy in y..=y + 8 {
-            let s = cx.w.world.block(x, yy, z);
+        let d = Self::air_position([x, y, z], |[x, y, z]| {
+            let s = cx.w.world.block(x, y, z);
             let f = cx.w.facts.get(s);
-            if (f.fluid == crate::blocks::Fluid::None || &*f.name == "minecraft:bubble_column")
-                && cx.w.data.state(s).flags & super::data::LAND != 0
-            {
-                dest = Some([x, yy, z]);
-                break;
-            }
-        }
-        let d = dest.unwrap_or([x, (m.position.y + 8.0).floor() as i32, z]);
+            (f.fluid == crate::blocks::Fluid::None || &*f.name == "minecraft:bubble_column")
+                && cx
+                    .w
+                    .data
+                    .pathfindable(s, super::data::PathComputationType::Land)
+        })
+        .unwrap_or([x, (m.position.y + 8.0).floor() as i32, z]);
         m.nav_move_to(
             cx.w,
             [f64::from(d[0]), f64::from(d[1] + 1), f64::from(d[2])],
@@ -2676,7 +2876,7 @@ impl Goal for BreathAir {
         );
         m.move_relative(0.02, input);
         let mut ev = Vec::new();
-        m.do_move(cx.w, &mut ev);
+        m.do_move(cx.w, cx.level, &mut ev, &mut Default::default()); // the fresh gate, armed by `do_move`
         cx.events.extend(ev);
     }
 }
@@ -2718,6 +2918,14 @@ impl Goal for TryFindWater {
     fn start(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.nav_move_to(cx.w, self.wanted, 1.0);
     }
+}
+/// The block a mob stands in (`blockPosition`).
+fn block_of(m: &Mob) -> [i32; 3] {
+    [
+        m.position.x.floor() as i32,
+        m.position.y.floor() as i32,
+        m.position.z.floor() as i32,
+    ]
 }
 /// `MoveToBlockGoal`'s shared state: search, walk to and stay at a block.
 #[derive(Clone, Debug, Default)]
@@ -2763,11 +2971,16 @@ impl MoveToBlock {
         w: &MobWorld,
         valid: impl Fn(&MobWorld, [i32; 3]) -> bool,
     ) -> bool {
-        let base = [
-            m.position.x.floor() as i32,
-            m.position.y.floor() as i32,
-            m.position.z.floor() as i32,
-        ];
+        match self.walk(block_of(m), |p| valid(w, p)) {
+            Some(p) => {
+                self.block = p;
+                true
+            }
+            None => false,
+        }
+    }
+    /// `findNearestBlock`'s walk out from `base`: the first cell `valid` takes.
+    fn walk(&self, base: [i32; 3], mut valid: impl FnMut([i32; 3]) -> bool) -> Option<[i32; 3]> {
         let next = |v: i32| if v > 0 { -v } else { 1 - v };
         let mut y = self.vertical_start;
         while y <= self.vertical_range {
@@ -2777,9 +2990,8 @@ impl MoveToBlock {
                     let mut z = if x < r && x > -r { r } else { 0 };
                     while z <= r {
                         let p = [base[0] + x, base[1] + y - 1, base[2] + z];
-                        if valid(w, p) {
-                            self.block = p;
-                            return true;
+                        if valid(p) {
+                            return Some(p);
                         }
                         z = next(z);
                     }
@@ -2788,7 +3000,46 @@ impl MoveToBlock {
             }
             y = next(y);
         }
-        false
+        None
+    }
+    /// The cells [`Self::walk`] can reach from `base`, as a box (inclusive), or
+    /// `None` when it walks none.
+    fn walk_bounds(&self, base: [i32; 3]) -> Option<([i32; 3], [i32; 3])> {
+        if self.range <= 0 || self.vertical_start > self.vertical_range {
+            return None;
+        }
+        // The heights go out from `vertical_start` both ways, past neither it
+        // nor `vertical_range` by more than one, a block below.
+        let reach = self.range - 1;
+        let height = self
+            .vertical_start
+            .saturating_abs()
+            .max(self.vertical_range.saturating_abs())
+            .saturating_add(1);
+        Some((
+            [
+                base[0].saturating_sub(reach),
+                base[1].saturating_sub(height).saturating_sub(1),
+                base[2].saturating_sub(reach),
+            ],
+            [
+                base[0].saturating_add(reach),
+                base[1].saturating_add(height),
+                base[2].saturating_add(reach),
+            ],
+        ))
+    }
+    /// Whether [`Self::find_nearest`] may find a block whose state `matches`
+    /// (its `valid` needs one): false when no section of the cells it walks
+    /// holds such a state in its palette, so the walk would find nothing.
+    pub fn may_find(
+        &self,
+        m: &Mob,
+        w: &MobWorld,
+        matches: impl FnMut(horizon_world::registry::BlockStateId) -> bool,
+    ) -> bool {
+        self.walk_bounds(block_of(m))
+            .is_some_and(|(lo, hi)| w.world.may_hold(lo, hi, matches))
     }
     pub fn can_continue(&self, w: &MobWorld, valid: impl Fn(&MobWorld, [i32; 3]) -> bool) -> bool {
         self.try_ticks >= -self.max_stay && self.try_ticks <= 1200 && valid(w, self.block)
@@ -2836,23 +3087,214 @@ impl MoveToBlock {
 }
 
 #[cfg(test)]
+mod breeding_variant_tests {
+    use super::*;
+    use crate::mobs::{BreedExperience, world::with_test_world};
+    use horizon_core::{geometry::Vec3, random::RandomSource};
+    use std::sync::Arc;
+
+    #[test]
+    #[ignore = "daily"]
+    fn chicken_breeding_coin_precedes_same_tick_egg_with_or_without_listener() {
+        #[derive(Debug, Clone)]
+        struct SeedAtBreed(Breed);
+        impl Goal for SeedAtBreed {
+            goal_clone!();
+            fn flags(&self) -> u8 {
+                MOVE | LOOK
+            }
+            fn can_use(&mut self, _: &mut Mob, _: &mut Cx) -> bool {
+                true
+            }
+            fn can_continue(&mut self, _: &mut Mob, _: &mut Cx) -> bool {
+                true
+            }
+            fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
+                m.random = horizon_core::random::EntityRandom::own(
+                    horizon_core::random::LegacyRandom::new(1),
+                );
+                self.0.tick(m, cx);
+            }
+        }
+        assert!(with_test_world(&[], |world, types| {
+            let kind = Arc::new(types.types["minecraft:chicken"].clone());
+            let mut mate = Mob::new(2, kind.clone(), Vec3::new(1.0, 64.0, 0.0), 0.0);
+            mate.extra.in_love = 600;
+            let partner = [mate.seen(None, &crate::items::Items::empty())];
+            for asks_baby_spawn in [false, true] {
+                let w = MobWorld {
+                    goal_host: None,
+                    asks_baby_spawn,
+                    mob_drops: false,
+                    others: &partner,
+                    ..world.clone()
+                };
+                let mut parent = Mob::new(1, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0);
+                parent.persistent = true;
+                parent.extra.in_love = 600;
+                parent.extra.egg_time = 1;
+                parent.ai.targets.clear();
+                parent.ai.goals = GoalSelector {
+                    goals: vec![Wrapped {
+                        priority: 2,
+                        running: true,
+                        goal: Box::new(SeedAtBreed(Breed {
+                            speed: 1.0,
+                            partner: Some(2),
+                            love_time: reduced(60) - 1,
+                        })),
+                    }],
+                    locked: [Some(0), Some(0), None, None],
+                    disabled: 0,
+                };
+                let mut events = Vec::new();
+                parent.tick(
+                    &w,
+                    &mut crate::health::TestLevel::new(1).level(),
+                    &mut events,
+                );
+                assert!(events.iter().any(|event| matches!(
+                    event,
+                    MobEvent::Breed {
+                        parent_variant: Some(true),
+                        ..
+                    }
+                )));
+                assert_eq!(parent.extra.egg_time, 8313);
+                assert_eq!(parent.extra.age, 5999);
+            }
+        }));
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn variant_and_experience_are_drawn_in_order_before_later_goal_work() {
+        assert!(with_test_world(&[], |world, types| {
+            for id in [
+                "minecraft:pig",
+                "minecraft:cow",
+                "minecraft:chicken",
+                "minecraft:fox",
+                "minecraft:cat",
+                "minecraft:wolf",
+            ] {
+                let kind = Arc::new(types.types[id].clone());
+                let partner = [Mob::new(2, kind.clone(), Vec3::new(1.0, 64.0, 0.0), 0.0)
+                    .seen(None, &crate::items::Items::empty())];
+                for (ask_mods, mob_drops) in
+                    [(false, true), (false, false), (true, true), (true, false)]
+                {
+                    let world = MobWorld {
+                        goal_host: None,
+                        asks_baby_spawn: ask_mods,
+                        mob_drops,
+                        others: &partner,
+                        ..world.clone()
+                    };
+                    let mut parent = Mob::new(1, kind.clone(), Vec3::new(0.0, 64.0, 0.0), 0.0);
+                    parent.random = horizon_core::random::EntityRandom::own(
+                        horizon_core::random::LegacyRandom::new(0),
+                    );
+                    let mut goal = Breed {
+                        speed: 1.0,
+                        partner: Some(2),
+                        love_time: reduced(60) - 1,
+                    };
+                    let mut events = Vec::new();
+                    let mut test_level = crate::health::TestLevel::new(1);
+                    let level = &mut test_level.level();
+                    let mut cx = Cx {
+                        w: &world,
+                        level,
+                        events: &mut events,
+                    };
+                    goal.tick(&mut parent, &mut cx);
+                    let (choice, experience) = events
+                        .iter()
+                        .find_map(|event| match event {
+                            MobEvent::Breed {
+                                parent_variant,
+                                experience,
+                                ..
+                            } => Some((*parent_variant, *experience)),
+                            _ => None,
+                        })
+                        .expect("the animals breed");
+                    assert_eq!(choice, Some(true), "{id}");
+                    assert_eq!(
+                        experience,
+                        if ask_mods || id == "minecraft:fox" {
+                            BreedExperience::Deferred
+                        } else {
+                            // Computed with an independent implementation of the documented
+                            // java.util.Random algorithm, not from the game's output.
+                            // Seed 0: coat is draw 1, wolf voice draw 2,
+                            // XP draw 3 (bits31 = 516548029, remainder 4).
+                            BreedExperience::Drawn(mob_drops.then_some(if id == "minecraft:wolf" {
+                                5
+                            } else {
+                                3
+                            }))
+                        },
+                        "{id}"
+                    );
+                    assert_eq!(
+                        parent.random.state(),
+                        if !ask_mods && id == "minecraft:wolf" && mob_drops {
+                            67_704_983_304_270 // Java LCG seed 0, draw 3.
+                        } else if !ask_mods
+                            && (id == "minecraft:wolf" || (mob_drops && id != "minecraft:fox"))
+                        {
+                            234_029_835_660_143
+                        } else {
+                            205_749_139_540_596
+                        },
+                        "{id}"
+                    );
+                    if !ask_mods && mob_drops && id != "minecraft:fox" {
+                        assert_eq!(
+                            parent.random.next_int(),
+                            if id == "minecraft:wolf" {
+                                -1_690_734_402 // Java LCG seed 0, signed upper 32 bits of draw 4.
+                            } else {
+                                1_033_096_058
+                            },
+                            "{id}: same-tick later draw"
+                        );
+                    }
+                }
+            }
+        }));
+    }
+}
+
+#[cfg(test)]
 mod eat_block_tests {
     use super::*;
     use crate::mobs::world::with_built_test_world_rules;
 
     /// A sheep on a wide grass shelf, ticked long enough for its `EatBlockGoal`
     /// (1 in 1000 a tick) to fire several times: every event it pushed, with
-    /// the `mob_griefing` game rule at `griefing`. `tufts` puts short grass at
-    /// the sheep's own feet, so the goal takes the `destroyBlock` half; without
-    /// it the sheep stands on the grass and takes the grass-to-dirt half.
+    /// the `mob_griefing` game rule at `griefing` and `mob_drops` on. `tufts`
+    /// puts short grass at the sheep's own feet, so the goal takes the
+    /// `destroyBlock` half; without it the sheep stands on the grass and takes
+    /// the grass-to-dirt half.
     fn sheep_events(griefing: bool, tufts: bool) -> Option<Vec<MobEvent>> {
+        sheep_events_hooked(griefing, tufts, None)
+    }
+
+    fn sheep_events_hooked(
+        griefing: bool,
+        tufts: bool,
+        hooks: Option<&dyn crate::mobs::MobHooks>,
+    ) -> Option<Vec<MobEvent>> {
         let mut out = None;
         let build = |world: &mut crate::world::World,
                      registry: &horizon_world::registry::BlockRegistry| {
             let grass = registry.default_state("minecraft:grass_block").unwrap();
             let tuft = registry.default_state("minecraft:short_grass").unwrap();
-            for cx in -1..1 {
-                for cz in -1..1 {
+            for cx in -3..3 {
+                for cz in -3..3 {
                     world
                         .chunks
                         .insert((cx, cz), Arc::new(crate::chunk::Chunk::empty(cx, cz)));
@@ -2867,13 +3309,17 @@ mod eat_block_tests {
                 }
             }
         };
-        with_built_test_world_rules(&[], griefing, build, |w, types| {
+        with_built_test_world_rules(&[], griefing, true, build, |w, types| {
+            let mut hooked = w.clone();
+            hooked.mob_hooks = hooks;
+            let w = &hooked;
             let kind = Arc::new(types.types["minecraft:sheep"].clone());
             let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
-            let mut random = LegacyRandom::new(0);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let level = &mut test_level.level();
             let mut events = Vec::new();
             for _ in 0..6000 {
-                crate::mobs::ai::tick(&mut m, w, &mut random, &mut events);
+                crate::mobs::ai::tick(&mut m, w, level, &mut events);
             }
             out = Some(events);
         });
@@ -2885,6 +3331,7 @@ mod eat_block_tests {
     /// goal still runs (`EntityEvent` 10) and still shears the coat, and the
     /// grass stays.
     #[test]
+    #[ignore = "daily"]
     fn the_eat_goal_turns_grass_to_dirt_only_with_mob_griefing() {
         let Some(on) = sheep_events(true, false) else {
             return;
@@ -2909,11 +3356,46 @@ mod eat_block_tests {
         assert!(ate(&off) > 0, "the goal still runs with the rule off");
     }
 
+    /// Grants griefing to mob 1 only: what a mod's `entity_mob_griefing` does.
+    struct GriefFor1;
+    impl crate::mobs::MobHooks for GriefFor1 {
+        fn enderman_anger_suppressed(&self, _: u32, _: &crate::mobs::PlayerView) -> bool {
+            false
+        }
+        fn can_grief(&self, mob: u32, rule: bool) -> bool {
+            rule || mob == 1
+        }
+        fn grief_hooked(&self) -> bool {
+            true
+        }
+        fn living_visibility(&self, _: &crate::mobs::PlayerView, _: u32, visibility: f64) -> f64 {
+            visibility
+        }
+    }
+
+    /// NeoForge's `canEntityGrief`: with the rule off, a mod's yes for this
+    /// sheep lets it eat the grass (and only through `MobWorld::can_grief`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_grief_answer_overrides_the_rule_for_its_mob() {
+        let Some(off) = sheep_events_hooked(false, false, Some(&GriefFor1)) else {
+            return;
+        };
+        let dirt = off
+            .iter()
+            .filter(
+                |e| matches!(e, MobEvent::SetBlockName { name, .. } if *name == "minecraft:dirt"),
+            )
+            .count();
+        assert!(dirt > 0, "the hook's yes eats the grass with the rule off");
+    }
+
     /// The edible half of the same gate (`ifeq 89` skips
     /// `Level.destroyBlock(pos, false)`): short grass at the sheep's feet
     /// disappears with the rule on and stays with it off, while the goal eats
     /// either way.
     #[test]
+    #[ignore = "daily"]
     fn the_eat_goal_breaks_short_grass_only_with_mob_griefing() {
         let Some(on) = sheep_events(true, true) else {
             return;
@@ -2966,5 +3448,1016 @@ mod built_by_player_tests {
         let mut zombie = mob(Species::Zombie);
         zombie.extra.player_created = true;
         assert!(!zombie.built_by_player());
+    }
+
+    #[test]
+    fn pets_and_horses_are_tamable_but_an_allay_is_not() {
+        for s in [
+            Species::Wolf,
+            Species::Parrot,
+            Species::Horse,
+            Species::Camel,
+        ] {
+            assert!(mob(s).is_tamable(), "{s:?}");
+        }
+        for s in [Species::Allay, Species::Fox, Species::Zombie] {
+            assert!(!mob(s).is_tamable(), "{s:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod remove_all_tests {
+    use super::*;
+    use crate::mobs::world::with_built_test_world_rules;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// A goal that always wants to walk and leaves a mark while it runs, so
+    /// `removeAllGoals` has one running to stop.
+    #[derive(Clone, Debug)]
+    struct Walk;
+    impl Goal for Walk {
+        goal_clone!();
+        fn flags(&self) -> u8 {
+            MOVE
+        }
+        fn can_use(&mut self, _: &mut Mob, _: &mut Cx) -> bool {
+            true
+        }
+        fn start(&mut self, m: &mut Mob, _: &mut Cx) {
+            m.ai.panicking = true;
+        }
+        fn stop(&mut self, m: &mut Mob, _: &mut Cx) {
+            m.ai.panicking = false;
+        }
+        fn name(&self) -> &'static str {
+            "Walk"
+        }
+    }
+
+    /// `removeAllGoals` stops a running goal before it goes, frees the flag
+    /// lock it held, and moves the locks behind the removed one, so the next
+    /// tick still finds the survivor that kept its place.
+    #[test]
+    #[ignore = "daily"]
+    fn remove_all_stops_the_running_goal_and_moves_the_locks() {
+        let ran = with_built_test_world_rules(
+            &[],
+            true,
+            true,
+            |_, _| {},
+            |w, types| {
+                let kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                // `Mob::new` registered the species' own goals; only the ones
+                // this test adds matter here.
+                let mut goals = {
+                    let mut goals = std::mem::take(&mut m.ai.goals);
+                    goals.clear();
+                    goals
+                };
+                goals.add(0, Float);
+                goals.add(1, Walk);
+                let mut test_level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                {
+                    let mut cx = Cx {
+                        w,
+                        level: &mut test_level.level(),
+                        events: &mut events,
+                    };
+                    goals.tick(&mut m, &mut cx);
+                    // The Walk runs; Float needs water the empty world has none of.
+                    assert_eq!(
+                        goals.entries().collect::<Vec<_>>(),
+                        vec![(0, "Float", false), (1, "Walk", true)]
+                    );
+                    assert!(m.ai.panicking);
+                    // The Walk before it goes: its lock index moves with the list.
+                    let removed = goals.remove_all(|g| g.name() == "Float", &mut m, &mut cx);
+                    assert_eq!(removed, 1);
+                    // A stale lock would point past the list's end here.
+                    goals.tick(&mut m, &mut cx);
+                    assert_eq!(goals.entries().collect::<Vec<_>>(), vec![(1, "Walk", true)]);
+                    // The running Walk's own removal stops it.
+                    let removed = goals.remove_all(|g| g.name() == "Walk", &mut m, &mut cx);
+                    assert_eq!(removed, 1);
+                }
+                assert!(!m.ai.panicking);
+                assert_eq!(goals.entries().count(), 0);
+                m.ai.goals = goals;
+            },
+        );
+        assert!(ran, "the test world's resources are missing");
+    }
+}
+#[cfg(test)]
+mod avoid_entity_targeting_tests {
+    use super::*;
+    use crate::mobs::world::test_player;
+    use crate::mobs::world::{with_built_test_world, with_test_world};
+    use std::sync::Arc;
+
+    /// `(the player is inside the plain distance range, the goal picks them)`.
+    /// The wall stands at z 5..6, between the rabbit at z 0.5 and the player at
+    /// z 10.5, so sight is the only thing that changes between the two.
+    fn target(difficulty: u8, wall: bool) -> Option<(bool, bool)> {
+        let build = move |world: &mut crate::world::World,
+                          registry: &horizon_world::registry::BlockRegistry| {
+            for cx in -1..1 {
+                for cz in -1..1 {
+                    world.chunks.insert(
+                        (cx, cz),
+                        std::sync::Arc::new(crate::chunk::Chunk::empty(cx, cz)),
+                    );
+                }
+            }
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            for x in -4..5 {
+                for z in -4..15 {
+                    world.set(x, 64, z, stone).unwrap();
+                }
+            }
+            if wall {
+                for x in -4..5 {
+                    for y in 65..68 {
+                        for z in 5..7 {
+                            world.set(x, y, z, stone).unwrap();
+                        }
+                    }
+                }
+            }
+        };
+        let mut out = None;
+        let ran = with_built_test_world(&[], build, |w, types| {
+            let mut world = w.clone();
+            world.difficulty = super::super::spawning::LocalDifficulty::new(difficulty, 0, 0, 0.0);
+            let player = test_player(Vec3::new(0.5, 65.0, 10.5));
+            world.player = Some(player.clone());
+            let mut m = Mob::new(
+                1,
+                Arc::new(types.types["minecraft:rabbit"].clone()),
+                Vec3::new(0.5, 65.0, 0.5),
+                0.0,
+            );
+            let mut goal = AvoidEntity::new(Avoid::Player, 20.0, 1.0, 1.0);
+            let mut test_level = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w: &world,
+                level: &mut test_level.level(),
+                events: &mut events,
+            };
+            let in_range = m.distance_sqr(player.position) <= 20.0 * 20.0;
+            out = Some((in_range, goal.avoid_target(&mut m, &mut cx).is_some()));
+        });
+        ran.then_some(out).flatten()
+    }
+
+    /// `Sensing.hasLineOfSight`: the player is ten blocks away, well inside the
+    /// 20 block range, but the wall is between them, so the goal must not pick
+    /// them (it did before: only the distance was checked).
+    #[test]
+    #[ignore = "daily"]
+    fn a_rabbit_does_not_flee_a_player_behind_a_wall() {
+        if let Some((in_range, picked)) = target(2, true) {
+            assert!(in_range, "the player is inside the plain distance range");
+            assert!(!picked, "the rabbit picked a player it cannot see");
+        }
+    }
+
+    /// `LivingEntity.canAttack`: in Peaceful no player is a target at all, so
+    /// the goal does not pick them even in plain sight.
+    #[test]
+    #[ignore = "daily"]
+    fn a_rabbit_does_not_flee_in_peaceful() {
+        if let Some((in_range, picked)) = target(0, false) {
+            assert!(in_range, "the player is inside the plain distance range");
+            assert!(!picked, "the rabbit picked a player in Peaceful");
+        }
+    }
+
+    /// The control: the same world on normal difficulty with nothing in the way
+    /// still picks the player.
+    #[test]
+    #[ignore = "daily"]
+    fn a_rabbit_flees_a_player_it_can_see() {
+        if let Some((in_range, picked)) = target(2, false) {
+            assert!(in_range, "the player is inside the plain distance range");
+            assert!(picked, "the rabbit ignored a player in the open");
+        }
+    }
+
+    /// Upstream's visibility regression, also through the selected-guest path.
+    #[test]
+    #[ignore = "daily"]
+    fn an_invisible_player_tempts_only_within_two_blocks() {
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:cow"].clone());
+            for guest in [false, true] {
+                for (invisible, x) in [(false, 5.5), (true, 5.5), (true, 1.5)] {
+                    let mut world = w.clone();
+                    let mut p = test_player(Vec3::new(x, 64.0, 0.5));
+                    p.main_hand = Some("minecraft:wheat".into());
+                    p.invisible = invisible;
+                    let selection = super::super::player_selection::PlayerSelection::new(
+                        vec![super::super::player_selection::TickPlayer {
+                            entity_id: 42,
+                            connection: Some(7),
+                            view: p.clone(),
+                        }],
+                        Some(42),
+                    )
+                    .unwrap();
+                    world.player = Some(if guest {
+                        test_player(Vec3::new(100.0, 64.0, 0.5))
+                    } else {
+                        p
+                    });
+                    world.player_selection = guest.then_some(&selection);
+                    let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                    m.ai.goals.add(
+                        3,
+                        Tempt::new(1.25, Arc::from(vec!["minecraft:wheat".to_string()]), false),
+                    );
+                    let mut level = crate::health::TestLevel::new(0);
+                    let mut events = Vec::new();
+                    let mut cx = Cx {
+                        w: &world,
+                        level: &mut level.level(),
+                        events: &mut events,
+                    };
+                    let mut goals = std::mem::take(&mut m.ai.goals);
+                    goals.tick(&mut m, &mut cx);
+                    outcomes.push(goals.is_running("Tempt"));
+                }
+            }
+        }) {
+            return;
+        }
+        assert_eq!(outcomes, vec![true, false, true, true, false, true]);
+    }
+
+    /// `TemptGoal` finds its player with `TargetingConditions.forNonCombat()`,
+    /// which never picks a spectator: a spectator holding wheat does not tempt
+    /// an animal.
+    #[test]
+    #[ignore = "daily"]
+    fn a_spectator_does_not_tempt_an_animal() {
+        let mut outcomes = Vec::new();
+        if !with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:cow"].clone());
+            for spectator in [false, true] {
+                let mut world = w.clone();
+                let mut p = test_player(Vec3::new(2.5, 64.0, 0.5));
+                p.main_hand = Some("minecraft:wheat".into());
+                p.spectator = spectator;
+                world.player = Some(p);
+                let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                m.ai.goals.add(
+                    3,
+                    Tempt::new(1.25, Arc::from(vec!["minecraft:wheat".to_string()]), false),
+                );
+                let mut lr = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                goals.tick(&mut m, &mut cx);
+                outcomes.push(goals.is_running("Tempt"));
+                m.ai.goals = goals;
+            }
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            vec![true, false],
+            "a survival player tempts; a spectator does not"
+        );
+    }
+
+    /// `LookAtPlayerGoal`'s player targeting runs over `EntitySelector.notRiding(mob)`:
+    /// a pig does not look at the player riding it, while the same player standing
+    /// a block off is its look target.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mob_does_not_look_at_the_player_riding_it() {
+        let mut out = Vec::new();
+        let ran = with_test_world(&[], |w, types| {
+            for riding in [false, true] {
+                let mut m = Mob::new(
+                    1,
+                    Arc::new(types.types["minecraft:pig"].clone()),
+                    Vec3::new(0.5, 64.0, 0.5),
+                    0.0,
+                );
+                let mut player = test_player(Vec3::new(0.5, 64.0, 1.5));
+                player.passenger = riding;
+                player.riding_vehicle = riding.then_some(m.id);
+                let world = crate::mobs::MobWorld {
+                    player: Some(player),
+                    ..w.clone()
+                };
+                m.ai.goals.add(1, LookAtPlayer::new(6.0).probability(1.0));
+                let mut level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                goals.tick(&mut m, &mut cx);
+                out.push(goals.is_running("LookAtPlayer"));
+                m.ai.goals = goals;
+            }
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(
+            out,
+            vec![true, false],
+            "a player beside the pig is looked at; the one riding it is not"
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "panic_tests.rs"]
+mod panic_tests;
+
+#[cfg(test)]
+mod peaceful_targets_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_test_world};
+
+    /// `LivingEntity.canAttack` / `TargetingConditions.test`: in Peaceful a
+    /// hurt wolf neither takes its attacker (a player) as target nor picks one
+    /// by sight, while at Normal it does.
+    #[test]
+    #[ignore = "daily"]
+    fn peaceful_mobs_never_target_the_player() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let mut w = w.clone();
+                w.player = Some(test_player(Vec3::new(2.5, 64.0, 0.5)));
+                let kind = Arc::new(types.types["minecraft:wolf"].clone());
+                let mut wolf = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                wolf.ai.last_hurt_by = Some(Who::Player);
+                wolf.ai.last_hurt_by_time = 5;
+                let mut test_level = crate::health::TestLevel::new(0);
+                let level = &mut test_level.level();
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &w,
+                    level,
+                    events: &mut events,
+                };
+                assert!(
+                    HurtByTarget::default().can_use(&mut wolf, &mut cx),
+                    "normal"
+                );
+                assert!(wolf.can_target_player(&w, 16.0, false), "normal");
+
+                let mut peaceful = w.clone();
+                peaceful.difficulty = crate::mobs::spawning::LocalDifficulty::new(0, 18000, 0, 0.0);
+                let mut cx = Cx {
+                    w: &peaceful,
+                    level,
+                    events: &mut events,
+                };
+                assert!(
+                    !HurtByTarget::default().can_use(&mut wolf, &mut cx),
+                    "peaceful"
+                );
+                assert!(!wolf.can_target_player(&peaceful, 16.0, false), "peaceful");
+                assert!(!wolf.can_keep_target_player(&peaceful, 16.0), "peaceful");
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `Mob.canAttack` refuses a Ghast, and `HurtByTargetGoal.canUse` ends
+    /// with `canAttack(lastHurtByMob)`: a ghast's fireball is not retaliated.
+    #[test]
+    #[ignore = "daily"]
+    fn a_hurt_mob_does_not_retaliate_against_a_ghast() {
+        let mut seen = None;
+        assert!(
+            with_test_world(&[], |_, types| {
+                let mob = |id: u32, name: &str, at: Vec3| {
+                    Mob::new(id, Arc::new(types.types[name].clone()), at, 0.0)
+                };
+                let ghast = mob(2, "minecraft:ghast", Vec3::new(2.5, 64.0, 0.5));
+                let zombie = mob(3, "minecraft:zombie", Vec3::new(3.5, 64.0, 0.5));
+                seen = Some([
+                    ghast.seen(None, &crate::items::Items::empty()),
+                    zombie.seen(None, &crate::items::Items::empty()),
+                ]);
+            }),
+            "vanilla data is missing"
+        );
+        let Some(seen) = seen else { return };
+        assert!(
+            with_test_world(&seen, |w, types| {
+                let kind = Arc::new(types.types["minecraft:cow"].clone());
+                let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut lr = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                m.ai.last_hurt_by = Some(Who::Mob(2));
+                m.ai.last_hurt_by_time = 5;
+                assert!(
+                    !HurtByTarget::default().can_use(&mut m, &mut cx),
+                    "a ghast is not a valid attacker to retaliate against"
+                );
+                m.ai.last_hurt_by = Some(Who::Mob(3));
+                m.ai.last_hurt_by_time = 6;
+                assert!(
+                    HurtByTarget::default().can_use(&mut m, &mut cx),
+                    "a zombie attacker is retaliated against"
+                );
+            }),
+            "vanilla data is missing"
+        );
+    }
+}
+#[cfg(test)]
+mod move_to_block_tests {
+    use super::MoveToBlock;
+
+    /// Every cell the walk tries lies in the box `may_find` asks the
+    /// palettes about, for the ranges the goals use and odd ones; and the
+    /// walk stops at the first cell it is given.
+    #[test]
+    fn the_walk_stays_in_its_bounds() {
+        for range in [-1, 0, 1, 2, 8, 24] {
+            for vertical_range in [-2, 0, 1, 2, 3, 6] {
+                for vertical_start in [-3, -1, 0, 1, 2] {
+                    let goal = MoveToBlock {
+                        range,
+                        vertical_range,
+                        vertical_start,
+                        ..Default::default()
+                    };
+                    for base in [[0, 64, 0], [-17, -60, 31], [100, 319, -100]] {
+                        let bounds = goal.walk_bounds(base);
+                        let mut walked = 0;
+                        let found = goal.walk(base, |p| {
+                            walked += 1;
+                            let (lo, hi) = bounds.expect("a walk with no bounds");
+                            assert!((0..3).all(|a| lo[a] <= p[a] && p[a] <= hi[a]), "{p:?}");
+                            false
+                        });
+                        assert_eq!(found, None);
+                        assert_eq!(
+                            walked > 0,
+                            bounds.is_some(),
+                            "{range} {vertical_range} {vertical_start}"
+                        );
+                    }
+                }
+            }
+        }
+        let goal = MoveToBlock::new(1.0, 24, 2);
+        assert_eq!(goal.walk([5, 64, 5], |_| true), Some([5, 63, 5]));
+    }
+}
+
+#[cfg(test)]
+mod visibility_hook_tests {
+    use crate::mobs::world::{test_player, with_test_world};
+    use crate::mobs::{Mob, MobHooks, PlayerView};
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// A mod's `living_visibility`: a quarter as visible to mob 1, a
+    /// hundred times as visible to anyone else.
+    struct Scale;
+    impl MobHooks for Scale {
+        fn enderman_anger_suppressed(&self, _: u32, _: &PlayerView) -> bool {
+            false
+        }
+        fn can_grief(&self, _: u32, rule: bool) -> bool {
+            rule
+        }
+        fn grief_hooked(&self) -> bool {
+            false
+        }
+        fn living_visibility(&self, _: &PlayerView, looking: u32, visibility: f64) -> f64 {
+            if looking == 1 {
+                visibility * 0.25
+            } else {
+                visibility * 100.0
+            }
+        }
+    }
+
+    /// NeoForge's `LivingVisibilityEvent` scales the range a targeting check
+    /// sees the player from, and `getVisibilityPercent` clamps it to 10.
+    #[test]
+    #[ignore = "daily"]
+    fn a_mods_visibility_scales_the_targeting_range() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let mut w = w.clone();
+                let kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let mut near = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut far = Mob::new(2, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                w.player = Some(test_player(Vec3::new(10.5, 64.0, 0.5)));
+                assert!(near.can_see_player_through_walls(&w, 16.0));
+                w.mob_hooks = Some(&Scale);
+                assert!(
+                    !near.can_see_player_through_walls(&w, 16.0),
+                    "16 x 0.25 = 4 blocks"
+                );
+                // x100 clamps to 10: 160 blocks.
+                w.player = Some(test_player(Vec3::new(150.5, 64.0, 0.5)));
+                assert!(far.can_see_player_through_walls(&w, 16.0));
+                w.player = Some(test_player(Vec3::new(170.5, 64.0, 0.5)));
+                assert!(!far.can_see_player_through_walls(&w, 16.0));
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// A worn head's `mob_visibility` halves the range only for the types
+    /// vanilla names: a zombie head fools a zombie, not a husk, and a
+    /// skeleton skull a skeleton, not a stray.
+    #[test]
+    #[ignore = "daily"]
+    fn a_worn_head_hides_the_player_only_from_its_own_type() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let mut w = w.clone();
+                let mob = |id, name: &str| {
+                    let kind = Arc::new(types.types[name].clone());
+                    Mob::new(id, kind, Vec3::new(0.5, 64.0, 0.5), 0.0)
+                };
+                let wearing = |head: &str| {
+                    let mut p = test_player(Vec3::new(10.5, 64.0, 0.5));
+                    p.head = Some(head.into());
+                    p
+                };
+                // 16 blocks, halved to 8: the player 10 blocks away is unseen.
+                for (looking, head, hidden) in [
+                    ("minecraft:zombie", "minecraft:zombie_head", true),
+                    ("minecraft:husk", "minecraft:zombie_head", false),
+                    ("minecraft:skeleton", "minecraft:skeleton_skull", true),
+                    ("minecraft:stray", "minecraft:skeleton_skull", false),
+                    ("minecraft:creeper", "minecraft:creeper_head", true),
+                    ("minecraft:piglin_brute", "minecraft:piglin_head", true),
+                    ("minecraft:zombie", "minecraft:skeleton_skull", false),
+                ] {
+                    w.player = Some(wearing(head));
+                    let mut m = mob(1, looking);
+                    assert_eq!(
+                        m.can_see_player_through_walls(&w, 16.0),
+                        !hidden,
+                        "{looking} looking at {head}"
+                    );
+                }
+            }),
+            "vanilla data is missing"
+        );
+    }
+}
+
+#[cfg(test)]
+mod target_change_hook_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_test_world};
+    use crate::mobs::{MobHooks, PlayerView, TargetChange};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct Cancel(AtomicUsize);
+    impl MobHooks for Cancel {
+        fn enderman_anger_suppressed(&self, _: u32, _: &PlayerView) -> bool {
+            false
+        }
+        fn can_grief(&self, _: u32, rule: bool) -> bool {
+            rule
+        }
+        fn grief_hooked(&self) -> bool {
+            false
+        }
+        fn living_visibility(&self, _: &PlayerView, _: u32, v: f64) -> f64 {
+            v
+        }
+        fn living_change_target(
+            &self,
+            _: &mut Mob,
+            _: &MobWorld<'_>,
+            brain: bool,
+            target: Option<Who>,
+        ) -> TargetChange {
+            assert!(!brain);
+            assert_eq!(target, Some(Who::Player));
+            self.0.fetch_add(1, Ordering::Relaxed);
+            TargetChange::Keep
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn nearest_target_goal_respects_cancellation() {
+        assert!(
+            with_test_world(&[], |world, types| {
+                let hook = Cancel(AtomicUsize::new(0));
+                let mut world = world.clone();
+                world.player = Some(test_player(Vec3::new(1.5, 64.0, 0.5)));
+                world.mob_hooks = Some(&hook);
+                let kind = Arc::new(types.types["minecraft:zombie"].clone());
+                let mut mob = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+                let mut goal = NearestTarget::player(false);
+                goal.found = Some(Who::Player);
+                let mut level = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut level.level(),
+                    events: &mut events,
+                };
+                goal.start(&mut mob, &mut cx);
+                assert_eq!(mob.ai.target, None);
+                assert_eq!(hook.0.load(Ordering::Relaxed), 1);
+                mob.ai.target = Some(Who::Player);
+                assert!(target_continue(
+                    &mut goal.target_goal,
+                    false,
+                    &mut mob,
+                    &mut cx
+                ));
+                assert_eq!(hook.0.load(Ordering::Relaxed), 2);
+                assert_eq!(mob.ai.target, Some(Who::Player));
+            }),
+            "prepared entity resources are required"
+        );
+    }
+}
+
+#[cfg(test)]
+mod breed_xp_tests;
+
+#[cfg(test)]
+#[path = "breed_partner_range_tests.rs"]
+mod breed_partner_range_tests;
+
+#[cfg(test)]
+mod within_home_tests {
+    use super::within_home;
+
+    /// `Mob.isWithinHome`: `Vec3i.distSqr` in doubles against the radius
+    /// squared as a Java `int`.
+    #[test]
+    fn within_home_matches_vanilla_at_the_edges() {
+        assert!(within_home([10, 64, -5], 6, [12, 64, -2]));
+        assert!(
+            !within_home([10, 64, -5], 6, [16, 64, -5]),
+            "the radius itself is out"
+        );
+        assert!(!within_home([i32::MIN, 0, 0], 6, [i32::MAX, 0, 0]));
+        assert!(!within_home([i32::MIN; 3], i32::MAX, [i32::MAX; 3]));
+        // 65 536² wraps to 0; 46 341² wraps negative.
+        assert!(!within_home([0, 0, 0], 65_536, [0, 0, 0]));
+        assert!(!within_home([0, 0, 0], 46_341, [0, 0, 0]));
+        assert!(within_home([0, 0, 0], 46_340, [46_339, 0, 0]));
+    }
+}
+
+#[cfg(test)]
+mod melee_range_tests {
+    use super::*;
+
+    fn mob_holding(item: &str, components: Option<&str>) -> Mob {
+        let kind = (*crate::mobs::sensor_scan_tests::kind()).clone();
+        let mut m = Mob::new(1, Arc::new(kind), Vec3::new(0.5, 64.0, 0.5), 0.0);
+        let mut stack = crate::items::ItemStack::new(item, 1);
+        if let Some(text) = components {
+            let tag = horizon_core::nbt::parse_snbt(text).unwrap().0;
+            (stack.damage, stack.extra) = crate::item_data::decode_components(Some(&tag));
+        }
+        m.extra.set_main_hand_stack(Some(stack));
+        m
+    }
+    /// A one-block target whose near face is `gap` blocks east of the mob's box.
+    fn target(m: &Mob, gap: f64) -> Aabb {
+        let x = m.bounds().max_position().x + gap;
+        Aabb::new(Vec3::new(x, 64.0, 0.0), Vec3::new(x + 1.0, 65.0, 1.0))
+    }
+
+    /// `Mob.isWithinMeleeAttackRange` with `getActiveItem().get(ATTACK_RANGE)`:
+    /// no component reaches sqrt(2.04) - 0.6 (about 0.83); a spear 4.5 and 2.0
+    /// times its mob factor 0.5; a patched component with the codec's
+    /// defaults (`mob_factor` 1, `min_reach` 0); a removed one the default.
+    #[test]
+    fn the_active_items_attack_range_sets_the_reach() {
+        let sword = mob_holding("minecraft:iron_sword", None);
+        assert!(sword.melee_reaches_beside(None, target(&sword, 0.8)));
+        assert!(!sword.melee_reaches_beside(None, target(&sword, 0.9)));
+
+        let spear = mob_holding("minecraft:iron_spear", None);
+        assert!(spear.melee_reaches_beside(None, target(&spear, 2.2)));
+        assert!(!spear.melee_reaches_beside(None, target(&spear, 2.3)));
+        assert!(
+            !spear.melee_reaches_beside(None, target(&spear, 0.5)),
+            "inside the minimum range"
+        );
+        assert!(spear.melee_reaches_beside(None, target(&spear, 1.1)));
+
+        let long = mob_holding(
+            "minecraft:iron_sword",
+            Some(r#"{"minecraft:attack_range":{max_reach:6.0f}}"#),
+        );
+        assert!(long.melee_reaches_beside(None, target(&long, 5.9)));
+        assert!(
+            long.melee_reaches_beside(None, target(&long, 0.0)),
+            "no minimum by default"
+        );
+        assert!(!long.melee_reaches_beside(None, target(&long, 6.1)));
+
+        let blunt = mob_holding(
+            "minecraft:iron_spear",
+            Some(r#"{"!minecraft:attack_range":{}}"#),
+        );
+        assert!(blunt.melee_reaches_beside(None, target(&blunt, 0.5)));
+        assert!(!blunt.melee_reaches_beside(None, target(&blunt, 2.0)));
+    }
+
+    /// `Mob.getAttackBoundingBox`: a rider's box widened on x and z to its
+    /// vehicle's (a 1.4 wide horse under a 0.6 wide zombie) before the reach
+    /// is added; `LivingEntity.getHitbox`: a rider is hit from its seat up.
+    #[test]
+    fn a_riders_attack_box_takes_its_vehicles_width() {
+        let mut rider = mob_holding("minecraft:iron_sword", None);
+        let at = rider.position;
+        let horse = Aabb::new(
+            Vec3::new(at.x - 0.7, at.y - 1.0, at.z - 0.7),
+            Vec3::new(at.x + 0.7, at.y + 0.6, at.z + 0.7),
+        );
+        // Its near face 0.9 past the zombie's box: past the default reach of
+        // the zombie alone (about 0.83), within it from the horse's side.
+        let target = target(&rider, 0.9);
+        assert!(!rider.melee_reaches_beside(None, target));
+        rider.extra.mount = Some(9);
+        rider.seated(9, 0.7, horse);
+        assert!(rider.melee_reaches_beside(Some(horse), target));
+        // Its own box keeps its height: the horse's lower box adds nothing.
+        let below = Aabb::new(
+            Vec3::new(at.x + 0.9, at.y - 1.0, at.z),
+            Vec3::new(at.x + 1.1, at.y - 0.5, at.z + 1.0),
+        );
+        assert!(!rider.melee_reaches_beside(Some(horse), below));
+
+        assert_eq!(rider.hitbox().min_position().y, at.y + 0.7);
+        // A seat left from another vehicle is not this one's.
+        rider.extra.mount = Some(10);
+        assert_eq!(rider.hitbox().min_position().y, at.y);
+        rider.extra.mount = None;
+        assert_eq!(rider.hitbox().min_position().y, at.y);
+    }
+}
+
+#[cfg(test)]
+mod melee_continue_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_test_world};
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// Tick one `<MeleeAttack>` goal through the real selector.
+    fn tick(goals: &mut GoalSelector, m: &mut Mob, world: &MobWorld) {
+        let mut fixture = crate::health::TestLevel::new(0);
+        let mut events = Vec::new();
+        let mut cx = Cx {
+            w: world,
+            level: &mut fixture.level(),
+            events: &mut events,
+        };
+        goals.tick(m, &mut cx);
+    }
+
+    /// `MeleeAttackGoal.canContinueToUse`'s follow branch refuses a target
+    /// outside the mob's home (`isWithinHome(target.blockPosition())`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_chase_stops_outside_the_mobs_home() {
+        let mut outcomes = None;
+        let ran = with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:iron_golem"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.ai.home = Some(([0, 64, 0], 8));
+            m.ai.target = Some(Who::Player);
+            let mut world = w.clone();
+            world.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+            let mut goals = GoalSelector::default();
+            goals.add(1, MeleeAttack::new(1.0, true));
+            tick(&mut goals, &mut m, &world);
+            let started = goals.is_running("MeleeAttack");
+            world.player.as_mut().unwrap().position = Vec3::new(100.5, 64.0, 0.5);
+            tick(&mut goals, &mut m, &world);
+            outcomes = Some((started, goals.is_running("MeleeAttack")));
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            Some((true, false)),
+            "the chase starts at home and stops when the target leaves its radius"
+        );
+    }
+
+    /// The same branch refuses a spectator (`!(player.isSpectator() || player.isCreative())`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_chase_stops_when_the_target_is_a_spectator() {
+        let mut outcomes = None;
+        let ran = with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:iron_golem"].clone());
+            let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+            m.ai.target = Some(Who::Player);
+            let mut world = w.clone();
+            world.player = Some(test_player(Vec3::new(0.5, 64.0, 0.5)));
+            let mut goals = GoalSelector::default();
+            goals.add(1, MeleeAttack::new(1.0, true));
+            tick(&mut goals, &mut m, &world);
+            let started = goals.is_running("MeleeAttack");
+            world.player.as_mut().unwrap().spectator = true;
+            tick(&mut goals, &mut m, &world);
+            outcomes = Some((started, goals.is_running("MeleeAttack")));
+        });
+        if !ran {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            Some((true, false)),
+            "a mob chases a survival player and stops when they become a spectator"
+        );
+    }
+}
+
+#[cfg(test)]
+mod breath_air_tests {
+    use super::BreathAir;
+
+    #[test]
+    fn searches_neighbor_columns_in_vanilla_order() {
+        let origin = [10, 20, 30];
+        let air = [[10, 27, 29], [11, 21, 30], [10, 22, 31], [9, 23, 30]];
+        assert_eq!(
+            BreathAir::air_position(origin, |p| air.contains(&p)),
+            Some([10, 27, 29])
+        );
+        assert_eq!(
+            BreathAir::air_position(origin, |p| p == [10, 28, 30] || air.contains(&p)),
+            Some([10, 28, 30])
+        );
+        for p in air {
+            assert_eq!(BreathAir::air_position(origin, |q| q == p), Some(p));
+        }
+        // One block above the 9-block columns: not searched.
+        assert_eq!(BreathAir::air_position(origin, |p| p == [10, 29, 30]), None);
+    }
+}
+
+#[cfg(test)]
+mod hurt_by_anger_tests {
+    use super::*;
+    use crate::mobs::world::{test_player, with_test_world};
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// `HurtByTargetGoal.canUse` refuses a player when the `universal_anger`
+    /// game rule is on: the anger target goals handle that hit instead.
+    #[test]
+    #[ignore = "daily"]
+    fn universal_anger_leaves_the_players_hit_to_the_anger_goals() {
+        let mut outcomes = None;
+        if !with_test_world(&[], |w, types| {
+            let kind = Arc::new(types.types["minecraft:cow"].clone());
+            let mut truth = Vec::new();
+            for rule in [false, true] {
+                let mut world = w.clone();
+                world.player = Some(test_player(Vec3::new(2.5, 64.0, 0.5)));
+                world.universal_anger = rule;
+                let mut m = Mob::new(1, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                m.ai.last_hurt_by = Some(Who::Player);
+                m.ai.last_hurt_by_time = 1;
+                m.ai.goals.add(1, HurtByTarget::new());
+                let mut lr = crate::health::TestLevel::new(0);
+                let mut events = Vec::new();
+                let mut cx = Cx {
+                    w: &world,
+                    level: &mut lr.level(),
+                    events: &mut events,
+                };
+                let mut goals = std::mem::take(&mut m.ai.goals);
+                goals.tick(&mut m, &mut cx);
+                truth.push(goals.is_running("HurtByTarget"));
+                m.ai.goals = goals;
+            }
+            outcomes = Some(truth);
+        }) {
+            return;
+        }
+        assert_eq!(
+            outcomes,
+            Some(vec![true, false]),
+            "a hit is retaliated with the rule off and left to the anger goals with it on"
+        );
+    }
+}
+
+impl Mob {
+    /// `Mob.isWithinHome(BlockPos.containing(at))`; true with no home.
+    pub(super) fn within_home_at(&self, at: horizon_core::geometry::Vec3) -> bool {
+        let block = [
+            at.x.floor() as i32,
+            at.y.floor() as i32,
+            at.z.floor() as i32,
+        ];
+        self.ai
+            .home
+            .is_none_or(|(center, radius)| within_home(center, radius, block))
+    }
+}
+
+#[cfg(test)]
+mod breed_continue_tests {
+    use super::*;
+    use crate::mobs::world::with_test_world;
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// `BreedGoal.canContinueToUse` refuses a partner that is panicking. The
+    /// goal starts with a calm partner and must stop when the partner panics.
+    #[test]
+    #[ignore = "daily"]
+    fn a_breed_goal_stops_when_the_partner_panics() {
+        let mut kind = None;
+        if !with_test_world(&[], |_, types| {
+            kind = Some(Arc::new(types.types["minecraft:cow"].clone()));
+        }) {
+            return;
+        }
+        let Some(kind) = kind else { return };
+        let mut partner = Mob::new(2, kind.clone(), Vec3::new(2.5, 64.0, 0.5), 0.0);
+        partner.extra.in_love = 600;
+        let mut m = Mob::new(1, kind, Vec3::new(0.5, 64.0, 0.5), 0.0);
+        m.extra.in_love = 600;
+        m.ai.goals.add(1, Breed::new(1.0));
+        let mut started = None;
+        let calm = [partner.seen(None, &crate::items::Items::empty())];
+        if !with_test_world(&calm, |w, _| {
+            let mut damage = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                level: &mut damage.level(),
+                events: &mut events,
+            };
+            let mut goals = std::mem::take(&mut m.ai.goals);
+            goals.tick(&mut m, &mut cx);
+            started = Some(goals.is_running("Breed"));
+            m.ai.goals = goals;
+        }) {
+            return;
+        }
+        partner.ai.panicking = true;
+        let panicking = [partner.seen(None, &crate::items::Items::empty())];
+        let mut stopped = None;
+        if !with_test_world(&panicking, |w, _| {
+            let mut damage = crate::health::TestLevel::new(0);
+            let mut events = Vec::new();
+            let mut cx = Cx {
+                w,
+                level: &mut damage.level(),
+                events: &mut events,
+            };
+            let mut goals = std::mem::take(&mut m.ai.goals);
+            goals.tick(&mut m, &mut cx);
+            stopped = Some(!goals.is_running("Breed"));
+            m.ai.goals = goals;
+        }) {
+            return;
+        }
+        assert_eq!(
+            (started, stopped),
+            (Some(true), Some(true)),
+            "the breed goal starts for a calm partner and stops when it panics"
+        );
     }
 }

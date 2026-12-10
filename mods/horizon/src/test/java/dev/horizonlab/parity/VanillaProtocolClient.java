@@ -59,6 +59,7 @@ import net.minecraft.network.protocol.game.ClientboundLevelChunkPacketData;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerChatPacket;
 import net.minecraft.network.protocol.game.ClientboundPlayerPositionPacket;
+import net.minecraft.network.protocol.game.ClientboundRecipeBookAddPacket;
 import net.minecraft.network.protocol.game.ClientboundSystemChatPacket;
 import net.minecraft.network.protocol.game.GameProtocols;
 import net.minecraft.network.protocol.game.ServerboundAcceptTeleportationPacket;
@@ -114,8 +115,13 @@ public final class VanillaProtocolClient {
     private ProtocolInfo<?> inbound;
     private ProtocolInfo<?> outbound;
     private String state;
+    private boolean dedicated;
     /** With a fifth argument {@code entities}: the entity transcript mode (EntityTranscript). */
     private EntityTranscript entities;
+    /** With {@code ride}: the entity mode, plus the order of what the player sees of a ride through a portal (RideTranscript). */
+    private RideTranscript ride;
+    /** With {@code goat-voices}, {@code elder-curse}, {@code level-events} or {@code allay-dance}: the entity mode, plus a phased scene (PhasedTranscript). */
+    private PhasedTranscript phased;
 
     public static void main(String[] args) throws Exception {
         ParityData.init();
@@ -124,7 +130,28 @@ public final class VanillaProtocolClient {
         String name = args[2];
         Path output = Path.of(args[3]);
         VanillaProtocolClient client = new VanillaProtocolClient();
+        client.dedicated = args.length > 4 && args[4].equals("dedicated");
         if (args.length > 4 && args[4].equals("entities")) client.entities = new EntityTranscript();
+        if (args.length > 4 && args[4].equals("ride")) {
+            client.entities = new EntityTranscript();
+            client.ride = new RideTranscript();
+        }
+        if (args.length > 4 && args[4].equals("goat-voices")) {
+            client.entities = new EntityTranscript();
+            client.phased = new GoatVoiceTranscript();
+        }
+        if (args.length > 4 && args[4].equals("elder-curse")) {
+            client.entities = new EntityTranscript();
+            client.phased = new ElderCurseTranscript();
+        }
+        if (args.length > 4 && args[4].equals("level-events")) {
+            client.entities = new EntityTranscript();
+            client.phased = new LevelEventTranscript();
+        }
+        if (args.length > 4 && args[4].equals("allay-dance")) {
+            client.entities = new EntityTranscript();
+            client.phased = new AllayDanceTranscript();
+        }
         try {
             client.status(host, port);
             client.join(host, port, name);
@@ -284,7 +311,7 @@ public final class VanillaProtocolClient {
     }
 
     /** A record's text without object identities; other objects by their fields. */
-    private static String text(Object o) {
+    static String text(Object o) {
         String s = String.valueOf(o);
         if (o != null && s.matches("[\\w.$]+@[0-9a-f]+")) {
             StringBuilder b = new StringBuilder(o.getClass().getSimpleName()).append('{');
@@ -412,6 +439,8 @@ public final class VanillaProtocolClient {
     /** The entity mode's step, and how long it records the entities for (ms). */
     private static final int ENTITIES = 1000;
     private static final long ENTITY_WAIT = 20_000;
+    /** The ride mode records until the console says "RIDE END" in chat, at most this long (ms). */
+    private static final long RIDE_WAIT = 150_000;
     /**
      * How long a step waits at most for what it waits on (a villager to trade with, the ingot, a thrown
      * snowball, the pearl's teleport and hurt): a busy machine can hold a server's ticks back for seconds,
@@ -428,6 +457,8 @@ public final class VanillaProtocolClient {
     }
 
     private static final String[] REPLIES = {"random value 7..7", "random value x", "trigger nope"};
+    // RecipeManager's display id for the pinned 26.3 minecraft:crafting_table recipe.
+    private static final int CRAFTING_TABLE_DISPLAY = 339;
 
     private void play() throws Exception {
         state = "play";
@@ -452,7 +483,7 @@ public final class VanillaProtocolClient {
         boolean loaded = false;
         PositionMoveRotation position = new PositionMoveRotation(Vec3.ZERO, Vec3.ZERO, 0, 0);
         long lastChunk = 0;
-        long deadline = System.currentTimeMillis() + 150_000;
+        long deadline = System.currentTimeMillis() + (phased == null ? 150_000 : 600_000);
         int step = 0;
         long stepAt = 0;
         // The death the console deals and the respawn after it (PlayerList.respawn): from the
@@ -498,6 +529,10 @@ public final class VanillaProtocolClient {
         int furnaceBefore = 0;
         // The furnace's lit and cooking totals received: the server sends them a tick after what changed them.
         int furnaceData = 0;
+        boolean initialBook = false;
+        boolean initialInventory = false;
+        boolean firstAdvancements = false;
+        int craftingTableUnlocks = 0;
         while (System.currentTimeMillis() < deadline) {
             Received r;
             try {
@@ -510,7 +545,45 @@ public final class VanillaProtocolClient {
                 Packet<?> packet = r.packet;
                 counts.merge(r.type, 1, Integer::sum);
                 if (entities != null && !entities.acceptSelf(packet) && step >= ENTITIES) entities.accept(packet);
+                if (ride != null && step >= ENTITIES) ride.accept(packet);
+                if (ride != null && ride.takeBoard() >= 0) {
+                    // The player right-clicks the vehicle (Entity.interact: it takes the player on).
+                    send(new net.minecraft.network.protocol.game.ServerboundInteractPacket(ride.boarded(),
+                        net.minecraft.world.InteractionHand.MAIN_HAND, new net.minecraft.world.phys.Vec3(0.0, 0.5, 0.0), false));
+                }
+                if (ride != null) ride.self(packet);
+                if (phased != null) phased.accept(packet);
                 if (r.type.equals("minecraft:chunk_batch_start")) ordered = false;
+                if (dedicated) {
+                    // PlayerList sends an empty replacement book and initializes the inventory. Only
+                    // then does ServerPlayer.tick award the crafting table, before flushDirty.
+                    if (packet instanceof ClientboundRecipeBookAddPacket p) {
+                        if (p.replace() && !firstAdvancements) {
+                            if (initialBook || !p.entries().isEmpty()) {
+                                record("error", "fresh player's initial recipe book is not a single empty replacement");
+                            }
+                            initialBook = true;
+                        }
+                        for (var entry : p.entries()) {
+                            if (entry.contents().id().index() != CRAFTING_TABLE_DISPLAY) continue;
+                            craftingTableUnlocks++;
+                            if (!ordered) record("play-recipe", r.type + " " + summary(r));
+                            if (p.replace() || !initialBook || !initialInventory || firstAdvancements
+                                || craftingTableUnlocks != 1 || entry.notification() || !entry.highlight()) {
+                                record("error", "crafting table added outside its first-tick reward or with wrong flags");
+                            }
+                        }
+                    } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundContainerSetContentPacket p
+                        && p.containerId() == 0) {
+                        initialInventory = true;
+                    } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundUpdateAdvancementsPacket p
+                        && p.shouldReset() && !firstAdvancements) {
+                        firstAdvancements = true;
+                        if (craftingTableUnlocks != 1) {
+                            record("error", "first advancement snapshot preceded its single crafting table reward");
+                        }
+                    }
+                }
                 if (respawning && !respawned) {
                     String line = respawnLine(r, playerId);
                     // PlayerList.respawn ends with initInventoryMenu: what follows is the
@@ -671,13 +744,22 @@ public final class VanillaProtocolClient {
                 // Entity mode: the harness's console summons the scene once it reads this
                 // line; everything tracked from then on is recorded until the client leaves.
                 record("play-chunks", String.valueOf(chunks.size()));
-                send(new ServerboundChatPacket("summon the entities", Instant.now(), 0L, Optional.empty(),
+                send(new ServerboundChatPacket(phased == null ? "summon the entities" : phased.request(), Instant.now(), 0L, Optional.empty(),
                     new LastSeenMessages.Update(0, new BitSet(), (byte) 0)));
                 step = ENTITIES;
                 stepAt = now;
-            } else if (step == ENTITIES && now - stepAt > ENTITY_WAIT) {
-                for (String line : entities.lines()) record("play-entities", line);
+            } else if (step == ENTITIES && ride != null && (ride.done() || now - stepAt > RIDE_WAIT)) {
+                for (String line : ride.lines()) record("play-ride", line);
                 return;
+            } else if (step == ENTITIES && ride == null && (phased == null ? now - stepAt > ENTITY_WAIT : phased.done())) {
+                if (phased == null) for (String line : entities.lines()) record("play-entities", line);
+                else for (String line : phased.lines()) record(phased.record(), line);
+                return;
+            }
+            if (phased != null) {
+                String ack = phased.acknowledgement();
+                if (ack != null) send(new ServerboundChatPacket(ack, Instant.now(), 0L, Optional.empty(),
+                    new LastSeenMessages.Update(0, new BitSet(), (byte) 0)));
             }
             // Once the chunks stop coming: chat, then /list, then leave.
             if (entities == null && loaded && lastChunk > 0 && now - lastChunk > 3000 && step == 0) {
@@ -832,6 +914,7 @@ public final class VanillaProtocolClient {
                 && (pearlTeleports > 0 && pearlHealth >= 0 || now - stepAt > PATIENCE)) {
                 // ThrownEnderpearl.onHit: the thrower is teleported and takes 5 damage.
                 record("play-pearl", "teleported " + pearlTeleports + " time(s), health " + pearlHealth);
+                if (dedicated && !firstAdvancements) record("error", "missing first advancement snapshot");
                 return;
             }
         }

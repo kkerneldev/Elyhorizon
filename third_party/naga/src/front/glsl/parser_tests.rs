@@ -1,4 +1,4 @@
-use alloc::{borrow::ToOwned, vec};
+use alloc::{borrow::ToOwned, format, vec};
 
 use pp_rs::token::PreprocessorError;
 
@@ -13,6 +13,143 @@ use crate::ShaderStage;
 
 #[cfg(test)]
 use std::println;
+
+#[test]
+fn nesting_limit_reports_source_and_frontend_is_reusable() {
+    let options = Options::from(ShaderStage::Vertex);
+    let mut frontend = Frontend::default();
+    let cases = [
+        // Macro replacement tokens, rather than the invocation's delimiters.
+        (
+            2,
+            "#version 450\n#define DOUBLE(x) ((x) * 2)\nvoid main() { int n = DOUBLE(4); }",
+            ("(", 2),
+        ),
+        (
+            1,
+            "#version 450\nvoid main() { bool visible = !false; }",
+            ("!", 2),
+        ),
+        (
+            2,
+            "#version 450\nvoid main() { int x; int y; x = y = 1; }",
+            ("=", 2),
+        ),
+        (
+            1,
+            "#version 450\nvoid main() { int n = true ? 1 : 0; }",
+            ("?", 2),
+        ),
+        (
+            2,
+            "#version 450\nvoid main() { int n = 1 + 2 * 3; }",
+            ("*", 2),
+        ),
+        (
+            2,
+            "#version 450\nvoid main() { if (true) { int n = 1; } }",
+            ("int", 2),
+        ),
+        (
+            2,
+            "#version 450\nint values[2][2] = {{1, 2}, {3, 4}};\nvoid main() {}",
+            ("1", 2),
+        ),
+        // The grammar parses this chain in a loop, but the HIR is left-deep.
+        (
+            3,
+            "#version 450\nvoid main() { int n = 1 + 2 + 3; }",
+            ("1", 2),
+        ),
+        // Ordinary named types can accumulate nesting without nested declarations.
+        (
+            3,
+            "\
+#version 450
+struct Sample { int value; };
+struct Point { Sample position; };
+struct Line { Point start; };
+struct Shape { Line edge; };
+void main() {}
+",
+            ("Line edge", 5),
+        ),
+    ];
+
+    for (limit, source, (highlighted, line)) in cases {
+        let errors = frontend
+            .parse_with_nesting_limit(&options, source, limit)
+            .unwrap_err();
+        let [error] = errors.errors.as_slice() else {
+            panic!("{errors:?}");
+        };
+        assert_eq!(error.kind, ErrorKind::NestingLimitExceeded, "{source}");
+        let range = error.meta.to_range().unwrap();
+        assert_eq!(source.get(range), Some(highlighted), "{source}");
+        assert_eq!(
+            error.location(source).unwrap().line_number,
+            line,
+            "{source}"
+        );
+        frontend.parse(&options, source).unwrap();
+    }
+
+    // Sibling statements and subsequent shaders do not consume a global quota.
+    frontend
+        .parse_with_nesting_limit(
+            &options,
+            "#version 450\nvoid main() { int a = 1; int b = 2; int c = 3; }",
+            2,
+        )
+        .unwrap();
+}
+
+#[test]
+fn each_array_dimension_is_a_nesting_step() {
+    let options = Options::from(ShaderStage::Vertex);
+    let mut frontend = Frontend::default();
+    // A global declaration starts with the whole budget.
+    let source = |rank: usize| {
+        format!(
+            "#version 450\nfloat values{};\nvoid main() {{}}",
+            "[1]".repeat(rank)
+        )
+    };
+    frontend
+        .parse_with_nesting_limit(&options, &source(3), 3)
+        .unwrap();
+    let errors = frontend
+        .parse_with_nesting_limit(&options, &source(4), 3)
+        .unwrap_err();
+    assert!(
+        errors
+            .errors
+            .iter()
+            .any(|e| e.kind == ErrorKind::NestingLimitExceeded),
+        "{errors:?}"
+    );
+    // The declarator's dimensions add to those of its type.
+    let split = |on_type: usize, on_name: usize| {
+        format!(
+            "#version 450\nfloat{} values{};\nvoid main() {{}}",
+            "[1]".repeat(on_type),
+            "[1]".repeat(on_name)
+        )
+    };
+    frontend
+        .parse_with_nesting_limit(&options, &split(2, 1), 3)
+        .unwrap();
+    let errors = frontend
+        .parse_with_nesting_limit(&options, &split(2, 2), 3)
+        .unwrap_err();
+    assert!(
+        errors
+            .errors
+            .iter()
+            .any(|e| e.kind == ErrorKind::NestingLimitExceeded),
+        "{errors:?}"
+    );
+}
 
 #[test]
 fn version() {
@@ -84,7 +221,7 @@ fn version() {
                 Error {
                     kind: ErrorKind::InvalidToken(
                         TokenValue::Identifier("version".into()),
-                        vec![ExpectedToken::Eof]
+                        vec![TokenValue::Semicolon.into(), ExpectedToken::Eof]
                     ),
                     meta: Span::new(28, 35)
                 }

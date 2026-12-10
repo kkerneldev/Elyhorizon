@@ -2,13 +2,13 @@
 //! (StoredUserList and its entries): a Java HashMap keyed by the UUID string
 //! or the address, saved as a pretty-printed Gson array in that map's order.
 use super::{
-    java_properties::{civil_from_days, days_from_civil, now_millis},
     json::{self, Json},
     properties::parse_uuid,
 };
+use horizon_core::java_hash_map::{JavaHashMap, JavaKey};
 use horizon_core::random::java_string_hash;
+use horizon_java_properties::{civil_from_days, days_from_civil, now_millis};
 use horizon_protocol::crypto::uuid_string;
-use horizon_world::java_hash_map::{JavaHashMap, JavaKey};
 use std::{cmp::Ordering, path::PathBuf};
 
 /// A map key: a Java String.
@@ -89,23 +89,66 @@ pub fn parse_date(s: &str) -> Option<i64> {
     }
     let (y, mo, da) = (num(d[0])?, num(d[1])?, num(d[2])?);
     let (h, mi, se) = (num(t[0])?, num(t[1])?, num(t[2])?);
-    let zone = zone.trim();
-    let sign = match zone.as_bytes().first()? {
-        b'+' => 1,
-        b'-' => -1,
-        _ => return None,
-    };
-    let digits = &zone[1..];
-    if digits.len() != 4 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    let offset = zone_offset(zone.trim_start())?;
+    // Lenient month and day arithmetic, checked: the file is edited by hand, and a value past what
+    // milliseconds since 1970 hold is no date (None, as an unparsable one) rather than a wrapped one.
+    let months = y.checked_mul(12)?.checked_add(mo.checked_sub(1)?)?;
+    let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
+    // Far beyond any i64 of milliseconds, and small enough for days_from_civil's own arithmetic.
+    if !(-300_000_000..=300_000_000).contains(&year) {
         return None;
     }
-    let offset =
-        sign * (digits[..2].parse::<i64>().ok()? * 60 + digits[2..].parse::<i64>().ok()?);
-    // Lenient month and day arithmetic.
-    let months = y * 12 + (mo - 1);
-    let (year, month) = (months.div_euclid(12), months.rem_euclid(12) + 1);
-    let days = days_from_civil(year, month as u32, 1) + da - 1;
-    Some(((days * 86_400 + h * 3600 + mi * 60 + se) - offset * 60) * 1000)
+    let days = days_from_civil(year, month as u32, 1)
+        .checked_add(da)?
+        .checked_sub(1)?;
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(h.checked_mul(3600)?)?
+        .checked_add(mi.checked_mul(60)?)?
+        .checked_add(se)?
+        .checked_sub(offset * 60)?;
+    seconds.checked_mul(1000)
+}
+
+/// The `Z` field of that lenient parse, in minutes east of UTC: `+hhmm` / `-hhmm` (exactly four digits,
+/// hours to 23, minutes to 59), `GMT` alone or `GMT+h:mm` / `GMT-hh:mm`, or `UTC`, the names in any case.
+/// What follows the zone is left unread, as Java's date parser leaves it. Other zone names
+/// (`EST`...) are not read here.
+fn zone_offset(zone: &str) -> Option<i64> {
+    let digits = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
+    let minutes_east = |sign: &str, hours: &str, minutes: &str| -> Option<i64> {
+        let (h, m) = (hours.parse::<i64>().ok()?, minutes.parse::<i64>().ok()?);
+        (h <= 23 && m <= 59).then_some(if sign == "-" {
+            -(h * 60 + m)
+        } else {
+            h * 60 + m
+        })
+    };
+    let name = zone.get(..3).unwrap_or_default();
+    if name.eq_ignore_ascii_case("utc") {
+        return Some(0);
+    }
+    if name.eq_ignore_ascii_case("gmt") {
+        let rest = &zone[3..];
+        let Some(sign @ ("+" | "-")) = rest.get(..1) else {
+            return Some(0);
+        };
+        // `h:mm` or `hh:mm`.
+        let (hours, after) = rest[1..].split_once(':')?;
+        let minutes = after.get(..2)?;
+        if !matches!(hours.len(), 1 | 2) || !digits(hours) || !digits(minutes) {
+            return None;
+        }
+        return minutes_east(sign, hours, minutes);
+    }
+    let sign @ ("+" | "-") = zone.get(..1)? else {
+        return None;
+    };
+    let hhmm = zone.get(1..5)?;
+    if !digits(hhmm) {
+        return None;
+    }
+    minutes_east(sign, &hhmm[..2], &hhmm[2..])
 }
 
 /// One list entry kind.
@@ -217,6 +260,23 @@ impl<T> BanEntry<T> {
             reason,
         }
     }
+    /// A ban as an old-format list line spells it: `created` is the file date,
+    /// or now when the line has none, as `BanListEntry`'s constructor stamps it.
+    pub fn with_created(
+        user: T,
+        created: Option<i64>,
+        source: Option<String>,
+        expires: Option<i64>,
+        reason: Option<String>,
+    ) -> Self {
+        Self {
+            user,
+            created: created.unwrap_or_else(now_millis),
+            source: source.unwrap_or_else(|| "(Unknown)".into()),
+            expires,
+            reason,
+        }
+    }
     fn fields(user: T, o: &Json) -> Self {
         let date = |k: &str| {
             o.get(k)
@@ -292,7 +352,7 @@ impl Entry for BanEntry<String> {
     }
 }
 
-/// JsonElement.getAsInt / getAsBoolean on primitives.
+/// Gson's int and boolean views for primitives.
 fn json_int(v: &Json) -> Option<i32> {
     match v {
         Json::Number(n) => n
@@ -384,6 +444,36 @@ impl<E: Entry> UserList<E> {
         self.told(Change::Added(entry));
         true
     }
+    /// `add` for a caller that must know the entry is on disk: when the file can't be written, the
+    /// error comes back, the list is exactly as it was (its order included) and no watcher is told.
+    /// `add`, as vanilla's, keeps an entry it couldn't save and only logs.
+    ///
+    /// The entry goes on a copy of the list, which becomes the list once it is saved, since a put
+    /// that grows the table reorders it and taking the entry out again does not. A save can fail
+    /// after the file was emptied, or leave its recovery copy (`durable::write_in_place`), which a
+    /// load would take; so after a failure the list as it was is saved again, which replaces both.
+    /// If that save fails too, the next load may still find the refused entry: the error is logged.
+    pub fn try_add(&mut self, entry: E) -> std::io::Result<bool> {
+        let key = JKey(E::key(entry.user()));
+        if self.map.get(&key).is_some_and(|old| entry.same(old)) {
+            return Ok(false);
+        }
+        let mut staged = self.map.snapshot();
+        staged.put(key, entry.clone());
+        if let Err(e) = self.write(&Self::json_of(&staged)) {
+            if let Err(restore) = self.save() {
+                log::error!(
+                    "Could not save {} again as it was after a refused change ({restore}); \
+                     its next load may hold the refused entry",
+                    self.file.display()
+                );
+            }
+            return Err(e);
+        }
+        self.map = staged;
+        self.told(Change::Added(entry));
+        Ok(true)
+    }
     pub fn remove(&mut self, user: &E::User) -> bool {
         let Some(entry) = self.map.remove(&JKey(E::key(user))) else {
             return false;
@@ -406,8 +496,10 @@ impl<E: Entry> UserList<E> {
         }
     }
     pub fn to_json(&self) -> String {
-        let items = self
-            .map
+        Self::json_of(&self.map)
+    }
+    fn json_of(map: &JavaHashMap<JKey, E>) -> String {
+        let items = map
             .entries()
             .map(|(_, e)| {
                 let mut o = Json::Object(Vec::new());
@@ -418,14 +510,38 @@ impl<E: Entry> UserList<E> {
         Json::Array(items).pretty()
     }
     pub fn save(&self) -> std::io::Result<()> {
-        std::fs::write(&self.file, self.to_json())
+        self.write(&self.to_json())
     }
-    /// StoredUserList.load: a missing file leaves the list as it is.
+    fn write(&self, json: &str) -> std::io::Result<()> {
+        // An existing list is written in place, so its owner and access controls stay; a new one is
+        // created whole.
+        crate::durable::write_in_place(&self.file, json.as_bytes(), |bytes| {
+            Self::whole(&read_utf8(bytes))
+        })
+    }
+    /// StoredUserList.load: a missing file leaves the list as it is; a path that exists but cannot
+    /// be read is an error, as vanilla's reader throws before it clears the map.
     pub fn load(&mut self) -> Result<(), String> {
-        let Ok(text) = std::fs::read_to_string(&self.file) else {
-            return Ok(());
-        };
-        self.load_str(&text)
+        match read_saved(&self.file, |bytes| Self::whole(&read_utf8(bytes))) {
+            Ok((text, copy)) => {
+                if let Some(copy) = copy {
+                    log::warn!(
+                        "{} was cut off by an interrupted save; loading its complete copy {}",
+                        self.file.display(),
+                        copy.display()
+                    );
+                }
+                self.load_str(&text)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("{}: {e}", self.file.display())),
+        }
+    }
+    /// `text` is a list every entry of which [`Self::load_str`] reads, none skipped.
+    fn whole(text: &str) -> bool {
+        matches!(json::parse(text, false), Ok(Json::Array(items)) if items
+            .iter()
+            .all(|item| matches!(item, Json::Object(_)) && E::from_json(item).is_some()))
     }
     pub fn load_str(&mut self, text: &str) -> Result<(), String> {
         self.map = JavaHashMap::default();
@@ -452,9 +568,376 @@ pub type WhiteList = UserList<WhiteEntry>;
 pub type BanList = UserList<BanEntry<NameAndId>>;
 pub type IpBanList = UserList<BanEntry<String>>;
 
+/// A list or cache file as vanilla reads it, through Guava's UTF-8 reader: a byte
+/// sequence that is not UTF-8 becomes U+FFFD, grouped as Java's decoder groups it (`java_utf8`), and the
+/// rest is kept.
+pub(crate) fn read_utf8(bytes: &[u8]) -> String {
+    horizon_protocol::buf::java_utf8(bytes)
+}
+
+/// A list or cache file's bytes, read under its lock (`durable::lock`), so a save of it under way
+/// is waited for and never seen half written.
+pub fn read_locked(file: &std::path::Path) -> std::io::Result<Vec<u8>> {
+    let _lock = crate::durable::lock(file)?;
+    std::fs::read(file)
+}
+
+/// A list or cache file's text to load ([`read_utf8`]), and the copy it was read from instead, under
+/// `durable::lock`. A file that is a JSON array is read, and copies left by earlier saves are removed.
+/// Otherwise the copy of the save that cut this file off (`durable::cut_off_copy`: the file is the
+/// start of its bytes, and `valid` takes it whole, every entry included; every copy is looked at,
+/// newest first) is read, and that save is finished (the file gets the copy, the copy goes). A folder
+/// or copy that cannot be read is an error. Anything else reads the file as it is.
+pub(crate) fn read_saved(
+    file: &std::path::Path,
+    valid: impl Fn(&[u8]) -> bool,
+) -> std::io::Result<(String, Option<std::path::PathBuf>)> {
+    let lock = crate::durable::lock(file)?;
+    let raw = std::fs::read(file)?;
+    let text = read_utf8(&raw);
+    // Unlocked, another save may be under way: its copy is neither read nor removed.
+    if !lock.held() {
+        return Ok((text, None));
+    }
+    if matches!(json::parse(&text, false), Ok(Json::Array(_))) {
+        // The file is whole, so no copy holds anything to recover: a copy left in place (the folder
+        // or a copy could not be listed or removed) is only ever read against a cut-off file.
+        for copy in crate::durable::kept_copies(file).unwrap_or_default() {
+            let _ = crate::durable::remove(&copy);
+        }
+        return Ok((text, None));
+    }
+    // A folder or copy that cannot be read is an error, never "no copy": the list stays as it is.
+    let copies = crate::durable::kept_copies(file)?;
+    let Some((copy, saved)) = crate::durable::cut_off_copy(&raw, &copies, valid)? else {
+        return Ok((text, None));
+    };
+    if let Err(e) = crate::durable::finish_cut_off_save(file, &copy, &saved) {
+        log::warn!(
+            "{} could not be rewritten from {}: {e}",
+            file.display(),
+            copy.display()
+        );
+    }
+    Ok((read_utf8(&saved), Some(copy)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_save_leaves_the_previous_list() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-save");
+        let file = dir.join("ops.json");
+        let old = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":3}]"#;
+        std::fs::write(&file, old).unwrap();
+        let mut ops = OpList::new(&file);
+        ops.load_str("[]").unwrap();
+        // A list that cannot be written is left as it was (nothing is truncated first).
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o400)).unwrap();
+        let probe = std::fs::OpenOptions::new().write(true).open(&file).is_ok();
+        let result = ops.save();
+        // Root can write anywhere, so the failure can't be produced.
+        if !probe {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), old);
+        }
+        // The list and its lock file, no copy.
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A refused add leaves nothing a load would take back: whether the save fails after the file
+    /// was emptied and half written or only at its final sync, the list as it was is saved again,
+    /// and a load as at startup has the earlier ban and not the refused one.
+    #[test]
+    fn a_refused_ban_is_not_loaded_back_after_a_late_save_failure() {
+        use crate::durable::{REWRITE_FAULT, RewriteFault};
+        let cases = [
+            ("lists-refused-partial", RewriteFault::Partial),
+            ("lists-refused-sync", RewriteFault::Sync),
+        ];
+        for (tag, fault) in cases {
+            let dir = crate::durable::scratch_dir(tag);
+            let file = dir.join("banned-ips.json");
+            let ban = |ip: &str| BanEntry::new(ip.to_owned(), None, None, None);
+            let mut bans = IpBanList::new(&file);
+            assert!(bans.try_add(ban("10.0.0.1")).unwrap());
+            REWRITE_FAULT.set(Some(fault));
+            assert!(bans.try_add(ban("10.0.0.2")).is_err(), "{tag}");
+            assert!(!bans.contains(&"10.0.0.2".to_owned()), "{tag}");
+            let mut loaded = IpBanList::new(&file);
+            loaded.load().unwrap();
+            assert!(loaded.contains(&"10.0.0.1".to_owned()), "{tag}");
+            assert!(!loaded.contains(&"10.0.0.2".to_owned()), "{tag}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    /// A refused add leaves the list exactly as it was: twelve addresses fill the table, so the
+    /// thirteenth's put would grow it and change their order; refused, the entries and the JSON
+    /// are as before, byte for byte.
+    #[test]
+    fn a_refused_add_leaves_the_order_as_it_was() {
+        use crate::durable::{REWRITE_FAULT, RewriteFault};
+        let dir = crate::durable::scratch_dir("lists-refused-order");
+        let file = dir.join("banned-ips.json");
+        let ban = |i: u32| BanEntry::new(format!("192.168.{i}.{i}"), None, None, None);
+        let mut bans = IpBanList::new(&file);
+        for i in 1..=12 {
+            assert!(bans.try_add(ban(i)).unwrap());
+        }
+        let before = bans.to_json();
+        REWRITE_FAULT.set(Some(RewriteFault::Partial));
+        assert!(bans.try_add(ban(13)).is_err());
+        assert_eq!(bans.to_json(), before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A list the server may write but not read, with no copy beside it, is saved as on main.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_only_list_is_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-writeonly");
+        let file = dir.join("ops.json");
+        std::fs::write(&file, "[]").unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o200)).unwrap();
+        // Root reads anything, so a write-only list can't be produced.
+        let write_only = std::fs::read(&file).is_err();
+        let mut ops = OpList::new(&file);
+        ops.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
+        let result = ops.save();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if write_only {
+            result.unwrap();
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), ops.to_json());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A list the server may write in a folder it may not create files in is still saved, as on main,
+    /// only without the complete copy.
+    #[cfg(unix)]
+    #[test]
+    fn a_list_in_a_folder_closed_to_new_files_is_still_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-closed");
+        let file = dir.join("ops.json");
+        std::fs::write(&file, "[]").unwrap();
+        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let mut ops = OpList::new(&file);
+        ops.load_str(notch).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        // Root can create files anywhere, so the closed folder can't be produced.
+        let closed = std::fs::write(dir.join("probe"), "").is_err();
+        let result = ops.save();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if closed {
+            result.unwrap();
+            let mut loaded = OpList::new(&file);
+            loaded.load().unwrap();
+            assert_eq!(loaded.to_json(), ops.to_json());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save cut off while the list was rewritten in place: the next load takes the complete copy
+    /// that save made first and finishes the save, so the list is whole and the copy gone.
+    #[test]
+    fn an_interrupted_save_is_loaded_from_its_complete_copy() {
+        let dir = crate::durable::scratch_dir("lists-cut");
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let mut whole = OpList::new(&file);
+        whole.load_str(saved).unwrap();
+        let mut ops = OpList::new(&file);
+        ops.load().unwrap();
+        assert_eq!(ops.to_json(), whole.to_json());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), saved);
+        assert!(!copy.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A load that comes while a save holds the list's lock waits for it: it neither removes the
+    /// save's copy nor reads the list before the save is done.
+    #[test]
+    fn a_load_waits_for_a_save_in_progress_and_leaves_its_copy() {
+        let dir = crate::durable::scratch_dir("lists-locked");
+        let file = dir.join("ops.json");
+        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        // A save that has written its copy and not yet touched the list, which is whole.
+        let held = crate::durable::lock(&file).unwrap();
+        let copy = crate::durable::cut_off_write_in_place(&file, notch.as_bytes());
+        std::fs::write(&file, "[]").unwrap();
+        let reader = std::thread::spawn({
+            let file = file.clone();
+            move || {
+                let mut ops = OpList::new(&file);
+                ops.load().unwrap();
+                ops.entries().len()
+            }
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert!(copy.exists());
+        assert!(!reader.is_finished());
+        // The save finishes and lets go.
+        std::fs::write(&file, notch).unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        drop(held);
+        assert_eq!(reader.join().unwrap(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy an older save left is never loaded over a list a later save cut off, and the next save
+    /// removes it before it touches the list.
+    #[test]
+    fn an_older_saves_copy_is_never_loaded() {
+        let dir = crate::durable::scratch_dir("lists-older");
+        let file = dir.join("ops.json");
+        let mut older = OpList::new(&file);
+        older.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
+        let stale = crate::durable::cut_off_write_in_place(&file, older.to_json().as_bytes());
+        let mut newer = OpList::new(&file);
+        newer.load_str(r#"[{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":4,"bypassesPlayerLimit":false}]"#).unwrap();
+        let bytes = newer.to_json();
+        std::fs::write(&file, &bytes[..bytes.len() * 3 / 4]).unwrap();
+        let mut ops = OpList::new(&file);
+        assert!(ops.load().is_err());
+        assert!(ops.entries().is_empty());
+        assert!(stale.exists());
+        newer.save().unwrap();
+        assert!(!stale.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A save that failed while it rewrote the list left the cut-off list and its copy; a later save
+    /// made its own copy durable and stopped before it removed the first. The load still takes the
+    /// copy the list was cut from, not the newer one.
+    #[test]
+    fn a_cut_off_list_is_recovered_past_a_later_saves_copy() {
+        let dir = crate::durable::scratch_dir("lists-two");
+        let file = dir.join("ops.json");
+        let mut first = OpList::new(&file);
+        first.load_str(r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
+        let mut later = OpList::new(&file);
+        later.load_str(r#"[{"uuid":"853c80ef-3c37-49fd-aa49-938b674adae6","name":"jeb_","level":3,"bypassesPlayerLimit":false}]"#).unwrap();
+        let first_bytes = first.to_json();
+        crate::durable::cut_off_write_in_place(&file, first_bytes.as_bytes());
+        let newer = crate::durable::cut_off_write_in_place(&file, later.to_json().as_bytes());
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&newer)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(60))
+            .unwrap();
+        // The later save never touched the list: it is still cut from the first save.
+        std::fs::write(&file, &first_bytes[..first_bytes.len() / 2]).unwrap();
+        let mut ops = OpList::new(&file);
+        ops.load().unwrap();
+        assert_eq!(ops.to_json(), first_bytes);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), first_bytes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// In a folder whose files cannot be listed (write and search, no read), the copies beside a
+    /// cut-off list cannot be told: a save fails and leaves the list and its copy as they are, rather
+    /// than staging a copy of its own and removing nothing, or the wrong thing.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_in_a_folder_that_cannot_be_listed_leaves_the_list_and_its_copy() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-unlisted");
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let mut ops = OpList::new(&file);
+        ops.load_str("[]").unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        // Root lists anything, so the folder can't be produced.
+        let unlisted = std::fs::read_dir(&dir).is_err();
+        let result = ops.save();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if unlisted {
+            assert!(result.is_err());
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                &saved.as_bytes()[..saved.len() / 2]
+            );
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), saved);
+            // The list, its lock file and the one copy: none staged.
+            assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy that cannot be read beside a list cut off to nothing may be the one it was cut from:
+    /// the load is an error rather than an empty list, and the save that follows a failed load (as a
+    /// dedicated server's start does) fails too, so the copy stays.
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_copy_is_an_error_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = crate::durable::scratch_dir("lists-unreadable-copy");
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        std::fs::write(&file, "").unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads anything, so the copy can't be made unreadable.
+        let unreadable = std::fs::read(&copy).is_err();
+        let mut ops = OpList::new(&file);
+        let loaded = ops.load();
+        let saved_after = ops.save();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+        if unreadable {
+            assert!(loaded.is_err());
+            assert!(saved_after.is_err());
+            assert_eq!(std::fs::read_to_string(&copy).unwrap(), saved);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A copy holding an entry the list would skip is not loaded.
+    #[test]
+    fn a_copy_with_an_invalid_entry_is_not_loaded() {
+        let dir = crate::durable::scratch_dir("lists-invalid");
+        let file = dir.join("ops.json");
+        let saved = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false},{"uuid":"not a uuid","name":"jeb_","level":4,"bypassesPlayerLimit":false}]"#;
+        let copy = crate::durable::cut_off_write_in_place(&file, saved.as_bytes());
+        let mut ops = OpList::new(&file);
+        assert!(ops.load().is_err());
+        assert!(ops.entries().is_empty());
+        assert!(copy.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The default list paths are bare file names: the first save creates the list, the next one
+    /// rewrites it, and it loads back.
+    #[test]
+    fn a_list_at_a_bare_file_name_saves_and_loads() {
+        let name = crate::durable::claim_bare_name("lists-bare");
+        struct Cleanup<'a>(&'a str);
+        impl Drop for Cleanup<'_> {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(self.0);
+                let _ = std::fs::remove_file(format!(".{}.lock", self.0));
+            }
+        }
+        let _cleanup = Cleanup(&name);
+        let notch = r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Notch","level":4,"bypassesPlayerLimit":false}]"#;
+        let mut ops = OpList::new(&name);
+        ops.load_str(notch).unwrap();
+        ops.save().unwrap();
+        ops.save().unwrap();
+        let mut loaded = OpList::new(&name);
+        loaded.load().unwrap();
+        assert_eq!(loaded.to_json(), ops.to_json());
+    }
+
     #[test]
     fn saves_like_gson() {
         let mut ops = OpList::new("/nonexistent/ops.json");
@@ -475,6 +958,94 @@ mod tests {
             "2026-10-12 08:00:00 +0000"
         );
         assert_eq!(parse_date("forever"), None);
+    }
+
+    /// `SimpleDateFormat("yyyy-MM-dd HH:mm:ss Z", Locale.ROOT).parse`, as `BanListEntry` and
+    /// `CachedUserNameToIdResolver` read their dates. Every value is what vanilla's own format gave for
+    /// "2026-10-12 08:00:00 <zone>" (a Java run on OpenJDK 25), None where it threw `ParseException`.
+    #[test]
+    fn parse_date_matches_simple_date_format() {
+        for (zone, millis) in [
+            ("+0000", Some(1791792000000)),
+            ("-0000", Some(1791792000000)),
+            ("+0200", Some(1791784800000)),
+            ("-1230", Some(1791837000000)),
+            ("+2359", Some(1791705660000)),
+            ("-2359", Some(1791878340000)),
+            ("+0059", Some(1791788460000)),
+            ("+2400", None),
+            ("+0075", None),
+            ("+020", None),
+            ("+02:00", None),
+            ("+02 00", None),
+            ("+02000", Some(1791784800000)),
+            ("+0200 extra", Some(1791784800000)),
+            ("+0200abc", Some(1791784800000)),
+            ("UTC", Some(1791792000000)),
+            ("utc", Some(1791792000000)),
+            ("UTCabc", Some(1791792000000)),
+            ("UTC+02:00", Some(1791792000000)),
+            ("GMT", Some(1791792000000)),
+            ("gmt", Some(1791792000000)),
+            ("GMTx", Some(1791792000000)),
+            ("GMT +02:00", Some(1791792000000)),
+            ("GMT+02:00", Some(1791784800000)),
+            ("gmt+02:00", Some(1791784800000)),
+            ("GMT+2:30", Some(1791783000000)),
+            ("GMT-5:30", Some(1791811800000)),
+            ("GMT+23:59", Some(1791705660000)),
+            ("GMT-23:59", Some(1791878340000)),
+            ("GMT-00:00", Some(1791792000000)),
+            ("GMT+12:00x", Some(1791748800000)),
+            ("GMT+02:005", Some(1791784800000)),
+            ("GMT+24:00", None),
+            ("GMT+2:60", None),
+            ("GMT+2", None),
+            ("GMT+02", None),
+            ("GMT+0200", None),
+            ("GMT+2:3", None),
+            ("GMT+002:00", None),
+            ("GMT+", None),
+            ("GMT+x", None),
+            ("Z", None),
+            ("UT", None),
+            ("CET", None),
+        ] {
+            assert_eq!(
+                parse_date(&format!("2026-10-12 08:00:00 {zone}")),
+                millis,
+                "{zone:?}"
+            );
+        }
+        // The zone comes after any run of spaces, as the date and the time do.
+        assert_eq!(
+            parse_date("2026-10-12 08:00:00  +0200"),
+            Some(1791784800000)
+        );
+        assert_eq!(parse_date("2026-10-12 08:00:00"), None);
+    }
+
+    #[test]
+    fn dates_too_far_out_are_none_not_wrapped() {
+        // Lenient overflow still works within range: month 13 is January of the next year.
+        assert_eq!(
+            parse_date("2026-13-01 00:00:00 +0000"),
+            parse_date("2027-01-01 00:00:00 +0000")
+        );
+        for text in [
+            "9223372036854775807-01-01 00:00:00 +0000",
+            "2026-9223372036854775807-01 00:00:00 +0000",
+            "2026-01-9223372036854775807 00:00:00 +0000",
+            "2026-01-01 9223372036854775807:00:00 +0000",
+            "2026-01-01 00:00:9223372036854775807 +0000",
+            "-9223372036854775808-01-01 00:00:00 +0000",
+            "300000001-01-01 00:00:00 +0000",
+            "2026--9223372036854775808-01 00:00:00 +0000",
+        ] {
+            assert_eq!(parse_date(text), None, "{text}");
+        }
+        // The far end of what milliseconds hold still parses (year 292 million).
+        assert!(parse_date("292000000-01-01 00:00:00 +0000").is_some());
     }
 
     #[test]
@@ -517,6 +1088,89 @@ mod tests {
         assert!(bans.add(ban.clone()));
         assert!(!bans.add(ban));
         assert_eq!(*said.lock().unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `StoredUserList.load` reads through Guava's UTF-8 reader: a byte that is not
+    /// UTF-8 becomes U+FFFD (vanilla's reader gave `0043 0061 0066 fffd` for `Caf\xE9`), so the entry is
+    /// kept, and the next save writes it back with the others instead of losing the file.
+    #[test]
+    fn a_byte_that_is_not_utf8_is_replaced_not_a_missing_file() {
+        let dir = std::env::temp_dir().join(format!("horizon-lists-latin1-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("whitelist.json");
+        let mut bytes = br#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Caf"#.to_vec();
+        bytes.extend(b"\xE9\"}]");
+        std::fs::write(&file, &bytes).unwrap();
+        let mut white = WhiteList::new(&file);
+        white.load().unwrap();
+        let names: Vec<String> = white
+            .entries()
+            .iter()
+            .map(|e| e.user.name.clone())
+            .collect();
+        assert_eq!(names, ["Caf\u{fffd}"]);
+        assert!(white.add(WhiteEntry {
+            user: NameAndId::offline("Kim")
+        }));
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert!(
+            saved.contains("Caf\u{fffd}") && saved.contains("Kim"),
+            "{saved}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Java's reader gives one U+FFFD for an encoded UTF-16 surrogate (`ED A0 80`, and its truncated
+    /// prefixes), where `String::from_utf8_lossy` gives two or three; both are read, not taken as missing.
+    #[test]
+    fn an_encoded_surrogate_is_one_replacement_as_java_reads_it() {
+        let dir = std::env::temp_dir().join(format!("horizon-lists-cesu-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("ops.json");
+        for (bytes, expected) in [
+            (&b"\xED\xA0\x80"[..], "\u{fffd}"),
+            (&b"\xED\xA0"[..], "\u{fffd}"),
+            (&b"\xED\xBFA"[..], "\u{fffd}A"),
+            (&b"Caf\xE9"[..], "Caf\u{fffd}"),
+        ] {
+            std::fs::write(&file, bytes).unwrap();
+            assert_eq!(
+                read_utf8(&std::fs::read(&file).unwrap()),
+                expected,
+                "{bytes:x?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `StoredUserList.load` only treats a missing path as a no-op: a path that exists but cannot
+    /// be read (here a directory in place of the JSON file) throws before the map is touched.
+    #[test]
+    fn a_list_that_cannot_be_read_is_an_error_and_keeps_its_entries() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-lists-unreadable-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("whitelist.json");
+        std::fs::write(
+            &file,
+            r#"[{"uuid":"069a79f4-44e9-4726-a5be-fca90e38aaf5","name":"Alex"}]"#,
+        )
+        .unwrap();
+        let mut white = WhiteList::new(&file);
+        white.load().unwrap();
+        assert_eq!(white.entries().len(), 1);
+
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        let error = white.load().unwrap_err();
+        assert!(error.contains("whitelist.json"), "{error}");
+        assert_eq!(white.entries().len(), 1, "the entries survive a read error");
+
+        let mut missing = WhiteList::new(dir.join("missing.json"));
+        missing.load().unwrap();
+        assert!(missing.is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 

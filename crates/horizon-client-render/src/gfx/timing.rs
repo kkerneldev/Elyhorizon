@@ -79,6 +79,12 @@ impl GpuTimer {
         if !device.features().contains(wgpu::Features::TIMESTAMP_QUERY) {
             return None;
         }
+        let inside_encoders = device
+            .features()
+            .contains(wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS);
+        if !inside_encoders && device.limits().max_compute_invocations_per_workgroup == 0 {
+            return None;
+        }
         let queries = device.create_query_set(&wgpu::QuerySetDescriptor {
             label: Some("Frame timestamps"),
             ty: wgpu::QueryType::Timestamp,
@@ -338,6 +344,7 @@ mod tests {
 
     #[test]
     fn successful_readback_releases_slot() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, _queue, mut timer)) = mapped_timer() else {
             eprintln!("Skipping GPU timer test: no timestamp-capable adapter");
             return;
@@ -353,6 +360,7 @@ mod tests {
 
     #[test]
     fn destroyed_readback_stops_timing_without_unmapping() {
+        let _gpu = crate::gfx::test_gpu::lock();
         let Some((device, queue, mut timer)) = mapped_timer() else {
             eprintln!("Skipping GPU timer test: no timestamp-capable adapter");
             return;

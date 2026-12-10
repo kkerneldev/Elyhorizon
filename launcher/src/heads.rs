@@ -37,6 +37,9 @@ pub fn parse_uuid(text: &str) -> Option<u128> {
 }
 
 /// The 8 by 8 face, row by row as RGBA, with the hat layer over it: what the tab list draws.
+/// The skin is read as the game reads it (`SkinTextureDownloader.processLegacySkin`,
+/// `process_legacy_skin` in horizon-client-render): the head has no transparency, and an old
+/// 64x32 skin whose hat layer is fully opaque has no hat.
 pub fn face(skin_png: &[u8]) -> Option<Vec<[u8; 4]>> {
     let skin = image::load_from_memory_with_format(skin_png, image::ImageFormat::Png)
         .ok()?
@@ -44,24 +47,34 @@ pub fn face(skin_png: &[u8]) -> Option<Vec<[u8; 4]>> {
     if skin.width() < 64 || skin.height() < 32 {
         return None;
     }
+    // `doNotchTransparencyHack`, for 64x32 skins only.
+    let no_hat =
+        skin.height() == 32 && (32..64).all(|x| (0..32).all(|y| skin.get_pixel(x, y).0[3] >= 128));
     let mut out = Vec::with_capacity(64);
     for y in 0..8 {
         for x in 0..8 {
-            let base = skin.get_pixel(8 + x, 8 + y).0;
+            let mut base = skin.get_pixel(8 + x, 8 + y).0;
+            base[3] = 255;
             let hat = skin.get_pixel(40 + x, 8 + y).0;
-            out.push(if hat[3] > 0 { hat } else { base });
+            out.push(if hat[3] > 0 && !no_hat { hat } else { base });
         }
     }
     Some(out)
 }
 
-/// The face of a player with a default skin, from the prepared game files in `resources`.
-pub fn default_face(resources: &Path, uuid: &str) -> Option<Vec<[u8; 4]>> {
+/// The default skin a player with `uuid` wears, as a file of the prepared game files in
+/// `resources`, and whether its arms are slim.
+pub fn default_skin_file(resources: &Path, uuid: &str) -> Option<(std::path::PathBuf, bool)> {
     let skin = default_skin(parse_uuid(uuid)?);
     let path = resources
         .join("assets/minecraft/textures/entity/player")
         .join(format!("{skin}.png"));
-    face(&std::fs::read(path).ok()?)
+    Some((path, skin.starts_with("slim/")))
+}
+
+/// The face of a player with a default skin, from the prepared game files in `resources`.
+pub fn default_face(resources: &Path, uuid: &str) -> Option<Vec<[u8; 4]>> {
+    face(&std::fs::read(default_skin_file(resources, uuid)?.0).ok()?)
 }
 
 fn profile_pixels(png: &[u8]) -> Option<Vec<[u8; 4]>> {
@@ -73,6 +86,12 @@ fn profile_pixels(png: &[u8]) -> Option<Vec<[u8; 4]>> {
     matches!(dimensions, (64, 32 | 64))
         .then(|| face(png))
         .flatten()
+}
+
+/// The whole skin PNG `profile_face` kept for `url` in `cache`, if it fetched it.
+pub fn cached_skin(url: &str, cache: &Path) -> Option<Vec<u8>> {
+    use sha1::{Digest, Sha1};
+    std::fs::read(cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())))).ok()
 }
 
 /// A signed-in profile's public skin, cached independently of its authentication tokens.
@@ -107,6 +126,57 @@ pub fn profile_face(
     (face, failed.get())
 }
 
+/// How long a skin URL the session server gave is trusted before it is asked again (a skin
+/// changed on minecraft.net shows within a day).
+const SESSION_SKIN_FOR: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+
+/// The skin URL Mojang's public session server lists for the profile `uuid` (32 hex digits), kept
+/// beside the cached skins for [`SESSION_SKIN_FOR`]. None when it has none (the default skin) or
+/// can't be reached.
+fn session_skin(
+    uuid: &str,
+    cache: &Path,
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<String> {
+    use base64::Engine;
+    if uuid.len() != 32 || !uuid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let file = cache.join(format!("{uuid}.skin-url"));
+    let fresh = std::fs::metadata(&file)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < SESSION_SKIN_FOR);
+    if fresh {
+        if let Ok(url) = std::fs::read_to_string(&file) {
+            return (!url.is_empty()).then_some(url);
+        }
+    }
+    let body = fetch(&format!(
+        "https://sessionserver.mojang.com/session/minecraft/profile/{uuid}"
+    ))?;
+    let profile: serde_json::Value = serde_json::from_slice(&body).ok()?;
+    let textures = profile["properties"]
+        .as_array()?
+        .iter()
+        .find(|p| p["name"] == "textures")?["value"]
+        .as_str()?;
+    let textures = base64::engine::general_purpose::STANDARD
+        .decode(textures)
+        .ok()?;
+    let textures: serde_json::Value = serde_json::from_slice(&textures).ok()?;
+    // No SKIN: the profile wears its default skin; remembered as such (empty) too.
+    let url = textures["textures"]["SKIN"]["url"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    if std::fs::create_dir_all(cache).is_ok() {
+        let _ = std::fs::write(&file, &url);
+    }
+    (!url.is_empty()).then_some(url)
+}
+
 fn profile_face_with(
     account: &crate::account::Account,
     cache: &Path,
@@ -114,7 +184,14 @@ fn profile_face_with(
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<Vec<[u8; 4]>> {
     use sha1::{Digest, Sha1};
-    if let Some((url, _)) = &account.skin {
+    // An account saved without its skin (signed in before skins were kept, or its profile
+    // answered without one) asks Mojang's session server, which needs no token.
+    let url = account
+        .skin
+        .as_ref()
+        .map(|(url, _)| url.clone())
+        .or_else(|| session_skin(&account.uuid, cache, fetch));
+    if let Some(url) = &url {
         // Public Minecraft texture URLs only; never send credentials to a skin host.
         let texture = url
             .strip_prefix("https://textures.minecraft.net/texture/")
@@ -175,6 +252,38 @@ mod tests {
         assert_eq!(face[1], [7, 8, 9, 255]);
     }
 
+    /// The face as the game reads the skin (`SkinTextureDownloader.processLegacySkin`): the head
+    /// has no transparency, and an old 64x32 skin whose hat layer is fully opaque wears no hat.
+    #[test]
+    fn the_face_is_read_as_the_game_reads_the_skin() {
+        let png = |skin: &image::RgbaImage| {
+            let mut png = Vec::new();
+            skin.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+                .unwrap();
+            png
+        };
+        let opaque_hat = |height: u32| {
+            let mut skin = image::RgbaImage::new(64, height);
+            for x in 32..64 {
+                for y in 0..32 {
+                    skin.put_pixel(x, y, image::Rgba([9, 9, 9, 255]));
+                }
+            }
+            skin.put_pixel(8, 8, image::Rgba([1, 2, 3, 255]));
+            skin.put_pixel(9, 8, image::Rgba([4, 5, 6, 0]));
+            skin
+        };
+        let mut old = opaque_hat(32);
+        let read = face(&png(&old)).unwrap();
+        assert_eq!(read[0], [1, 2, 3, 255]);
+        assert_eq!(read[1], [4, 5, 6, 255]);
+        // One see-through pixel in the hat layer keeps the hat.
+        old.put_pixel(63, 31, image::Rgba([0, 0, 0, 0]));
+        assert_eq!(face(&png(&old)).unwrap()[0], [9, 9, 9, 255]);
+        // A 64x64 skin keeps an opaque hat.
+        assert_eq!(face(&png(&opaque_hat(64))).unwrap()[0], [9, 9, 9, 255]);
+    }
+
     #[test]
     fn profile_heads_are_cached_by_skin_and_work_offline() {
         let dir = std::env::temp_dir().join(format!(
@@ -224,6 +333,64 @@ mod tests {
             )
             .unwrap();
         assert!(profile_pixels(&oversized).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_account_saved_without_its_skin_asks_the_session_server() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!(
+            "hz-profile-session-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut skin = image::RgbaImage::new(64, 64);
+        skin.put_pixel(8, 8, image::Rgba([90, 80, 70, 255]));
+        let mut png = Vec::new();
+        skin.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let uuid = "069a79f444e94726a5befca90e38aaf5";
+        let textures = base64::engine::general_purpose::STANDARD.encode(
+            r#"{"textures":{"SKIN":{"url":"http://textures.minecraft.net/texture/ab12"}}}"#,
+        );
+        let session = format!(
+            r#"{{"id":"{uuid}","name":"Notch","properties":[{{"name":"textures","value":"{textures}"}}]}}"#
+        );
+        let asked = std::cell::RefCell::new(Vec::new());
+        let fetch = |url: &str| {
+            asked.borrow_mut().push(url.to_owned());
+            if url.contains("sessionserver.mojang.com") {
+                Some(session.clone().into_bytes())
+            } else if url == "http://textures.minecraft.net/texture/ab12" {
+                Some(png.clone())
+            } else {
+                None
+            }
+        };
+        let account = crate::account::Account {
+            name: "Notch".into(),
+            uuid: uuid.into(),
+            skin: None,
+            cape: None,
+        };
+        // No default skins in `resources`: the face can only be the session's skin.
+        let none = dir.join("no-resources");
+        let head = profile_face_with(&account, &dir, &none, &fetch).unwrap();
+        assert_eq!(head[0], [90, 80, 70, 255]);
+        assert_eq!(
+            asked.borrow()[0],
+            format!("https://sessionserver.mojang.com/session/minecraft/profile/{uuid}")
+        );
+        // Asked once: the URL and the skin are kept.
+        asked.borrow_mut().clear();
+        assert_eq!(profile_face_with(&account, &dir, &none, &fetch), Some(head));
+        assert!(asked.borrow().is_empty(), "{:?}", asked.borrow());
+        // Offline, with nothing kept: no face, so the launcher draws its user icon.
+        let fresh = dir.join("fresh");
+        assert!(profile_face_with(&account, &fresh, &none, &|_| None).is_none());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

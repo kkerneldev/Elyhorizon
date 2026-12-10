@@ -37,6 +37,33 @@ fn name(n: &str) -> Tag {
 }
 
 #[test]
+fn active_worlds_cannot_be_backed_up_copied_or_deleted() {
+    let home = scratch("active-lock");
+    let dir = world(&home, "Active", vec![("LevelName", name("Active"))]);
+    let w = find(&home, "Active").unwrap();
+    let game = fs::File::options()
+        .write(true)
+        .open(dir.join(LOCK))
+        .unwrap();
+    game.try_lock().unwrap();
+
+    assert!(backup(&home, &w).is_err());
+    assert!(copy(&w).is_err());
+    assert!(delete(&w).is_err());
+    assert!(!home.join("backups").exists());
+    assert!(!home.join("saves/Active (1)").exists());
+    assert_eq!(fs::read(dir.join("region/r.0.0.mca")).unwrap(), [7u8; 1000]);
+
+    // As the game does when it closes; dropping alone could leave it held by a process another
+    // test is starting.
+    game.unlock().unwrap();
+    drop(game);
+    assert!(backup(&home, &w).unwrap().is_file());
+    assert!(copy(&w).unwrap().path.is_dir());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
 fn lists_what_each_world_is() {
     let home = scratch("list");
     let survival = world(
@@ -91,6 +118,40 @@ fn lists_what_each_world_is() {
     assert_eq!(all[2].mode, "Creative");
     assert_eq!(find(&home, "my SURVIVAL").unwrap().folder, "Survival");
     assert!(find(&home, "nope").is_err());
+    fs::remove_dir_all(&home).unwrap();
+}
+
+/// A world's picture is drawn made small, and one wider than any GPU's texture limit (20000 × 1,
+/// under a kilobyte) not at all: GPUI's atlas added a max-size texture for it on every frame.
+#[test]
+fn a_world_picture_is_drawn_small_or_not_at_all() {
+    let home = scratch("pictures");
+    let dir = world(&home, "W", vec![("LevelName", name("W"))]);
+    assert_eq!(icon_picture(&dir), None);
+    fs::write(dir.join("icon.png"), crate::test_support::png(20000, 1)).unwrap();
+    assert_eq!(icon_picture(&dir), None);
+    fs::write(dir.join("icon.png"), crate::test_support::png(64, 64)).unwrap();
+    let icon = icon_picture(&dir).unwrap();
+    assert_eq!(crate::test_support::dimensions(&icon), (64, 64));
+    fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn a_last_played_that_cannot_be_a_time_lists_the_world_with_its_files_time() {
+    let home = scratch("bad-last-played");
+    // i64::MAX milliseconds overflows SystemTime on Windows and every date format.
+    for (folder, millis) in [("Huge", i64::MAX), ("Negative", -5_000)] {
+        world(&home, folder, vec![("LastPlayed", Tag::Long(millis))]);
+    }
+
+    let all = list(&home);
+    assert_eq!(all.len(), 2);
+    for w in &all {
+        let changed = fs::metadata(w.path.join("level.dat"))
+            .and_then(|m| m.modified())
+            .unwrap();
+        assert_eq!(w.last_played, changed, "{}", w.folder);
+    }
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -157,4 +218,56 @@ fn a_copy_gets_the_next_free_name_in_its_folder_and_level_dat() {
         ("Named (1)", "Named (1)")
     );
     fs::remove_dir_all(&home).unwrap();
+}
+
+#[test]
+fn the_mods_a_world_was_saved_with_are_read_and_matched() {
+    let home = scratch("saved-mods");
+    let record = |id: &str| Tag::compound([("ModId", name(id)), ("ModVersion", name("1.0.0"))]);
+    let dir = home.join("saves").join("Home");
+    fs::create_dir_all(&dir).unwrap();
+    let root = Tag::compound([
+        ("Data", Tag::compound([("LevelName", name("Home"))])),
+        (
+            "fml",
+            Tag::compound([("LoadingModList", Tag::List(vec![record("greeter")]))]),
+        ),
+        (
+            "horizon",
+            Tag::compound([("ContentModList", Tag::List(vec![record("bricks")]))]),
+        ),
+    ]);
+    let bytes = nbt::write_named(
+        &nbt::NamedTag {
+            name: "".into(),
+            tag: root,
+        },
+        Limits::default(),
+    )
+    .unwrap();
+    fs::write(dir.join("level.dat"), bytes).unwrap();
+    world(&home, "Plain", vec![("LevelName", name("Plain"))]);
+    let all = list(&home);
+    let home_world = all.iter().find(|w| w.folder == "Home").unwrap();
+    assert_eq!(home_world.mods, ["greeter", "bricks"]);
+    let plain = all.iter().find(|w| w.folder == "Plain").unwrap();
+    assert!(plain.mods.is_empty());
+    let at_stake = saved_with(&all, &["greeter".into(), "other".into()]);
+    assert_eq!(at_stake.len(), 1);
+    assert_eq!(at_stake[0].0.name, "Home");
+    assert_eq!(at_stake[0].1, ["greeter"]);
+    assert!(saved_with(&all, &["other".into()]).is_empty());
+    fs::remove_dir_all(home).unwrap();
+}
+
+#[test]
+fn a_level_dat_over_the_cap_is_not_read() {
+    let home = scratch("huge-level");
+    let path = home.join("level.dat");
+    fs::File::create(&path)
+        .unwrap()
+        .set_len(crate::instances::MAX_LEVEL_DAT + 1)
+        .unwrap();
+    assert!(level_dat(&path).is_none());
+    fs::remove_dir_all(home).unwrap();
 }

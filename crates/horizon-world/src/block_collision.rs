@@ -97,33 +97,47 @@ impl<'r> BlockCollisionRegistry<'r> {
         for index in 0..cached.registry().len() {
             let id = BlockStateId(index as u32);
             let state = cached.registry().state(id).unwrap();
-            let large = cached.cached_shape(id)?.is_none_or(|shape| {
+            let mut large = cached.cached_shape(id)?.is_none_or(|shape| {
                 Axis::ALL
                     .into_iter()
                     .any(|axis| shape.min(axis) < 0.0 || shape.max(axis) > 1.0)
             });
             if let Some(rule) = ScaffoldingCollision::from_state(state)? {
                 contextual.insert(id, ContextualRule::Scaffolding(rule));
+            } else if cached.is_scaffolding_collision(id) {
+                contextual.insert(
+                    id,
+                    ContextualRule::Scaffolding(ScaffoldingCollision::supported()),
+                );
             } else if let Some(rule) = LiquidCollision::from_state(state)? {
                 contextual.insert(id, ContextualRule::Liquid(rule));
             } else if state.name == "minecraft:powder_snow" {
                 contextual.insert(id, ContextualRule::PowderSnow);
             }
+            let mut declared_collision = false;
+            let mut declared_nonempty = false;
+            for shape in cached.collision_variants(id) {
+                declared_collision = true;
+                declared_nonempty |= !shape.is_empty();
+                large |= Axis::ALL
+                    .into_iter()
+                    .any(|axis| shape.min(axis) < 0.0 || shape.max(axis) > 1.0);
+            }
             // No contextual rule and an empty cached shape: empty everywhere.
-            let empty = !contextual.contains_key(&id)
+            let empty = !declared_nonempty
+                && !contextual.contains_key(&id)
                 && cached.cached_shape(id)?.is_some_and(VoxelShape::is_empty);
             scan_flags.push(
                 u8::from(large)
                     | (u8::from(state.name == "minecraft:moving_piston") << 1)
                     | (u8::from(empty) << 2)
-                    | (u8::from(contextual.contains_key(&id)) << 3),
+                    | (u8::from(contextual.contains_key(&id) || declared_collision) << 3),
             );
-            if cached.cached_shape(id)?.is_none() {
-                if let Some(rule) =
+            if cached.cached_shape(id)?.is_none()
+                && let Some(rule) =
                     DynamicSupport::from_state(cached.registry().state(id).unwrap())?
-                {
-                    dynamic.insert(id, rule);
-                }
+            {
+                dynamic.insert(id, rule);
             }
         }
         let pistons = PistonBlockBindings::new(cached.registry()).ok();
@@ -164,6 +178,14 @@ impl<'r> BlockCollisionRegistry<'r> {
         self.scan_flags
             .get(state.0 as usize)
             .is_none_or(|flags| flags & 4 == 0)
+    }
+    /// Whether `state` has a contextual collision rule (scaffolding, a liquid, powder snow):
+    /// its shape with an entity's context may differ from the cached one. States outside the
+    /// registry count.
+    pub fn has_context_rule(&self, state: BlockStateId) -> bool {
+        self.scan_flags
+            .get(state.0 as usize)
+            .is_none_or(|flags| flags & 8 != 0)
     }
     /// Whether a scan keeps `state` in the cells around its box: a large
     /// collision shape or a moving piston. States outside the registry count.
@@ -213,6 +235,13 @@ impl<'r> BlockCollisionRegistry<'r> {
             .scan_flags
             .get(state.0 as usize)
             .is_none_or(|flags| flags & 8 != 0);
+        if contextual
+            && let Some(shape) = self
+                .cached
+                .context_collision_shape(state, context.entity_kind())
+        {
+            return Ok(shape.clone());
+        }
         match contextual.then(|| self.contextual.get(&state)).flatten() {
             Some(ContextualRule::Scaffolding(rule)) => Ok(rule.shape(context, position)),
             Some(ContextualRule::Liquid(rule)) => rule
@@ -235,6 +264,16 @@ pub struct ScaffoldingCollision {
     bottom: bool,
 }
 impl ScaffoldingCollision {
+    /// Supported scaffolding collision (`supported = true, bottom = false`) for declared mod
+    /// blocks that opt into scaffolding-style collision without vanilla `distance`/`bottom`
+    /// properties.
+    pub const fn supported() -> Self {
+        Self {
+            supported: true,
+            bottom: false,
+        }
+    }
+
     pub fn from_state(state: &crate::chunk::BlockState) -> io::Result<Option<Self>> {
         if state.name != "minecraft:scaffolding" {
             return Ok(None);
@@ -287,5 +326,38 @@ impl ScaffoldingCollision {
             }
         }
         VoxelShape::empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::collision_context::CollisionContext;
+    use horizon_core::position::BlockPos;
+
+    #[test]
+    fn supported_scaffolding_collision_supports_from_above_and_opens_when_descending() {
+        let rule = ScaffoldingCollision::supported();
+        let pos = BlockPos::new(0, 64, 0);
+        let standing_above = CollisionContext::position(65.0);
+        assert!(
+            !rule.shape(&standing_above, pos).is_empty(),
+            "standing above non-descending should be supported"
+        );
+        let descending = standing_above.with_descending(true);
+        assert!(
+            rule.shape(&descending, pos).is_empty(),
+            "descending from above should pass through"
+        );
+        let inside = CollisionContext::position(64.2);
+        assert!(
+            rule.shape(&inside, pos).is_empty(),
+            "climbing inside should have empty collision"
+        );
+        assert!(
+            rule.shape(&CollisionContext::placement(None), pos)
+                .is_empty(),
+            "placement context should have empty collision"
+        );
     }
 }

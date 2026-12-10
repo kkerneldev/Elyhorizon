@@ -3,9 +3,13 @@
 //! is mid-tick, preserving damage callbacks and the following timer reset.
 use crate::{
     Result,
-    health::{Attributes, Environment, HealthEvent, HealthResources, HealthRules, State, Updates},
+    health::{
+        Attributes, DamageLevel, Environment, HealthEvent, HealthResources, HealthRules, State,
+        Updates,
+    },
     motion::{MotionEvent, PlayerMotion},
 };
+use horizon_world::native_load_context::LoopContext;
 use horizon_world::{
     food::{Difficulty, FoodData, FoodWorld},
     player_health::{PlayerAttributeHealth, PlayerFloatIds},
@@ -14,10 +18,16 @@ use horizon_world::{
 };
 
 /// A living entity is about to heal. Mods may change the amount or cancel.
-/// `entity` identifies the affected entity. 358.
+/// `entity` identifies the affected entity.
 #[inline(never)]
-pub fn native_living_heal(entity: u32, amount: &mut f32, cancel: &mut bool) {
-    crate::native_client_hooks::living_heal(entity, amount, cancel);
+pub fn native_living_heal(context: &LoopContext, entity: u32, amount: &mut f32, cancel: &mut bool) {
+    crate::native_client_hooks::living_heal(context, entity, amount, cancel);
+}
+
+/// A living entity healed by `amount` for `cause` (`living_heal_cause`, listen only).
+#[inline(never)]
+pub fn native_living_heal_cause(context: &LoopContext, entity: u32, cause: &str, amount: f32) {
+    crate::native_client_hooks::living_heal_cause(context, entity, cause, amount);
 }
 
 impl PlayerMotion {
@@ -32,7 +42,11 @@ impl PlayerMotion {
     /// ServerPlayer.tickRegeneration, dispatched from Player.aiStep before
     /// inventory and living movement. The separately invoked food tick follows
     /// movement in ServerPlayer.doTick.
-    pub fn peaceful_regeneration(&mut self, rules: HealthRules) -> Result<()> {
+    pub fn peaceful_regeneration(
+        &mut self,
+        context: &LoopContext,
+        rules: HealthRules,
+    ) -> Result<()> {
         if rules.difficulty != Difficulty::Peaceful || !rules.natural_regeneration {
             return Ok(());
         }
@@ -42,7 +56,7 @@ impl PlayerMotion {
             if health < maximum {
                 let mut amount = 1.0;
                 let mut cancel = false;
-                native_living_heal(self.entity_id as u32, &mut amount, &mut cancel);
+                native_living_heal(context, self.entity_id as u32, &mut amount, &mut cancel);
                 if !cancel {
                     let h = &mut self.health;
                     let mut observer = Updates(&mut self.events);
@@ -54,6 +68,12 @@ impl PlayerMotion {
                         &mut observer,
                     )?
                     .heal(amount)?;
+                    native_living_heal_cause(
+                        context,
+                        self.entity_id as u32,
+                        "regeneration",
+                        amount,
+                    );
                 }
             }
             let saturation = self.health.food.saturation;
@@ -66,13 +86,24 @@ impl PlayerMotion {
         }
         Ok(())
     }
-    pub fn food_tick(&mut self, resources: &HealthResources, rules: HealthRules) -> Result<()> {
+    /// `FoodData.tick` in `level`, where starvation hurts.
+    pub fn food_tick(
+        &mut self,
+        context: &LoopContext,
+        level: &mut DamageLevel<'_>,
+        resources: &HealthResources,
+        rules: HealthRules,
+    ) -> Result<()> {
         if self.client_side {
             return Ok(());
         }
+        let victim = self.victim();
         let h = &mut self.health;
         let mut world = TickWorld {
+            context,
+            level: level.reborrow(),
             entity: self.entity_id,
+            victim,
             resources,
             rules,
             invulnerable: self.invulnerable || self.spectator,
@@ -86,12 +117,17 @@ impl PlayerMotion {
             sync_velocity: &mut h.sync_velocity,
             game_time: h.game_time,
             events: &mut self.events,
+            status: &self.status,
+            random: &mut self.random,
         };
         h.food.tick(&mut world)
     }
 }
 struct TickWorld<'a> {
+    context: &'a LoopContext,
+    level: DamageLevel<'a>,
     entity: i32,
+    victim: crate::health::Victim,
     resources: &'a HealthResources,
     rules: HealthRules,
     invulnerable: bool,
@@ -105,6 +141,13 @@ struct TickWorld<'a> {
     sync_velocity: &'a mut bool,
     game_time: i64,
     events: &'a mut Vec<MotionEvent>,
+    /// Resistance, fire resistance and armor protection (effects.rs): the
+    /// starvation hurt is a `LivingEntity.hurtServer` like any other, so its
+    /// `onMobHurt` (Infested) and magic absorb see them.
+    /// Borrowed: the food tick runs for every player every tick, and only
+    /// a starvation hurt needs its own copy.
+    status: &'a crate::effects::StatusFlags,
+    random: &'a mut horizon_core::random::EntityRandom,
 }
 impl FoodWorld for TickWorld<'_> {
     type Error = Box<dyn std::error::Error>;
@@ -119,31 +162,40 @@ impl FoodWorld for TickWorld<'_> {
         Ok(self.rules.natural_regeneration)
     }
     fn is_hurt(&mut self, _: &mut FoodData) -> Result<bool> {
-        let mut observer = Updates(self.events);
-        Ok(PlayerAttributeHealth::new(
-            self.attributes,
-            self.data,
-            self.ids,
-            *self.dead,
-            &mut observer,
-        )?
-        .is_hurt()?)
+        let health = self
+            .data
+            .get(self.ids.health)
+            .expect("validated health field");
+        if health <= 0.0 || health.is_nan() {
+            return Ok(false);
+        }
+        let max_health = self
+            .attributes
+            .value_of(
+                "minecraft:max_health",
+                horizon_world::attribute_map::ValueKind::Computed,
+            )
+            .map_err(|e| std::io::Error::other(format!("player health attribute lookup: {e:?}")))?
+            as f32;
+        Ok(health < max_health)
     }
     fn heal(&mut self, _: &mut FoodData, mut amount: f32) -> Result<()> {
         let mut cancel = false;
-        native_living_heal(self.entity as u32, &mut amount, &mut cancel);
+        native_living_heal(self.context, self.entity as u32, &mut amount, &mut cancel);
         if cancel {
             return Ok(());
         }
         let mut observer = Updates(self.events);
-        Ok(PlayerAttributeHealth::new(
+        PlayerAttributeHealth::new(
             self.attributes,
             self.data,
             self.ids,
             *self.dead,
             &mut observer,
         )?
-        .heal(amount)?)
+        .heal(amount)?;
+        native_living_heal_cause(self.context, self.entity as u32, "satiated", amount);
+        Ok(())
     }
     fn health(&mut self, _: &mut FoodData) -> Result<f32> {
         Ok(self
@@ -152,22 +204,22 @@ impl FoodWorld for TickWorld<'_> {
             .expect("validated health field"))
     }
     fn hurt_starvation(&mut self, _: (), food: &mut FoodData, amount: f32) -> Result<()> {
-        // FoodData still ticks after a mode switch with an empty food bar, but
-        // Player.hurtServer rejects starvation for invulnerable abilities.
-        if self.invulnerable {
-            return Ok(());
-        }
         let id = self
             .resources
             .damage
             .id("minecraft:starve")
             .expect("validated starvation source");
-        self.events
-            .push(MotionEvent::Health(HealthEvent::StarvationDamage(amount)));
         let mut environment = Environment {
+            level: self.level.reborrow(),
+            invulnerability_checked: None,
+            can_harm_player: true,
             entity: self.entity,
+            victim: self.victim,
             causing: 0,
-            invulnerable: false,
+            invulnerable: self.invulnerable,
+            permanently_invulnerable: false,
+            invulnerable_time: false,
+            creative_source: false,
             client_loaded: self.client_loaded,
             rules: self.rules,
             source: self
@@ -175,24 +227,34 @@ impl FoodWorld for TickWorld<'_> {
                 .damage
                 .source::<()>(id, None, None, None)
                 .expect("validated starvation source"),
+            weapon: None,
+            random: self.random,
             living_cause: false,
             events: self.events,
             dead: self.dead,
             sync_velocity: self.sync_velocity,
             game_time: self.game_time,
-            status: Default::default(),
+            status: std::borrow::Cow::Owned(self.status.clone()),
+            helmet: false,
             blocking: None,
             blocked: 0.0,
+            shield_damage: 0,
+            blocking_item_used: false,
             fully_blocked: false,
             block_sound: false,
             knocked: false,
             totem: false,
+            totem_off_hand: false,
             totem_fired: false,
             canceled: false,
+            dealt: 0.0,
         };
         if ServerPlayerCombat::new(self.attributes, self.data, food, self.ids, &mut environment)?
             .hurt(self.hurt, amount)?
         {
+            environment
+                .events
+                .push(MotionEvent::Health(HealthEvent::StarvationDamage(amount)));
             *self.hurt_animation_time = self.hurt.hurt_time;
         }
         Ok(())

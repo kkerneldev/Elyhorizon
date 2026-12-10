@@ -3,10 +3,106 @@
 //! and `ModelBlockRenderer`'s integer colour arithmetic (`ARGB.gray`,
 //! `scaleRGB`, `multiply`).
 use super::{Info, Padded, pi};
+use crate::models::catalog::QuadShape;
 use horizon_assets::model::Direction as D;
 
 /// `LightCoordsUtil.FULL_BRIGHT`.
 pub(super) const FULL_BRIGHT: u32 = 0x00F0_00F0;
+
+/// Per-state AO and light facts read on every neighbour sample inside
+/// [`ambient_occlusion`], packed into a single byte so the full block-state
+/// table (~28 KiB) fits in L1D cache instead of striding across `Info` (~3 MiB).
+///
+/// Bit layout:
+/// - bits 0..4: `emission` (`0..=15`)
+/// - bit 4: `shade_is_dark` (`0.2` when set, `1.0` when clear)
+/// - bit 5: `permeable` (`isLightPermeable`)
+/// - bit 6: `solid` (`isSolidRender`)
+/// - bit 7: `emissive` (`emissiveRendering`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct AoInfo(u8);
+
+impl AoInfo {
+    const EMISSION_MASK: u8 = 0x0F;
+    const SHADE_DARK: u8 = 1 << 4;
+    const PERMEABLE: u8 = 1 << 5;
+    const SOLID: u8 = 1 << 6;
+    const EMISSIVE: u8 = 1 << 7;
+
+    /// Packs `info` into one byte when `emission <= 15` and `shade` is one of
+    /// vanilla's two `getShadeBrightness` values (`0.2` or `1.0`). Returns
+    /// `None` otherwise so the caller falls back to reading full `Info`.
+    pub(super) fn from_info(info: &Info) -> Option<Self> {
+        if info.emission > 15 {
+            return None;
+        }
+        let shade_dark = if info.shade.to_bits() == 0.2f32.to_bits() {
+            Self::SHADE_DARK
+        } else if info.shade.to_bits() == 1.0f32.to_bits() {
+            0
+        } else {
+            return None;
+        };
+        let bits = info.emission
+            | shade_dark
+            | if info.permeable { Self::PERMEABLE } else { 0 }
+            | if info.solid { Self::SOLID } else { 0 }
+            | if info.emissive { Self::EMISSIVE } else { 0 };
+        Some(Self(bits))
+    }
+
+    /// Builds the compact AO table for all states in `info`, or returns an empty
+    /// vector if any state cannot be represented losslessly in one byte.
+    pub(super) fn build_table(info: &[Info]) -> Vec<Self> {
+        let mut table = Vec::with_capacity(info.len());
+        for state in info {
+            let Some(packed) = Self::from_info(state) else {
+                return Vec::new();
+            };
+            table.push(packed);
+        }
+        table
+    }
+
+    #[inline]
+    pub(super) const fn emission(self) -> u8 {
+        self.0 & Self::EMISSION_MASK
+    }
+
+    #[inline]
+    pub(super) const fn shade(self) -> f32 {
+        if self.0 & Self::SHADE_DARK != 0 {
+            0.2
+        } else {
+            1.0
+        }
+    }
+
+    #[inline]
+    pub(super) const fn permeable(self) -> bool {
+        self.0 & Self::PERMEABLE != 0
+    }
+
+    #[inline]
+    pub(super) const fn solid(self) -> bool {
+        self.0 & Self::SOLID != 0
+    }
+
+    #[inline]
+    pub(super) const fn emissive(self) -> bool {
+        self.0 & Self::EMISSIVE != 0
+    }
+
+    /// `LightCoordsUtil.getLightCoords` from a stored light byte (`sky << 4 | block`).
+    #[inline]
+    pub(super) fn packed_coords(self, packed: u8) -> u32 {
+        if self.emissive() {
+            return FULL_BRIGHT;
+        }
+        let block = u32::from((packed & 15).max(self.emission()));
+        block << 4 | u32::from(packed >> 4) << 20
+    }
+}
 
 /// `CardinalLighting.DEFAULT`/`NETHER` by face.
 pub(super) fn cardinal(nether: bool, face: D) -> f32 {
@@ -19,27 +115,42 @@ pub(super) fn cardinal(nether: bool, face: D) -> f32 {
         D::West | D::East => 0.6,
     }
 }
+/// A face's brightness when a shader pack lights the faces (`Mesher::shader_pack_lighting`): no
+/// directional shading, every face at the dimension's up-face value (1.0, the Nether's 0.9).
+/// Our probe pack's Iris 1.11.7 values fit this: 0.9 on every Nether face, 1.0 in the overworld.
+pub(super) fn pack_flat(nether: bool) -> f32 {
+    cardinal(nether, D::Up)
+}
+/// The normals of `D`'s variants, in the order [`ADJACENCY`] is indexed by.
+const NORMALS: [[i32; 3]; 6] = [
+    [0, -1, 0],
+    [0, 1, 0],
+    [0, 0, -1],
+    [0, 0, 1],
+    [-1, 0, 0],
+    [1, 0, 0],
+];
 fn normal(face: D) -> [i32; 3] {
-    match face {
-        D::Down => [0, -1, 0],
-        D::Up => [0, 1, 0],
-        D::North => [0, 0, -1],
-        D::South => [0, 0, 1],
-        D::West => [-1, 0, 0],
-        D::East => [1, 0, 0],
-    }
+    NORMALS[face as usize]
 }
 pub(super) fn step(p: [i32; 3], face: D) -> [i32; 3] {
     let n = normal(face);
     [p[0] + n[0], p[1] + n[1], p[2] + n[2]]
 }
-fn state<'a>(pad: &Padded, info: &'a [Info], p: [i32; 3]) -> &'a Info {
-    &info[pad.blocks[pi(p[0], p[1], p[2])] as usize]
+/// The block state of the padded cell at index `i` (see `pi`, `step_index`).
+#[inline]
+pub(super) fn state_at<'a>(pad: &Padded, info: &'a [Info], i: usize) -> &'a Info {
+    &info[pad.blocks[i] as usize]
 }
 /// `LightCoordsUtil.getLightCoords`: light at `p` as seen through `state`
 /// (block level << 4 | sky level << 20).
 pub(super) fn coords(pad: &Padded, state: &Info, p: [i32; 3]) -> u32 {
     packed_coords(state, pad.light[pi(p[0], p[1], p[2])])
+}
+/// `coords` of the cell at index `i`, as seen through `state`.
+#[inline]
+pub(super) fn coords_at(pad: &Padded, state: &Info, i: usize) -> u32 {
+    packed_coords(state, pad.light[i])
 }
 /// `coords` of a stored light byte (sky level << 4 | block level).
 pub(super) fn packed_coords(state: &Info, packed: u8) -> u32 {
@@ -53,13 +164,13 @@ pub(super) fn packed_coords(state: &Info, packed: u8) -> u32 {
 pub(super) fn max_coords(a: u32, b: u32) -> u32 {
     (a >> 4 & 15).max(b >> 4 & 15) << 4 | (a >> 20 & 15).max(b >> 20 & 15) << 20
 }
-/// `LightCoordsUtil.lightCoordsWithEmission` (a quad's element light emission).
-pub(super) fn with_emission(coords: u32, emission: u8) -> u32 {
-    if emission == 0 {
+/// `LightCoordsUtil.lightCoordsWithEmission` (a quad's element light emission), with
+/// NeoForge's separate block and sky minimums: `[emission; 2]` is vanilla's.
+pub(super) fn with_min(coords: u32, [block, sky]: [u8; 2]) -> u32 {
+    if block == 0 && sky == 0 {
         return coords;
     }
-    let e = u32::from(emission);
-    (coords >> 4 & 15).max(e) << 4 | (coords >> 20 & 15).max(e) << 20
+    (coords >> 4 & 15).max(u32::from(block)) << 4 | (coords >> 20 & 15).max(u32::from(sky)) << 20
 }
 /// `LightCoordsUtil.smoothBlend`: zero samples take the centre; samples without
 /// sky light borrow the centre's sky.
@@ -232,64 +343,21 @@ const ADJACENCY: [Adjacency; 6] = [
     adjacency(D::West),
     adjacency(D::East),
 ];
-/// `prepareQuadShape`: the quad's bounds, whether it is partial (smaller than
-/// the block face) and whether it is cubic (flush with the block boundary, or
-/// flat on a full collision shape).
-struct Shape {
-    bounds: [f32; 12],
-    partial: bool,
-    cubic: bool,
-}
-fn shape(positions: &[[f32; 3]; 4], face: D, full: bool) -> Shape {
-    let (mut min, mut max) = ([32f32; 3], [-32f32; 3]);
-    for p in positions {
-        for i in 0..3 {
-            min[i] = min[i].min(p[i]);
-            max[i] = max[i].max(p[i]);
-        }
-    }
-    let mut bounds = [0f32; 12];
-    for (index, value) in [
-        (WEST, min[0]),
-        (EAST, max[0]),
-        (DOWN, min[1]),
-        (UP, max[1]),
-        (NORTH, min[2]),
-        (SOUTH, max[2]),
-    ] {
-        bounds[index as usize] = value;
-        bounds[index as usize + 6] = 1.0 - value;
-    }
-    let (lo, hi) = (1.0e-4f32, 0.9999f32);
-    let partial = |a: usize, b: usize| min[a] >= lo || min[b] >= lo || max[a] <= hi || max[b] <= hi;
-    let (partial, cubic) = match face {
-        D::Down => (partial(0, 2), min[1] == max[1] && (min[1] < lo || full)),
-        D::Up => (partial(0, 2), min[1] == max[1] && (max[1] > hi || full)),
-        D::North => (partial(0, 1), min[2] == max[2] && (min[2] < lo || full)),
-        D::South => (partial(0, 1), min[2] == max[2] && (max[2] > hi || full)),
-        D::West => (partial(1, 2), min[0] == max[0] && (min[0] < lo || full)),
-        D::East => (partial(1, 2), min[0] == max[0] && (max[0] > hi || full)),
-    };
-    Shape {
-        bounds,
-        partial,
-        cubic,
-    }
+fn shape(positions: &[[f32; 3]; 4], face: D, full: bool) -> QuadShape {
+    QuadShape::new(positions, face, full)
 }
 /// `prepareQuadFlat` for a quad without a cull face: light from the
-/// neighbour when the quad is flush with the face, else from the block itself.
-pub(super) fn flat(
+/// neighbour when the quad is flush with the face (cubic), else from the block
+/// itself. `shape` is the quad's baked [`QuadShape`].
+pub(super) fn flat_shaped(
     pad: &Padded,
     own: &Info,
     pos: [i32; 3],
-    positions: &[[f32; 3]; 4],
     face: D,
+    shape: &QuadShape,
 ) -> u32 {
-    coords(
-        pad,
-        own,
-        flat_position(pos, positions, face, None, own.full),
-    )
+    let at = if shape.cubic { step(pos, face) } else { pos };
+    coords(pad, own, at)
 }
 /// Where `tesselateFlat` reads the light of a quad of a block at `pos`: the
 /// neighbour on its cull face, else `prepareQuadFlat`'s choice (the neighbour
@@ -308,33 +376,152 @@ pub(super) fn flat_position(
         None => pos,
     }
 }
-/// `prepareQuadAmbientOcclusion`: per-vertex AO brightness (before `ARGB.gray`)
-/// and smooth light coords, by vertex index.
-pub(super) fn ambient_occlusion(
+/// A face's AO sample offsets from the sample base, in `pi` index space, so a
+/// sample is `base + offset` rather than a `pi` per coordinate triple.
+struct Samples {
+    /// The four corners (`adjacency`'s).
+    corners: [isize; 4],
+    /// Each corner stepped out of the face (the permeability sample).
+    out: [isize; 4],
+    /// Corner `a` stepped toward corner `b`.
+    diagonal: [[isize; 4]; 4],
+    /// `step(pos, face)` from the block's own cell.
+    step: isize,
+}
+const fn samples(face: D) -> Samples {
+    let mut corners = [0isize; 4];
+    let mut out = [0isize; 4];
+    let mut diagonal = [[0isize; 4]; 4];
+    let step = super::step_index(NORMALS[face as usize]);
+    let mut i = 0;
+    while i < 4 {
+        let c = super::step_index(NORMALS[ADJACENCY[face as usize].corners[i] as usize]);
+        corners[i] = c;
+        out[i] = c + step;
+        let mut j = 0;
+        while j < 4 {
+            diagonal[i][j] =
+                c + super::step_index(NORMALS[ADJACENCY[face as usize].corners[j] as usize]);
+            j += 1;
+        }
+        i += 1;
+    }
+    Samples {
+        corners,
+        out,
+        diagonal,
+        step,
+    }
+}
+const SAMPLES: [Samples; 6] = [
+    samples(D::Down),
+    samples(D::Up),
+    samples(D::North),
+    samples(D::South),
+    samples(D::West),
+    samples(D::East),
+];
+trait AoTable: Copy {
+    type Entry: Copy;
+    fn state_at(self, pad: &Padded, i: usize) -> Self::Entry;
+    fn shade(entry: Self::Entry) -> f32;
+    fn permeable(entry: Self::Entry) -> bool;
+    fn solid(entry: Self::Entry) -> bool;
+    fn coords(entry: Self::Entry, packed: u8) -> u32;
+}
+
+impl AoTable for &[AoInfo] {
+    type Entry = AoInfo;
+
+    #[inline]
+    fn state_at(self, pad: &Padded, i: usize) -> AoInfo {
+        self[pad.blocks[i] as usize]
+    }
+
+    #[inline]
+    fn shade(entry: AoInfo) -> f32 {
+        entry.shade()
+    }
+
+    #[inline]
+    fn permeable(entry: AoInfo) -> bool {
+        entry.permeable()
+    }
+
+    #[inline]
+    fn solid(entry: AoInfo) -> bool {
+        entry.solid()
+    }
+
+    #[inline]
+    fn coords(entry: AoInfo, packed: u8) -> u32 {
+        entry.packed_coords(packed)
+    }
+}
+
+impl<'a> AoTable for &'a [Info] {
+    type Entry = &'a Info;
+
+    #[inline]
+    fn state_at(self, pad: &Padded, i: usize) -> &'a Info {
+        state_at(pad, self, i)
+    }
+
+    #[inline]
+    fn shade(entry: &'a Info) -> f32 {
+        entry.shade
+    }
+
+    #[inline]
+    fn permeable(entry: &'a Info) -> bool {
+        entry.permeable
+    }
+
+    #[inline]
+    fn solid(entry: &'a Info) -> bool {
+        entry.solid
+    }
+
+    #[inline]
+    fn coords(entry: &'a Info, packed: u8) -> u32 {
+        packed_coords(entry, packed)
+    }
+}
+
+#[inline]
+fn compute_ao<T: AoTable>(
     pad: &Padded,
-    info: &[Info],
-    own: &Info,
+    table: T,
+    own: T::Entry,
     pos: [i32; 3],
-    positions: &[[f32; 3]; 4],
+    shape: &QuadShape,
     face: D,
 ) -> ([f32; 4], [u32; 4]) {
-    let shape = shape(positions, face, own.full);
-    let base = if shape.cubic { step(pos, face) } else { pos };
+    let samples = &SAMPLES[face as usize];
+    // The block's own cell and the sample base (the neighbour when the quad is
+    // cubic): every corner and diagonal is a constant step from it.
+    let cell = pi(pos[0], pos[1], pos[2]) as isize;
+    let base = if shape.cubic {
+        cell + samples.step
+    } else {
+        cell
+    };
     let adjacency = &ADJACENCY[face as usize];
-    let corner = |i: usize| step(base, adjacency.corners[i]);
-    let sample = |p: [i32; 3]| {
-        let s = state(pad, info, p);
-        (coords(pad, s, p), s.shade)
+    let corner = |i: usize| base + samples.corners[i];
+    let sample = |i: isize| {
+        let i = i as usize;
+        let s = table.state_at(pad, i);
+        (T::coords(s, pad.light[i]), T::shade(s))
     };
     let (light0, shade0) = sample(corner(0));
     let (light1, shade1) = sample(corner(1));
     let (light2, shade2) = sample(corner(2));
     let (light3, shade3) = sample(corner(3));
-    let permeable = |i: usize| state(pad, info, step(corner(i), face)).permeable;
+    let permeable = |i: usize| T::permeable(table.state_at(pad, (base + samples.out[i]) as usize));
     let (p0, p1, p2, p3) = (permeable(0), permeable(1), permeable(2), permeable(3));
     let diagonal = |a: usize, b: usize, open: bool| {
         if open {
-            sample(step(corner(a), adjacency.corners[b]))
+            sample(base + samples.diagonal[a][b])
         } else {
             (light0, shade0)
         }
@@ -343,17 +530,19 @@ pub(super) fn ambient_occlusion(
     let (light03, shade03) = diagonal(0, 3, p3 || p0);
     let (light12, shade12) = diagonal(1, 2, p2 || p1);
     let (light13, shade13) = diagonal(1, 3, p3 || p1);
-    let next = step(pos, face);
-    let next_state = state(pad, info, next);
-    let light_center = if shape.cubic || !next_state.solid {
-        coords(pad, next_state, next)
+    let next = (cell + samples.step) as usize;
+    let next_state = table.state_at(pad, next);
+    let light_center = if shape.cubic || !T::solid(next_state) {
+        T::coords(next_state, pad.light[next])
     } else {
-        coords(pad, own, pos)
+        T::coords(own, pad.light[cell as usize])
     };
+    // When `shape.cubic` is true, `base == cell + samples.step == next`, so
+    // `next_state` is already the state at `base`.
     let shade_center = if shape.cubic {
-        state(pad, info, base).shade
+        T::shade(next_state)
     } else {
-        own.shade
+        T::shade(own)
     };
     let ao = [
         (shade3 + shade0 + shade03 + shade_center) * 0.25,
@@ -384,9 +573,87 @@ pub(super) fn ambient_occlusion(
     (brightness, light)
 }
 
+/// `prepareQuadAmbientOcclusion`: per-vertex AO brightness (before `ARGB.gray`)
+/// and smooth light coords, by vertex index, reading the L1-resident 1-byte
+/// [`AoInfo`] table.
+pub(super) fn ambient_occlusion(
+    pad: &Padded,
+    ao_info: &[AoInfo],
+    own: AoInfo,
+    pos: [i32; 3],
+    shape: &QuadShape,
+    face: D,
+) -> ([f32; 4], [u32; 4]) {
+    compute_ao(pad, ao_info, own, pos, shape, face)
+}
+
+/// Fallback [`ambient_occlusion`] reading full [`Info`] when any block state
+/// has a `shade` outside `{0.2, 1.0}` or `emission > 15`.
+pub(super) fn ambient_occlusion_full(
+    pad: &Padded,
+    info: &[Info],
+    own: &Info,
+    pos: [i32; 3],
+    shape: &QuadShape,
+    face: D,
+) -> ([f32; 4], [u32; 4]) {
+    compute_ao(pad, info, own, pos, shape, face)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ao_offsets_match_coordinate_samples_at_section_edges() {
+        // Explicit coordinate directions, without NORMALS, ADJACENCY or step_index.
+        let (down, up, north, south, west, east) = (
+            [0, -1, 0],
+            [0, 1, 0],
+            [0, 0, -1],
+            [0, 0, 1],
+            [-1, 0, 0],
+            [1, 0, 0],
+        );
+        let faces = [
+            (D::Down, down, [west, east, north, south]),
+            (D::Up, up, [east, west, north, south]),
+            (D::North, north, [up, down, east, west]),
+            (D::South, south, [west, east, down, up]),
+            (D::West, west, [up, down, north, south]),
+            (D::East, east, [down, up, north, south]),
+        ];
+        let add = |a: [i32; 3], b: [i32; 3]| std::array::from_fn(|i| a[i] + b[i]);
+        let index = |p: [i32; 3]| pi(p[0], p[1], p[2]);
+        for x in [0, 1, 14, 15] {
+            for y in [0, 1, 14, 15] {
+                for z in [0, 1, 14, 15] {
+                    let pos = [x, y, z];
+                    for (face, normal, corners) in faces {
+                        let samples = &SAMPLES[face as usize];
+                        let cell = index(pos) as isize;
+                        assert_eq!((cell + samples.step) as usize, index(add(pos, normal)));
+                        for cubic in [false, true] {
+                            let base_pos = if cubic { add(pos, normal) } else { pos };
+                            let base = if cubic { cell + samples.step } else { cell };
+                            for (i, corner) in corners.into_iter().enumerate() {
+                                let p = add(base_pos, corner);
+                                assert_eq!((base + samples.corners[i]) as usize, index(p));
+                                assert_eq!((base + samples.out[i]) as usize, index(add(p, normal)));
+                            }
+                            for (a, b) in [(0, 2), (0, 3), (1, 2), (1, 3)] {
+                                assert_eq!(
+                                    (base + samples.diagonal[a][b]) as usize,
+                                    index(add(add(base_pos, corners[a]), corners[b]))
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     const fn packed(block: u32, sky: u32) -> u32 {
         block << 4 | sky << 20
     }
@@ -446,9 +713,15 @@ mod tests {
     }
     #[test]
     fn emission_raises_both_channels_and_drops_fractions() {
-        assert_eq!(with_emission(0x0087_0013, 0), 0x0087_0013);
-        assert_eq!(with_emission(0x0087_0013, 3), packed(3, 8));
+        assert_eq!(with_min(0x0087_0013, [0; 2]), 0x0087_0013);
+        assert_eq!(with_min(0x0087_0013, [3; 2]), packed(3, 8));
         assert_eq!(max_coords(packed(3, 9), packed(7, 2)), packed(7, 9));
+    }
+    #[test]
+    fn block_and_sky_minimums_raise_their_own_channel() {
+        assert_eq!(with_min(0x0087_0013, [15, 0]), packed(15, 8));
+        assert_eq!(with_min(0x0087_0013, [0, 15]), packed(1, 15));
+        assert_eq!(with_min(0x0087_0013, [15, 15]), packed(15, 15));
     }
     #[test]
     fn flat_light_reads_the_neighbour_a_face_looks_at() {
@@ -502,5 +775,296 @@ mod tests {
         assert!(s.partial);
         assert_eq!(s.bounds[EAST as usize], 0.5);
         assert_eq!(s.bounds[FLIP_EAST as usize], 0.5);
+    }
+
+    fn test_info(emission: u8, shade: f32, permeable: bool, solid: bool, emissive: bool) -> Info {
+        Info {
+            solid,
+            full: false,
+            permeable,
+            shade,
+            emission,
+            tier: 0,
+            emissive,
+            fluid: horizon_world::fluid::FluidState::EMPTY,
+            model: false,
+            block_entity: false,
+            tints: [super::super::Tint::None; 2],
+            tint_count: 0,
+            colormap: None,
+            offset: None,
+            legacy_solid: false,
+            overlay: false,
+            leaves: false,
+            pane: false,
+            opaque_cube: false,
+            blocks_flow: false,
+            ice: false,
+            opaque_ice: false,
+            sturdy: 0,
+            face: [0; 6],
+            cover: [0.0; 6],
+        }
+    }
+
+    #[test]
+    fn ao_info_round_trips_every_valid_bit_combination() {
+        assert_eq!(std::mem::size_of::<AoInfo>(), 1);
+        let mut seen = [false; 256];
+        for emission in 0..=15u8 {
+            for shade in [0.2f32, 1.0f32] {
+                for permeable in [false, true] {
+                    for solid in [false, true] {
+                        for emissive in [false, true] {
+                            let info = test_info(emission, shade, permeable, solid, emissive);
+                            let ao = AoInfo::from_info(&info).expect("representable");
+                            assert!(!seen[ao.0 as usize], "duplicate AoInfo byte {}", ao.0);
+                            seen[ao.0 as usize] = true;
+                            assert_eq!(ao.emission(), emission);
+                            assert_eq!(ao.shade().to_bits(), shade.to_bits());
+                            assert_eq!(ao.permeable(), permeable);
+                            assert_eq!(ao.solid(), solid);
+                            assert_eq!(ao.emissive(), emissive);
+                            for light in 0..=255u8 {
+                                assert_eq!(
+                                    ao.packed_coords(light),
+                                    packed_coords(&info, light),
+                                    "emission={emission} emissive={emissive} light={light:#x}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(seen.iter().all(|&s| s), "all 256 bit patterns covered");
+    }
+
+    #[test]
+    fn ao_info_rejects_unrepresentable_shade_and_emission_for_fallback() {
+        for shade in [
+            0.0f32,
+            -0.0,
+            0.5,
+            0.8,
+            f32::from_bits(0.2f32.to_bits() + 1),
+            f32::NAN,
+            f32::INFINITY,
+        ] {
+            let info = test_info(0, shade, true, false, false);
+            assert_eq!(AoInfo::from_info(&info), None, "shade={shade:?}");
+            let table = AoInfo::build_table(&[test_info(0, 1.0, true, false, false), info]);
+            assert!(table.is_empty(), "non-binary shade must trigger fallback");
+        }
+        for emission in [16u8, 17, 255] {
+            let info = test_info(emission, 1.0, true, false, false);
+            assert_eq!(AoInfo::from_info(&info), None, "emission={emission}");
+            let table = AoInfo::build_table(&[test_info(0, 0.2, false, true, false), info]);
+            assert!(table.is_empty(), "emission > 15 must trigger fallback");
+        }
+        let valid = [
+            test_info(0, 1.0, true, false, false),
+            test_info(15, 0.2, false, true, true),
+        ];
+        assert_eq!(AoInfo::build_table(&valid).len(), valid.len());
+    }
+
+    #[test]
+    fn ambient_occlusion_compact_table_matches_full_info_bit_for_bit() {
+        let mut infos = Vec::new();
+        for emission in [0u8, 1, 7, 15] {
+            for shade in [0.2f32, 1.0f32] {
+                for permeable in [false, true] {
+                    for solid in [false, true] {
+                        for emissive in [false, true] {
+                            infos.push(test_info(emission, shade, permeable, solid, emissive));
+                        }
+                    }
+                }
+            }
+        }
+        let ao_table = AoInfo::build_table(&infos);
+        assert_eq!(ao_table.len(), infos.len());
+
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let cells = super::super::P.pow(3);
+        let pad = Padded {
+            blocks: (0..cells)
+                .map(|_| (next() as usize % infos.len()) as u32)
+                .collect(),
+            light: (0..cells)
+                .map(|i| match i % 11 {
+                    0 => 0x00,
+                    1 => 0xF0,
+                    2 => 0x0F,
+                    3 => 0xFF,
+                    _ => next() as u8,
+                })
+                .collect(),
+        };
+
+        let face_quads = [
+            (
+                D::Down,
+                [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [1.0, 0.0, 1.0],
+                    [1.0, 0.0, 0.0],
+                ],
+                [
+                    [0.2, 0.5, 0.1],
+                    [0.2, 0.5, 0.8],
+                    [0.7, 0.5, 0.8],
+                    [0.7, 0.5, 0.1],
+                ],
+            ),
+            (
+                D::Up,
+                [
+                    [0.0, 1.0, 0.0],
+                    [0.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 0.0],
+                ],
+                [
+                    [0.1, 0.5, 0.2],
+                    [0.1, 0.5, 0.9],
+                    [0.8, 0.5, 0.9],
+                    [0.8, 0.5, 0.2],
+                ],
+            ),
+            (
+                D::North,
+                [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [1.0, 1.0, 0.0],
+                    [1.0, 0.0, 0.0],
+                ],
+                [
+                    [0.2, 0.2, 0.4],
+                    [0.2, 0.9, 0.4],
+                    [0.7, 0.9, 0.4],
+                    [0.7, 0.2, 0.4],
+                ],
+            ),
+            (
+                D::South,
+                [
+                    [0.0, 0.0, 1.0],
+                    [0.0, 1.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 0.0, 1.0],
+                ],
+                [
+                    [0.1, 0.1, 0.6],
+                    [0.1, 0.8, 0.6],
+                    [0.8, 0.8, 0.6],
+                    [0.8, 0.1, 0.6],
+                ],
+            ),
+            (
+                D::West,
+                [
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 1.0, 1.0],
+                    [0.0, 1.0, 0.0],
+                ],
+                [
+                    [0.3, 0.1, 0.2],
+                    [0.3, 0.1, 0.9],
+                    [0.3, 0.7, 0.9],
+                    [0.3, 0.7, 0.2],
+                ],
+            ),
+            (
+                D::East,
+                [
+                    [1.0, 0.0, 0.0],
+                    [1.0, 0.0, 1.0],
+                    [1.0, 1.0, 1.0],
+                    [1.0, 1.0, 0.0],
+                ],
+                [
+                    [0.7, 0.2, 0.1],
+                    [0.7, 0.2, 0.8],
+                    [0.7, 0.8, 0.8],
+                    [0.7, 0.8, 0.1],
+                ],
+            ),
+        ];
+
+        for pos in [[0, 0, 0], [7, 8, 9], [15, 15, 15], [0, 15, 7]] {
+            let own_id = pad.blocks[pi(pos[0], pos[1], pos[2])] as usize;
+            for (face, full_quad, partial_quad) in face_quads {
+                for quad in [full_quad, partial_quad] {
+                    for full in [false, true] {
+                        let quad_shape = shape(&quad, face, full);
+                        let (fast_b, fast_l) = ambient_occlusion(
+                            &pad,
+                            &ao_table,
+                            ao_table[own_id],
+                            pos,
+                            &quad_shape,
+                            face,
+                        );
+                        let (full_b, full_l) = ambient_occlusion_full(
+                            &pad,
+                            &infos,
+                            &infos[own_id],
+                            pos,
+                            &quad_shape,
+                            face,
+                        );
+                        assert_eq!(
+                            fast_b.map(f32::to_bits),
+                            full_b.map(f32::to_bits),
+                            "brightness mismatch at {pos:?} {face:?} full={full}"
+                        );
+                        assert_eq!(
+                            fast_l, full_l,
+                            "light mismatch at {pos:?} {face:?} full={full}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ambient_occlusion_full_handles_non_binary_shade_values() {
+        let infos = [
+            test_info(0, 1.0, true, false, false),
+            test_info(0, 0.5, false, true, false),
+        ];
+        assert!(AoInfo::build_table(&infos).is_empty());
+        let cells = super::super::P.pow(3);
+        let mut pad = Padded {
+            blocks: vec![0; cells],
+            light: vec![0xF0; cells],
+        };
+        // Place the custom-shade neighbour at one corner above the top face at (4, 4, 4):
+        // Up face has base (4, 5, 4); East corner is (5, 5, 4).
+        pad.blocks[pi(5, 5, 4)] = 1;
+        let full_top = [
+            [0.0, 1.0, 0.0],
+            [0.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let quad_shape = shape(&full_top, D::Up, true);
+        let (brightness, _) =
+            ambient_occlusion_full(&pad, &infos, &infos[0], [4, 4, 4], &quad_shape, D::Up);
+        // The two East vertices average (1.0 + 0.5 + 1.0 + 1.0) * 0.25 = 0.875;
+        // the two West vertices stay 1.0.
+        assert_eq!(brightness, [1.0, 1.0, 0.875, 0.875]);
     }
 }

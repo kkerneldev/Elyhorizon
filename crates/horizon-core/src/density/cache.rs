@@ -46,7 +46,12 @@ impl SamplerContext {
     }
     pub fn clear_caches(&mut self) {
         if let Some(caches) = &mut self.caches {
-            caches.clear();
+            for mut cell in caches.drain(..) {
+                if cell.buffer.capacity() > 0 {
+                    cell.buffer.clear();
+                    self.cache_buffers.push(cell.buffer);
+                }
+            }
         }
     }
     fn prepare_cache(&mut self, id: usize) -> Result<bool, SampleError> {
@@ -82,6 +87,9 @@ impl CachingDensitySampler {
     }
 }
 impl DensitySampler for CachingDensitySampler {
+    fn pointwise_inputs(&self) -> Option<Vec<&Arc<dyn DensitySampler>>> {
+        Some(vec![&self.input])
+    }
     fn sample_value(
         &self,
         context: &mut SamplerContext,
@@ -95,10 +103,10 @@ impl DensitySampler for CachingDensitySampler {
         if cell.value_key == key && !cell.value.is_nan() {
             return Ok(cell.value);
         }
-        if let Some(volume) = cell.volume {
-            if let Some(index) = volume.index_of_block(position) {
-                return Ok(cell.buffer[index]);
-            }
+        if let Some(volume) = cell.volume
+            && let Some(index) = volume.index_of_block(position)
+        {
+            return Ok(cell.buffer[index]);
         }
         cell.active = true;
         let result = self.input.sample_value(context, position);
@@ -127,6 +135,11 @@ impl DensitySampler for CachingDensitySampler {
             return Ok(());
         }
         let mut cached = std::mem::take(&mut cell.buffer);
+        if cached.capacity() == 0
+            && let Some(recycled) = context.cache_buffers.pop()
+        {
+            cached = recycled;
+        }
         cached.resize(volume.size(), 0.0);
         // Unwritten values after a failed child are deterministic. Differential
         // error tests use a reference arena with the same zero-initialization.

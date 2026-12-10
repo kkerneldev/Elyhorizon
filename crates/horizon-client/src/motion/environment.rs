@@ -1,6 +1,7 @@
 //! Player liquid travel and environmental damage over the shared fluid state.
 use super::*;
 use crate::breathing::{Breath, breathe, drown};
+use horizon_core::jmath::Floor;
 use horizon_core::random::RandomSource;
 use horizon_world::{
     fluid::FluidKind,
@@ -18,13 +19,24 @@ impl MotionWorld<'_, '_, '_> {
             return Ok(());
         }
         let id = self
-            .resources
             .health
             .damage
             .id(source)
             .ok_or("missing environment damage type")?;
-        self.player
-            .hurt(&self.resources.health, self.scene.health_rules, id, damage)?;
+        let rules = self.scene.health_rules;
+        self.player.hurt(
+            &mut crate::health::DamageLevel::of(
+                self.scene,
+                self.assets.registry,
+                self.tag_items,
+                self.block_registries,
+                self.damage_hooks,
+            ),
+            self.health,
+            rules,
+            id,
+            damage,
+        )?;
         Ok(())
     }
     pub(super) fn tick_remaining_fire(&mut self) -> Result<()> {
@@ -59,6 +71,7 @@ impl MotionWorld<'_, '_, '_> {
             .is_some_and(|state| state.name == "minecraft:bubble_column");
         let submerged = self.player.is_eye_in_fluid(WATER) && !bubble_column;
         let drowns = submerged
+            && !self.player.breathes_under_water
             && !self.player.status.water_breathing
             && !self.player.status.breath_of_the_nautilus
             && !self.player.invulnerable
@@ -96,17 +109,28 @@ impl MotionWorld<'_, '_, '_> {
         let breath = if self.player.client_side {
             vanilla
         } else {
-            breathe(self.player.entity_id as u32, "minecraft:player", vanilla)
+            breathe(
+                self.loop_context,
+                self.player.entity_id as u32,
+                "minecraft:player",
+                self.player.air,
+                300,
+                vanilla,
+            )
         };
-        // LivingDrownEvent, likewise.
+        // LivingDrownEvent, likewise. A player's getMaxAirSupply is Entity's 300.
         if let Some(drowning) = drown(
+            self.loop_context,
             self.player.entity_id as u32,
             "minecraft:player",
             &mut self.player.air,
+            300,
             breath,
             !self.player.client_side,
         ) {
-            self.player.events.push(MotionEvent::Drown);
+            self.player
+                .events
+                .push(MotionEvent::Drown(drowning.bubbles));
             if let Some(damage) = drowning.damage {
                 self.player.events.push(MotionEvent::Health(
                     crate::health::HealthEvent::DrownDamage(damage),
@@ -125,15 +149,26 @@ impl MotionWorld<'_, '_, '_> {
     /// take too) and suffocation (`isInWall`, which the caller decides from
     /// the blocks at the eyes).
     pub fn server_hazards_tick(&mut self, in_wall: bool) -> Result<()> {
-        if self.player.position.y < f64::from(self.scene.bottom_y() - 64) {
+        if self.player.position.y < self.scene.below_world_y() {
             let id = self
-                .resources
                 .health
                 .damage
                 .id("minecraft:out_of_world")
                 .ok_or("missing environment damage type")?;
-            self.player
-                .hurt(&self.resources.health, self.scene.health_rules, id, 4.0)?;
+            let rules = self.scene.health_rules;
+            self.player.hurt(
+                &mut crate::health::DamageLevel::of(
+                    self.scene,
+                    self.assets.registry,
+                    self.tag_items,
+                    self.block_registries,
+                    self.damage_hooks,
+                ),
+                self.health,
+                rules,
+                id,
+                4.0,
+            )?;
         }
         if in_wall {
             self.environment_hurt("minecraft:in_wall", 1.0)?;
@@ -172,9 +207,9 @@ pub(crate) fn fire_contact(
 ) -> f32 {
     let b = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
     let mut damage = 0.0f32;
-    for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-        for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-            for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+    for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
+        for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {
+            for z in b.min_position().z.floor_i32()..=b.max_position().z.floor_i32() {
                 damage = damage.max(
                     match registry
                         .state(world.block(x, y, z))
@@ -199,9 +234,9 @@ pub(crate) fn cactus_contact(
     bounds: Aabb,
 ) -> bool {
     let b = bounds.deflate(Vec3::new(1e-5, 1e-5, 1e-5));
-    for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-        for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-            for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+    for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
+        for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {
+            for z in b.min_position().z.floor_i32()..=b.max_position().z.floor_i32() {
                 if registry
                     .state(world.block(x, y, z))
                     .is_some_and(|s| s.name == "minecraft:cactus")
@@ -249,6 +284,16 @@ impl LivingFluidWorld for MotionWorld<'_, '_, '_> {
     fn can_float_while_ridden(&mut self) -> Result<bool> {
         Ok(false)
     }
+    fn fluid_travel_listened(&self) -> bool {
+        crate::native_client_hooks::living_fluid_travel_listened()
+    }
+    fn edit_fluid_travel(
+        &mut self,
+        lava_deep: Option<bool>,
+        values: &mut horizon_world::living_fluid::FluidTravelValues,
+    ) {
+        self.edit_player_fluid_travel(lava_deep, values);
+    }
 }
 impl PlayerMotion {
     /// `Entity.getFluidJumpThreshold`: 0.4, or 0 under eyes lower than that.
@@ -257,6 +302,24 @@ impl PlayerMotion {
     }
 }
 impl MotionWorld<'_, '_, '_> {
+    /// `Player.getBlockSpeedFactor` (#16176): soul sand and honey slow the
+    /// player's move only while it neither flies nor glides.
+    pub(super) fn player_block_speed_factor(&mut self) -> Result<f32> {
+        let efficiency = self.player.attribute("minecraft:movement_efficiency")? as f32;
+        let flying = self.player.flying || self.player.fall_flying;
+        let location = self.location();
+        let context = self.loop_context;
+        Ok(movement_support::player_block_speed_factor(
+            &mut RegistryMovementWorld {
+                properties: &self.resources.blocks,
+                world: self,
+                edits: &ModBlockFactors(context),
+            },
+            location,
+            flying,
+            efficiency,
+        )?)
+    }
     /// `LivingEntity.aiStep`'s jump phase: rise in water or lava, else jump
     /// from the ground (or from shallow fluid); nothing while flying.
     pub(super) fn jump_phase(&mut self) -> Result<()> {
@@ -337,9 +400,9 @@ impl MotionWorld<'_, '_, '_> {
         Ok(())
     }
     fn has_liquid(&self, b: Aabb) -> Result<bool> {
-        for x in b.min_position().x.floor() as i32..=b.max_position().x.floor() as i32 {
-            for y in b.min_position().y.floor() as i32..=b.max_position().y.floor() as i32 {
-                for z in b.min_position().z.floor() as i32..=b.max_position().z.floor() as i32 {
+        for x in b.min_position().x.floor_i32()..=b.max_position().x.floor_i32() {
+            for y in b.min_position().y.floor_i32()..=b.max_position().y.floor_i32() {
+                for z in b.min_position().z.floor_i32()..=b.max_position().z.floor_i32() {
                     if self.fluid_at(BlockPos::new(x, y, z)).kind() != FluidKind::Empty {
                         return Ok(true);
                     }
@@ -370,6 +433,12 @@ pub(crate) fn ignite_contact(
     }
 }
 
+/// `LivingEntity.handleFallFlyingCollisions`: a glide a block stopped takes
+/// `(before - after) * 10 - 3`, and nothing when that is not positive.
+pub(super) fn fly_into_wall_damage(before: f64, after: f64) -> f32 {
+    ((before - after) * 10.0 - 3.0) as f32
+}
+
 #[cfg(test)]
 mod fire_ignition_tests {
     use super::*;
@@ -382,5 +451,77 @@ mod fire_ignition_tests {
             assert!(ticks < 0);
         }
         assert_eq!(ignite_contact(ticks, true, &mut r, 0.4), 64);
+    }
+}
+
+#[cfg(test)]
+mod below_world_tests {
+    use super::*;
+    use crate::chunk::LevelShape;
+
+    /// The player's health after one `server_hazards_tick` at `y` in a level of `shape`.
+    fn health_after_hazards(shape: LevelShape, y: f64) -> f32 {
+        let root = std::path::PathBuf::from(
+            std::env::var_os("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let assets = Assets::load(&root).unwrap();
+        let render = assets
+            .reload(&horizon_assets::resource_source::ResourceRoot::directory(
+                root.clone(),
+            ))
+            .unwrap();
+        let binding = crate::collisions::load(&root, assets.registry).unwrap();
+        let resources = MotionResources::load(&root, &assets).unwrap();
+        let mut scene = World::test_scene(&assets, &render, 1).unwrap();
+        scene.shape = shape;
+        let mut player = PlayerMotion::new(&resources, Vec3::new(0.5, y, 0.5)).unwrap();
+        MotionWorld {
+            tag_items: None,
+            block_registries: None,
+            loop_context: crate::test_resources::server_loop_context(),
+            damage_hooks: &crate::health::DamageHooks::NONE,
+            entities: &[],
+            player: &mut player,
+            scene: &mut scene,
+            assets: &assets,
+            collision_binding: &binding,
+            resources: &resources,
+            health: &resources.health,
+        }
+        .server_hazards_tick(false)
+        .unwrap();
+        player.health.health()
+    }
+
+    /// `Entity.checkBelowWorld` hurts below `Level.getMinY() - 64`: y = -64 in the End and the
+    /// Nether (min Y 0), y = -128 in the Overworld, whatever the chunks' widened column holds.
+    #[test]
+    #[ignore = "daily"]
+    fn the_void_starts_64_blocks_below_each_levels_floor() {
+        assert_eq!(
+            health_after_hazards(LevelShape::END, -64.5),
+            16.0,
+            "End: below -64"
+        );
+        assert_eq!(
+            health_after_hazards(LevelShape::NETHER, -64.5),
+            16.0,
+            "Nether: below -64"
+        );
+        assert_eq!(
+            health_after_hazards(LevelShape::END, -63.5),
+            20.0,
+            "End: above -64"
+        );
+        assert_eq!(
+            health_after_hazards(LevelShape::OVERWORLD, -64.5),
+            20.0,
+            "Overworld: above -128"
+        );
+        assert_eq!(
+            health_after_hazards(LevelShape::OVERWORLD, -128.5),
+            16.0,
+            "Overworld: below -128"
+        );
     }
 }

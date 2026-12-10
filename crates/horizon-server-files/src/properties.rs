@@ -2,11 +2,12 @@
 //! vanilla's default, parser and serializer. Reading a value writes its
 //! normalized form back, so storing afterwards rewrites the file the way the
 //! vanilla server does on start; the legacy keys are dropped.
-use super::{
-    java_properties::{Properties, date_string, now_millis},
-    json::{self, Json},
+use super::json::{self, Json};
+use horizon_core::{
+    random::java_string_hash,
+    text::{parse_java_integer, parse_java_long, parse_java_uuid},
 };
-use horizon_core::random::java_string_hash;
+use horizon_java_properties::{Properties, date_string, now_millis};
 use horizon_protocol::crypto::md5;
 
 /// MinecraftServer.ServerResourcePackInfo.
@@ -57,6 +58,10 @@ pub struct ServerProperties {
     pub spawn_protection: i32,
     pub op_permission_level: i32,
     pub function_permission_level: i32,
+    /// Id of the permission handler a mod provides (`permission-handler`); empty selects the
+    /// default handler. An id no mod provides is logged, and every permission query then returns
+    /// `HandlerFailed` and every command usage that asks a node is refused.
+    pub permission_handler: String,
     pub max_tick_time: i64,
     pub max_chained_neighbor_updates: i32,
     pub rate_limit: i32,
@@ -107,17 +112,17 @@ pub const GAME_MODES: [&str; 4] = ["survival", "creative", "adventure", "spectat
 pub trait Entropy {
     /// RandomSource.create().nextLong() (WorldOptions.randomSeed).
     fn next_long(&mut self) -> i64;
-    /// SecureRandom.nextInt(bound).
+    /// The JDK's bounded random int.
     fn next_int(&mut self, bound: u32) -> u32;
 }
-/// Entropy from the operating system (/dev/urandom), else the clock.
+/// RandomSource.create(): a fast stream seeded once from the operating system (the clock only
+/// if that fails). Never for secrets: one output gives away the rest of the stream, and the world
+/// seed is one of them. Secrets use [`OsEntropy`].
 pub struct SystemEntropy(u64);
 impl Default for SystemEntropy {
     fn default() -> Self {
         let mut seed = [0u8; 8];
-        let ok = std::fs::File::open("/dev/urandom")
-            .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut seed))
-            .is_ok();
+        let ok = getrandom::fill(&mut seed).is_ok();
         let mut s = u64::from_le_bytes(seed);
         if !ok || s == 0 {
             s = now_millis() as u64 ^ 0x9E37_79B9_7F4A_7C15;
@@ -144,6 +149,34 @@ impl Entropy for SystemEntropy {
     }
 }
 
+/// SecureRandom: every draw straight from the operating system, for secrets (the management
+/// secret, the keystore password). Vanilla draws them from SecureRandom, never from the stream
+/// the world seed comes from: splitmix64's output is invertible, so a seed anyone can read
+/// (`/seed`, seed crackers) gave the secret's state back.
+pub struct OsEntropy;
+impl OsEntropy {
+    fn bytes<const N: usize>() -> [u8; N] {
+        let mut b = [0u8; N];
+        getrandom::fill(&mut b).expect("the operating system's random generator");
+        b
+    }
+}
+impl Entropy for OsEntropy {
+    fn next_long(&mut self) -> i64 {
+        i64::from_le_bytes(Self::bytes())
+    }
+    fn next_int(&mut self, bound: u32) -> u32 {
+        // Rejection sampling: no modulo bias.
+        let zone = u32::MAX - u32::MAX % bound;
+        loop {
+            let v = u32::from_le_bytes(Self::bytes());
+            if v < zone {
+                return v % bound;
+            }
+        }
+    }
+}
+
 /// SecurityConfig.generateSecretKey.
 pub fn generate_secret_key(entropy: &mut dyn Entropy) -> String {
     const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
@@ -152,7 +185,7 @@ pub fn generate_secret_key(entropy: &mut dyn Entropy) -> String {
         .collect()
 }
 
-/// UUID.nameUUIDFromBytes.
+/// The JDK's name-based UUIDv3.
 pub fn name_uuid(bytes: &[u8]) -> u128 {
     let mut h = md5(bytes);
     h[6] = (h[6] & 0x0f) | 0x30;
@@ -160,25 +193,12 @@ pub fn name_uuid(bytes: &[u8]) -> u128 {
     u128::from_be_bytes(h)
 }
 
-/// UUID.fromString (the lenient JDK parser: five dash-separated hex groups).
+/// The JDK's lenient UUID parser (`UUID.fromString`): five dash-separated signed-long hex groups.
 pub fn parse_uuid(s: &str) -> Option<u128> {
-    let parts: Vec<&str> = s.split('-').collect();
-    if parts.len() != 5 || s.len() > 36 {
-        return None;
-    }
-    let mut v = [0u64; 5];
-    for (i, p) in parts.iter().enumerate() {
-        if p.is_empty() || p.len() > 16 {
-            return None;
-        }
-        v[i] = u64::from_str_radix(p, 16).ok()?;
-    }
-    let msb = (v[0] & 0xffff_ffff) << 32 | (v[1] & 0xffff) << 16 | (v[2] & 0xffff);
-    let lsb = (v[3] & 0xffff) << 48 | (v[4] & 0xffff_ffff_ffff);
-    Some(u128::from(msb) << 64 | u128::from(lsb))
+    parse_java_uuid(s)
 }
 
-/// Boolean.valueOf.
+/// Java's `Boolean` parsing.
 fn java_bool(s: &str) -> bool {
     s.eq_ignore_ascii_case("true")
 }
@@ -210,10 +230,10 @@ impl Reader {
         )
     }
     fn int(&mut self, key: &str, default: i32) -> i32 {
-        self.get(key, |s| s.parse().ok(), i32::to_string, default)
+        self.get(key, parse_java_integer, i32::to_string, default)
     }
     fn long(&mut self, key: &str, default: i64) -> i64 {
-        self.get(key, |s| s.parse().ok(), i64::to_string, default)
+        self.get(key, parse_java_long, i64::to_string, default)
     }
     fn boolean(&mut self, key: &str, default: bool) -> bool {
         self.get(key, |s| Some(java_bool(s)), bool::to_string, default)
@@ -224,7 +244,7 @@ impl Reader {
     fn permission(&mut self, key: &str, default: i32) -> i32 {
         self.get(
             key,
-            |s| s.parse::<i32>().ok().map(|v| v.clamp(0, 4)),
+            |s| parse_java_integer(s).map(|v| v.clamp(0, 4)),
             i32::to_string,
             default,
         )
@@ -232,12 +252,20 @@ impl Reader {
 }
 
 impl ServerProperties {
-    /// DedicatedServerProperties.fromFile; a file that cannot be read is an
-    /// empty set (Settings.loadFromFile logs and continues).
+    /// `DedicatedServerProperties.fromFile`; unlike vanilla's `Settings.loadFromFile`,
+    /// only a missing file is empty. Do not let callers store defaults over unreadable settings.
     pub fn from_file(path: &std::path::Path, entropy: &mut dyn Entropy) -> Result<Self, String> {
         let p = match std::fs::read(path) {
             Ok(bytes) => Properties::load_file(&bytes).map_err(|e| e.to_string())?,
-            Err(_) => Properties::default(),
+            // `read` also returns NotFound for a dangling link; renaming over it would lose it.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    && std::fs::symlink_metadata(path)
+                        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                Properties::default()
+            }
+            Err(e) => return Err(format!("Failed to read {}: {e}", path.display())),
         };
         Self::new(p, entropy)
     }
@@ -257,18 +285,18 @@ impl ServerProperties {
         let enforce_whitelist = r.boolean("enforce-whitelist", false);
         let difficulty = r.get(
             "difficulty",
-            |s| match s.parse::<i32>() {
-                Ok(id) => Some(id.rem_euclid(4)),
-                Err(_) => DIFFICULTIES.iter().position(|n| *n == s).map(|i| i as i32),
+            |s| match parse_java_integer(s) {
+                Some(id) => Some(id.rem_euclid(4)),
+                None => DIFFICULTIES.iter().position(|n| *n == s).map(|i| i as i32),
             },
             |d| DIFFICULTIES[*d as usize].to_owned(),
             1,
         );
         let game_mode = r.get(
             "gamemode",
-            |s| match s.parse::<i32>() {
-                Ok(id) => Some(if (0..4).contains(&id) { id } else { 0 }),
-                Err(_) => Some(GAME_MODES.iter().position(|n| *n == s).unwrap_or(0) as i32),
+            |s| match parse_java_integer(s) {
+                Some(id) => Some(if (0..4).contains(&id) { id } else { 0 }),
+                None => Some(GAME_MODES.iter().position(|n| *n == s).unwrap_or(0) as i32),
             },
             |g| GAME_MODES[*g as usize].to_owned(),
             0,
@@ -278,7 +306,8 @@ impl ServerProperties {
         let management_server_enabled = r.boolean("management-server-enabled", false);
         let management_server_host = r.string("management-server-host", "localhost");
         let management_server_port = r.int("management-server-port", 0);
-        let secret = generate_secret_key(entropy);
+        // SecurityConfig.generateSecretKey draws from SecureRandom, apart from the seed's stream.
+        let secret = generate_secret_key(&mut OsEntropy);
         let management_server_secret = r.string("management-server-secret", &secret);
         let management_server_tls_enabled = r.boolean("management-server-tls-enabled", true);
         let management_server_tls_keystore = r.string("management-server-tls-keystore", "");
@@ -298,6 +327,9 @@ impl ServerProperties {
         let spawn_protection = r.int("spawn-protection", 16);
         let op_permission_level = r.permission("op-permission-level", 4);
         let function_permission_level = r.permission("function-permission-level", 2);
+        // Horizon's own key: read, and kept in the file only when it is there (vanilla writes
+        // 71 lines, and an unset handler adds none).
+        let permission_handler = r.raw("permission-handler").unwrap_or_default();
         let max_tick_time = r.long("max-tick-time", 60_000);
         let max_chained_neighbor_updates = r.int("max-chained-neighbor-updates", 1_000_000);
         let rate_limit = r.int("rate-limit", 0);
@@ -311,7 +343,7 @@ impl ServerProperties {
         let broadcast_console_to_ops = r.boolean("broadcast-console-to-ops", true);
         let max_world_size = r.get(
             "max-world-size",
-            |s| s.parse::<i32>().ok().map(|v| v.clamp(1, 29_999_984)),
+            |s| parse_java_integer(s).map(|v| v.clamp(1, 29_999_984)),
             i32::to_string,
             29_999_984,
         );
@@ -322,9 +354,11 @@ impl ServerProperties {
         let hide_online_players = r.boolean("hide-online-players", false);
         // Its deserializer is not wrapped: a non-number throws out of the constructor.
         let entity_broadcast_range_percentage = match r.raw("entity-broadcast-range-percentage") {
-            Some(s) => s.parse::<i32>().map(|v| v.clamp(10, 1000)).map_err(|_| {
-                format!("java.lang.NumberFormatException: For input string: \"{s}\"")
-            })?,
+            Some(s) => parse_java_integer(&s)
+                .map(|v| v.clamp(10, 1000))
+                .ok_or_else(|| {
+                    format!("java.lang.NumberFormatException: For input string: \"{s}\"")
+                })?,
             None => 100,
         };
         r.p.put(
@@ -420,6 +454,7 @@ impl ServerProperties {
             spawn_protection,
             op_permission_level,
             function_permission_level,
+            permission_handler,
             max_tick_time,
             max_chained_neighbor_updates,
             rate_limit,
@@ -469,8 +504,28 @@ impl ServerProperties {
             false,
         )
     }
+    /// Through a new file renamed over the old one: a crash or a full disk mid-write leaves the
+    /// old file, not a short one read as defaults (with a new management secret). A new file is
+    /// its owner's only, as it holds the RCON password and that secret; an existing one keeps its
+    /// permissions.
     pub fn store(&self, path: &std::path::Path) -> std::io::Result<()> {
-        std::fs::write(path, self.stored(now_millis()))
+        let tmp = path.with_extension(format!("properties.{}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&tmp).and_then(|mut file| {
+            std::io::Write::write_all(&mut file, self.stored(now_millis()).as_bytes())?;
+            file.sync_all()?;
+            if let Ok(meta) = std::fs::metadata(path) {
+                std::fs::set_permissions(&tmp, meta.permissions())?;
+            }
+            std::fs::rename(&tmp, path)
+        });
+        if written.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        written
     }
 
     /// MutableValue.update: change one key and re-read everything (the
@@ -490,10 +545,7 @@ pub fn parse_seed(s: &str) -> Option<i64> {
     if s.is_empty() {
         return None;
     }
-    Some(
-        s.parse::<i64>()
-            .unwrap_or_else(|_| i64::from(java_string_hash(s.encode_utf16()))),
-    )
+    Some(parse_java_long(s).unwrap_or_else(|| i64::from(java_string_hash(s.encode_utf16()))))
 }
 
 fn server_pack_info(
@@ -592,7 +644,30 @@ fn is_component(v: &Json) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::java_properties::line_separator;
+
+    #[cfg(unix)]
+    #[test]
+    fn a_new_properties_file_is_its_owners_and_an_old_one_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("horizon-props-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("server.properties");
+        let props = ServerProperties::from_file(&path, &mut Fixed).unwrap();
+        props.store(&path).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).unwrap();
+        props.store(&path).unwrap();
+        assert_eq!(mode(&path), 0o640);
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            1,
+            "no temporary file left"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    use horizon_java_properties::line_separator;
     struct Fixed;
     impl Entropy for Fixed {
         fn next_long(&mut self) -> i64 {
@@ -603,22 +678,86 @@ mod tests {
         }
     }
     #[test]
+    fn unicode_decimal_server_settings_match_java_number_parsers() {
+        for value in ["12", "\u{0661}\u{0662}", "\u{ff11}\u{ff12}"] {
+            let mut raw = Properties::default();
+            raw.put("max-players", value.into());
+            raw.put("max-tick-time", value.into());
+            raw.put("function-permission-level", "-\u{0661}".into());
+            let p = ServerProperties::new(raw, &mut Fixed).unwrap();
+            assert_eq!(p.max_players, 12, "{value}");
+            assert_eq!(p.max_tick_time, 12, "{value}");
+            assert_eq!(p.function_permission_level, 0);
+            assert_eq!(p.raw.get("max-players"), Some("12"));
+            assert_eq!(p.raw.get("max-tick-time"), Some("12"));
+        }
+    }
+
+    #[test]
+    fn unicode_numeric_enums_ranges_and_seeds_keep_vanilla_conversions() {
+        let mut raw = Properties::default();
+        for (key, value) in [
+            ("difficulty", "\u{0663}"),
+            ("gamemode", "\u{ff11}"),
+            ("max-world-size", "\u{0661}\u{0662}"),
+            ("entity-broadcast-range-percentage", "\u{ff11}\u{ff12}"),
+            ("level-seed", "\u{0661}\u{0662}"),
+        ] {
+            raw.put(key, value.into());
+        }
+        let p = ServerProperties::new(raw, &mut Fixed).unwrap();
+        assert_eq!((p.difficulty, p.game_mode, p.max_world_size), (3, 1, 12));
+        assert_eq!(p.entity_broadcast_range_percentage, 12);
+        assert_eq!((p.seed, p.random_seed), (12, false));
+        assert_eq!(p.raw.get("difficulty"), Some("hard"));
+        assert_eq!(p.raw.get("gamemode"), Some("creative"));
+        assert_eq!(p.raw.get("max-world-size"), Some("12"));
+        assert_eq!(p.raw.get("entity-broadcast-range-percentage"), Some("12"));
+    }
+
+    #[test]
+    fn the_secret_never_comes_from_the_seed_stream() {
+        // Two first starts from the same seed stream: the same world seed, never the same secret.
+        let a = ServerProperties::new(Properties::default(), &mut SystemEntropy(42)).unwrap();
+        let b = ServerProperties::new(Properties::default(), &mut SystemEntropy(42)).unwrap();
+        assert_eq!(a.seed, b.seed);
+        assert_ne!(a.management_server_secret, b.management_server_secret);
+        // And not the first 40 draws of that stream either.
+        let from_stream = generate_secret_key(&mut SystemEntropy(42));
+        assert_ne!(a.management_server_secret, from_stream);
+    }
+
+    #[test]
     fn defaults_match_vanilla_init_settings() {
         let p = ServerProperties::new(Properties::default(), &mut Fixed).unwrap();
-        // Lines end in System.lineSeparator() (java_properties checks that): read them as "\n".
+        // Lines end in the platform line separator (java_properties checks that): read them as "\n".
         let stored = p.stored(0).replace(line_separator(), "\n");
         assert!(stored.starts_with(
             "#Minecraft server properties\n#Thu Jan 01 00:00:00 UTC 1970\naccepts-transfers=false\n"
         ));
         assert!(stored.contains("\nlevel-type=minecraft\\:normal\n"));
-        assert!(
-            stored
-                .contains("\nmanagement-server-secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n")
-        );
+        // 40 random letters and digits, as vanilla's.
+        let secret = p.management_server_secret.clone();
+        assert_eq!(secret.len(), 40);
+        assert!(secret.bytes().all(|b| b.is_ascii_alphanumeric()));
+        assert!(stored.contains(&format!("\nmanagement-server-secret={secret}\n")));
         assert!(stored.ends_with("\nview-distance=10\nwhite-list=true\n"));
+        // Vanilla's 71 lines: Horizon's `permission-handler` is written only when it is set.
+        assert!(!stored.contains("permission-handler"));
         assert_eq!(stored.lines().count(), 71);
         assert!(p.random_seed);
         assert_eq!(p.seed, 7);
+    }
+    /// A set `permission-handler` is read and kept in the file; an absent one stays absent.
+    #[test]
+    fn a_set_permission_handler_is_read_and_kept() {
+        let mut raw = Properties::default();
+        raw.put("permission-handler", "garden.policy".into());
+        let p = ServerProperties::new(raw, &mut Fixed).unwrap();
+        assert_eq!(p.permission_handler, "garden.policy");
+        let stored = p.stored(0).replace(line_separator(), "\n");
+        assert!(stored.contains("\npermission-handler=garden.policy\n"));
+        assert_eq!(stored.lines().count(), 72);
     }
     #[test]
     fn parses_like_vanilla() {
@@ -641,6 +780,23 @@ mod tests {
         assert_eq!(
             parse_uuid("1-2-3-4-5"),
             Some(0x0000_0001_0002_0003_0004_0000_0000_0005)
+        );
+    }
+
+    #[test]
+    fn parse_uuid_matches_java_signed_long_and_unicode_hex_digits() {
+        // Signed-long overflow in any group is rejected by Java's UUID.fromString.
+        assert_eq!(parse_uuid("ffffffffffffffff-0-0-0-0"), None);
+        assert_eq!(parse_uuid("8000000000000000-0-0-0-0"), None);
+        // i64::MAX is accepted and masked to the field's low 32 bits.
+        assert_eq!(
+            parse_uuid("7fffffffffffffff-0-0-0-0"),
+            Some(0xffff_ffff_0000_0000_0000_0000_0000_0000)
+        );
+        // Non-ASCII BMP hex digits (Arabic-Indic 1, fullwidth 2/A/f) are accepted.
+        assert_eq!(
+            parse_uuid("\u{0661}-\u{ff12}-\u{ff21}-4-\u{ff46}"),
+            Some(0x0000_0001_0002_000a_0004_0000_0000_000f)
         );
     }
 }

@@ -2,7 +2,7 @@
 //! chunk availability, state metadata, suffocation predicates and context dispatch.
 use crate::{collision_context::CollisionContext, registry::BlockStateId};
 use horizon_core::{
-    geometry::{Aabb, ShapeError, ShapeOp, Vec3, VoxelShape},
+    geometry::{Aabb, COLLISION_EPSILON, ShapeError, ShapeOp, Vec3, VoxelShape},
     position::{BlockPos, ChunkPos},
 };
 
@@ -47,6 +47,24 @@ pub trait BlockCollisionWorld {
     /// that section's outer cells without reading them; true reads them all.
     fn may_reach_out(&mut self, _chunk: Self::Chunk, _section_y: i32) -> Result<bool, Self::Error> {
         Ok(true)
+    }
+    /// Whether every block of the chunk's section `section_y` has an empty collision shape under
+    /// every context (all air): true lets the scan pass that section's cells without reading
+    /// them. False, the default, reads every cell.
+    fn section_is_empty(
+        &mut self,
+        _chunk: Self::Chunk,
+        _section_y: i32,
+    ) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+    /// Whether the chunks `collision_chunk` reports, missing or not, stay as they are for the
+    /// whole scan, and asking again has no effect: true lets the scan pass the rest of a row in
+    /// a missing chunk without asking, and go back to the chunk it just left without asking
+    /// again. False, the default, asks at every cell of a missing chunk and at every change of
+    /// chunk, as vanilla's `BlockCollisions` does.
+    fn missing_chunks_stay_missing(&self) -> bool {
+        false
     }
 }
 
@@ -121,6 +139,116 @@ pub fn scan_cells(bounds: Aabb) -> Option<usize> {
     cells(bounds).ok().map(|(_, _, count)| count)
 }
 
+/// Sections whose facts a scan remembers: 2 x 2 columns by two
+/// sections holds every section of a box up to 16 blocks on each side.
+const REACH_SECTIONS: usize = 8;
+
+/// What a scan asked the world about one section, once.
+#[derive(Clone, Copy)]
+struct SectionFacts {
+    at: ChunkPos,
+    section_y: i32,
+    /// `section_is_empty`.
+    empty: bool,
+    /// `may_reach_out`; not asked (false) for an empty section, whose cells are all passed.
+    reaches: bool,
+}
+
+/// Entries of the per-thread cache of moved multi-cell non-full shapes (stairs, slabs, walls, fences...).
+const MOVED_SHAPES: usize = 512;
+type MovedShapes = [Option<(BlockPos, VoxelShape, VoxelShape)>; MOVED_SHAPES];
+thread_local! {
+    static MOVED_NON_FULL: std::cell::RefCell<Box<MovedShapes>> =
+        std::cell::RefCell::new(Box::new(std::array::from_fn(|_| None)));
+}
+
+/// `shape.moved(offset)` for a non-full `shape` at block `p`, keyed by position and exact
+/// unmoved shape identity (`VoxelShape::same_identity`), so context-dependent shapes never alias.
+/// Single-cell shapes that move inline without heap allocation bypass the cache so they do not
+/// evict multi-cell shapes.
+fn moved_shape(p: BlockPos, offset: Vec3, shape: &VoxelShape) -> VoxelShape {
+    if shape.sizes() == [1, 1, 1]
+        && shape.bounds().is_some_and(|b| {
+            let lo = b.min_position();
+            let hi = b.max_position();
+            (lo.x + offset.x >= 1.0 || hi.x + offset.x <= 0.0)
+                && (lo.y + offset.y >= 1.0 || hi.y + offset.y <= 0.0)
+                && (lo.z + offset.z >= 1.0 || hi.z + offset.z <= 0.0)
+        })
+    {
+        return shape.moved(offset);
+    }
+    let slot = (p.x.wrapping_mul(73_856_093)
+        ^ p.y.wrapping_mul(19_349_663)
+        ^ p.z.wrapping_mul(83_492_791)) as u32 as usize
+        % MOVED_SHAPES;
+    MOVED_NON_FULL.with(|cache| {
+        let Ok(mut cache) = cache.try_borrow_mut() else {
+            return shape.moved(offset);
+        };
+        if let Some((at, src, moved)) = &cache[slot]
+            && *at == p
+            && src.same_identity(shape)
+        {
+            return moved.clone();
+        }
+        let moved = shape.moved(offset);
+        cache[slot] = Some((p, shape.clone(), moved.clone()));
+        moved
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastOverlap {
+    Inside,
+    Outside,
+    Boundary,
+}
+
+/// Exact zero-allocation classification of `shape.moved(offset).join_is_not_empty(from_box(bounds), AND)`.
+/// Returns `Inside` only when some box overlaps `bounds` by strictly more than `2 * COLLISION_EPSILON`
+/// on all three axes, `Outside` only when every box is separated by at least `2 * COLLISION_EPSILON`
+/// (or `bounds` is degenerate), and `Boundary` in the microscopic `[-2e-7, +2e-7]` band so the caller
+/// falls back to the exact `VoxelShape::join_is_not_empty` path.
+#[inline]
+fn fast_box_overlap(shape: &VoxelShape, offset: Vec3, bounds: Aabb) -> FastOverlap {
+    const EPS: f64 = 2.0 * COLLISION_EPSILON;
+    let bmin = bounds.min_position();
+    let bmax = bounds.max_position();
+    if bmax.x - bmin.x < COLLISION_EPSILON
+        || bmax.y - bmin.y < COLLISION_EPSILON
+        || bmax.z - bmin.z < COLLISION_EPSILON
+    {
+        return FastOverlap::Outside;
+    }
+    let mut boundary = false;
+    for b in shape.boxes() {
+        let lo = b.min_position();
+        let hi = b.max_position();
+        let ox = (hi.x + offset.x).min(bmax.x) - (lo.x + offset.x).max(bmin.x);
+        if ox <= -EPS {
+            continue;
+        }
+        let oy = (hi.y + offset.y).min(bmax.y) - (lo.y + offset.y).max(bmin.y);
+        if oy <= -EPS {
+            continue;
+        }
+        let oz = (hi.z + offset.z).min(bmax.z) - (lo.z + offset.z).max(bmin.z);
+        if oz <= -EPS {
+            continue;
+        }
+        if ox > EPS && oy > EPS && oz > EPS {
+            return FastOverlap::Inside;
+        }
+        boundary = true;
+    }
+    if boundary {
+        FastOverlap::Boundary
+    } else {
+        FastOverlap::Outside
+    }
+}
+
 pub struct BlockCollisionScan<'w, 'c, W: BlockCollisionWorld> {
     world: &'w mut W,
     context: CollisionContext<'c>,
@@ -129,6 +257,8 @@ pub struct BlockCollisionScan<'w, 'c, W: BlockCollisionWorld> {
     /// the unit cube (finite bounds always make one).
     entity_shape: Option<VoxelShape>,
     only_suffocating: bool,
+    /// A boolean collision query does not need translated full-cube geometry.
+    presence_only: bool,
     start: BlockPos,
     sizes: [usize; 3],
     index: usize,
@@ -136,9 +266,19 @@ pub struct BlockCollisionScan<'w, 'c, W: BlockCollisionWorld> {
     cursor: [usize; 3],
     count: usize,
     budget: usize,
-    chunk: Option<(ChunkPos, W::Chunk)>,
-    /// `may_reach_out` of the last section an outer cell was in.
-    reach: Option<(ChunkPos, i32, bool)>,
+    /// The last cell's chunk and its section's facts: the cells of a row in one chunk share
+    /// them, so most cells need one comparison.
+    here: Option<(W::Chunk, SectionFacts)>,
+    /// The `here` before, with `missing_stays`: a row across a chunk border goes back and forth
+    /// between the two.
+    there: Option<(W::Chunk, SectionFacts)>,
+    /// The facts of the last sections cells were in, replaced in turn. A box
+    /// across a chunk border goes back and forth between two columns on every
+    /// row, so one remembered section is asked again at each crossing.
+    sections: [Option<SectionFacts>; REACH_SECTIONS],
+    sections_next: usize,
+    /// `missing_chunks_stay_missing`, asked once.
+    missing_stays: bool,
     failed: bool,
 }
 impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
@@ -156,22 +296,125 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
             CellError::InvalidBounds => CollisionScanError::InvalidBounds,
             CellError::TooLarge => CollisionScanError::TooLarge,
         })?;
+        let missing_stays = world.missing_chunks_stay_missing();
         Ok(Self {
             world,
             context,
             bounds,
             entity_shape: None,
             only_suffocating,
+            presence_only: false,
             start,
             sizes: sizes.map(|s| s as usize),
             index: 0,
             cursor: [0; 3],
             count,
             budget: candidate_budget,
-            chunk: None,
-            reach: None,
+            here: None,
+            there: None,
+            sections: [None; REACH_SECTIONS],
+            sections_next: 0,
+            missing_stays,
             failed: false,
         })
+    }
+
+    /// Boolean collision query with the same cursor, budget, and callback order
+    /// as the ordinary iterator. Avoid constructing translated geometry for a
+    /// full collision cube, since the caller only needs to know whether one exists.
+    pub fn any_collision(
+        world: &'w mut W,
+        context: CollisionContext<'c>,
+        bounds: Aabb,
+        only_suffocating: bool,
+        candidate_budget: usize,
+    ) -> Result<bool, CollisionScanError<W::Error>> {
+        let mut scan = Self::new(world, context, bounds, only_suffocating, candidate_budget)?;
+        scan.presence_only = true;
+        Ok(scan.find_next()?.is_some())
+    }
+
+    /// The cells after the current one (cell `x` of its row, block x `block_x`) that are in the
+    /// same row and chunk, never more than the budget has left: what can be passed at once.
+    fn rest_in_chunk(&self, x: usize, block_x: i32) -> usize {
+        (self.sizes[0] - 1 - x)
+            .min(15 - (block_x & 15) as usize)
+            .min(self.budget.saturating_sub(self.index))
+    }
+
+    /// The chunk and section facts of a cell in another chunk or section than the last one's;
+    /// None in a missing chunk.
+    fn enter(
+        &mut self,
+        at: ChunkPos,
+        section_y: i32,
+    ) -> Result<Option<(W::Chunk, SectionFacts)>, CollisionScanError<W::Error>> {
+        if self.missing_stays
+            && let Some((chunk, facts)) = self.there
+            && facts.at == at
+            && facts.section_y == section_y
+        {
+            std::mem::swap(&mut self.here, &mut self.there);
+            return Ok(Some((chunk, facts)));
+        }
+        let chunk = match self.here {
+            Some((chunk, facts)) if facts.at == at => chunk,
+            _ => match self
+                .world
+                .collision_chunk(at)
+                .map_err(CollisionScanError::World)?
+            {
+                Some(chunk) => chunk,
+                None => {
+                    // Vanilla forgets its chunk after a missing one and asks for it again. With
+                    // `missing_stays` asking has no effect: `here` stays, as no cell of the
+                    // missing chunk matches it.
+                    if !self.missing_stays {
+                        self.here = None;
+                    }
+                    return Ok(None);
+                }
+            },
+        };
+        let facts = self.section_facts(at, chunk, section_y)?;
+        self.there = self.here;
+        self.here = Some((chunk, facts));
+        Ok(Some((chunk, facts)))
+    }
+
+    /// The facts of the section a cell is in, asked once per section the scan enters.
+    fn section_facts(
+        &mut self,
+        at: ChunkPos,
+        chunk: W::Chunk,
+        section_y: i32,
+    ) -> Result<SectionFacts, CollisionScanError<W::Error>> {
+        if let Some(&facts) = self
+            .sections
+            .iter()
+            .flatten()
+            .find(|facts| facts.at == at && facts.section_y == section_y)
+        {
+            return Ok(facts);
+        }
+        let empty = self
+            .world
+            .section_is_empty(chunk, section_y)
+            .map_err(CollisionScanError::World)?;
+        let reaches = !empty
+            && self
+                .world
+                .may_reach_out(chunk, section_y)
+                .map_err(CollisionScanError::World)?;
+        let facts = SectionFacts {
+            at,
+            section_y,
+            empty,
+            reaches,
+        };
+        self.sections[self.sections_next] = Some(facts);
+        self.sections_next = (self.sections_next + 1) % REACH_SECTIONS;
+        Ok(facts)
     }
 
     /// Move the cursor `n` cells further along its row; `n` must not pass
@@ -210,11 +453,10 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
                     self.cursor[2] += 1;
                 }
             }
-            let kind = relative
-                .into_iter()
-                .zip(self.sizes)
-                .filter(|(p, size)| *p == 0 || *p == size - 1)
-                .count();
+            // How many of the cell's three coordinates lie on the box's outer layer.
+            let kind = usize::from(relative[0] == 0 || relative[0] == width - 1)
+                + usize::from(relative[1] == 0 || relative[1] == height - 1)
+                + usize::from(relative[2] == 0 || relative[2] == depth - 1);
             if kind == 3 {
                 continue;
             }
@@ -222,54 +464,53 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
                 .start
                 .offset(relative[0] as i32, relative[1] as i32, relative[2] as i32);
             let chunk_position = p.chunk();
-            let chunk = match self.chunk {
-                Some((at, chunk)) if at == chunk_position => Some(chunk),
-                _ => {
-                    let chunk = self
-                        .world
-                        .collision_chunk(chunk_position)
-                        .map_err(CollisionScanError::World)?;
-                    self.chunk = chunk.map(|chunk| (chunk_position, chunk));
-                    chunk
+            let section_y = p.y >> 4;
+            let (chunk, facts) = match self.here {
+                Some((chunk, facts))
+                    if facts.at == chunk_position && facts.section_y == section_y =>
+                {
+                    (chunk, facts)
                 }
+                _ => match self.enter(chunk_position, section_y)? {
+                    Some(here) => here,
+                    None => {
+                        // A chunk that stays missing has nothing in the rest of the row's cells
+                        // in it: they are passed at once, as a section without blocks is below.
+                        if self.missing_stays {
+                            let rest = self.rest_in_chunk(relative[0], p.x);
+                            self.skip(rest);
+                        }
+                        continue;
+                    }
+                },
             };
-            let Some(chunk) = chunk else {
+            // A section whose blocks have no collision shape gives nothing for any cell in it,
+            // inner or outer: the rest of the row in it is passed at once (never beyond the
+            // budget, which still ends the scan where it would have). A far move's sweep is
+            // mostly sky and chunks not loaded.
+            if facts.empty {
+                let rest = self.rest_in_chunk(relative[0], p.x);
+                self.skip(rest);
                 continue;
-            };
+            }
             // An outer cell only counts for a block reaching out of its own
             // cell: most sections hold none, so their outer cells go unread
             // (the result is the same, with a fifth of the block reads for a
             // mob's box).
-            if kind != 0 {
-                let section_y = p.y >> 4;
-                let reaches = match self.reach {
-                    Some((at, y, reaches)) if at == chunk_position && y == section_y => reaches,
-                    _ => {
-                        let reaches = self
-                            .world
-                            .may_reach_out(chunk, section_y)
-                            .map_err(CollisionScanError::World)?;
-                        self.reach = Some((chunk_position, section_y, reaches));
-                        reaches
-                    }
-                };
-                if !reaches {
-                    // On a row along the box's bottom, top or sides every
-                    // cell is outer: the rest of it in this chunk is passed
-                    // at once (never beyond the budget, which still ends the
-                    // scan where it would have).
-                    if relative[1] == 0
-                        || relative[1] == height - 1
-                        || relative[2] == 0
-                        || relative[2] == depth - 1
-                    {
-                        let rest = (width - 1 - relative[0])
-                            .min(15 - (p.x & 15) as usize)
-                            .min(self.budget.saturating_sub(self.index));
-                        self.skip(rest);
-                    }
-                    continue;
+            if kind != 0 && !facts.reaches {
+                // On a row along the box's bottom, top or sides every
+                // cell is outer: the rest of it in this chunk is passed
+                // at once (never beyond the budget, which still ends the
+                // scan where it would have).
+                if relative[1] == 0
+                    || relative[1] == height - 1
+                    || relative[2] == 0
+                    || relative[2] == depth - 1
+                {
+                    let rest = self.rest_in_chunk(relative[0], p.x);
+                    self.skip(rest);
                 }
+                continue;
             }
             let block = self
                 .world
@@ -300,7 +541,11 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
                 if !self.bounds.intersects_corners(offset, top) {
                     continue;
                 }
-                shape.moved(offset)
+                if self.presence_only {
+                    VoxelShape::block()
+                } else {
+                    shape.moved(offset)
+                }
             } else {
                 // Shapes whose bounds miss the box share no volume with it:
                 // joinIsNotEmpty(AND) is false without moving them.
@@ -310,21 +555,34 @@ impl<'w, 'c, W: BlockCollisionWorld> BlockCollisionScan<'w, 'c, W> {
                 {
                     continue;
                 }
-                let moved = shape.moved(offset);
-                let entity_shape = match &self.entity_shape {
-                    Some(shape) => shape,
-                    None => self.entity_shape.insert(
-                        VoxelShape::from_box(self.bounds).map_err(CollisionScanError::Shape)?,
-                    ),
-                };
-                if moved.is_empty()
-                    || !moved
-                        .join_is_not_empty(entity_shape, ShapeOp::AND)
-                        .map_err(CollisionScanError::Shape)?
-                {
-                    continue;
+                match fast_box_overlap(&shape, offset, self.bounds) {
+                    FastOverlap::Outside => continue,
+                    FastOverlap::Inside => {
+                        if self.presence_only {
+                            VoxelShape::block()
+                        } else {
+                            moved_shape(p, offset, &shape)
+                        }
+                    }
+                    FastOverlap::Boundary => {
+                        let moved = moved_shape(p, offset, &shape);
+                        let entity_shape = match &self.entity_shape {
+                            Some(shape) => shape,
+                            None => self.entity_shape.insert(
+                                VoxelShape::from_box(self.bounds)
+                                    .map_err(CollisionScanError::Shape)?,
+                            ),
+                        };
+                        if moved.is_empty()
+                            || !moved
+                                .join_is_not_empty(entity_shape, ShapeOp::AND)
+                                .map_err(CollisionScanError::Shape)?
+                        {
+                            continue;
+                        }
+                        moved
+                    }
                 }
-                moved
             };
             return Ok(Some(BlockCollisionHit {
                 position: p,

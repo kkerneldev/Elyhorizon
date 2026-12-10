@@ -6,12 +6,13 @@
 
 use crate::{
     admin::{self, Action},
-    backup,
-    config::Config,
-    engine,
+    backup, engine,
     http::{self, Request, Response},
-    panel, settings,
-    update::{self, Install},
+    panel, settings, update,
+};
+use horizon_server_launch::{
+    Install,
+    config::{self, Config},
 };
 use serde_json::{Value, json};
 use std::{
@@ -48,7 +49,7 @@ pub struct Route {
 }
 
 /// Every endpoint `start` and [`route`] answer; a test checks the two agree.
-pub const ROUTES: [Route; 28] = [
+pub const ROUTES: [Route; 32] = [
     Route {
         method: "GET",
         path: "/api/v1/status",
@@ -73,9 +74,9 @@ pub const ROUTES: [Route; 28] = [
     Route {
         method: "GET",
         path: "/api/v1/events",
-        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default)",
+        takes: "`?since=N` (or `Last-Event-ID`), `?types=join,leave,kick,chat,chat_filtered,death,log,phase` (all by default; `chat_filtered` is still accepted but no longer sent: chat filtering is the chat_guard server mod's)",
         answers: "with `Accept: text/event-stream`, server-sent events as they happen (`id`, `event`: the type, `data`: JSON); otherwise `{\"next\": N, \"events\": [...]}`",
-        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat, messages the chat filter refused (`chat_filtered`, without their text) and deaths (the last 2000 kept)",
+        what: "Log lines, the supervisor's phase, and the game's joins, leaves, kicks, chat and deaths (the last 2000 kept)",
     },
     Route {
         method: "POST",
@@ -90,6 +91,13 @@ pub const ROUTES: [Route; 28] = [
         takes: "",
         answers: "`{\"ok\": true}`",
         what: "Stop the game and the supervisor",
+    },
+    Route {
+        method: "POST",
+        path: "/api/v1/start",
+        takes: "",
+        answers: "`{\"ok\": true}`",
+        what: "Start the game while keeping the supervisor and API running",
     },
     Route {
         method: "POST",
@@ -127,11 +135,25 @@ pub const ROUTES: [Route; 28] = [
         what: "Download a backup",
     },
     Route {
+        method: "GET",
+        path: "/api/v1/crash-reports",
+        takes: "",
+        answers: "`{\"reports\": [{\"name\", \"bytes\"}]}`, newest first (the `.txt` files in `crash-reports/`)",
+        what: "List the game's crash reports",
+    },
+    Route {
+        method: "GET",
+        path: "/api/v1/crash-reports/read",
+        takes: "`?name=<file>` (a name `crash-reports` lists)",
+        answers: "the report's text (`text/plain`)",
+        what: "Read one crash report",
+    },
+    Route {
         method: "POST",
         path: "/api/v1/restore",
-        takes: "`{\"name\": \"<backup>\"}`",
-        answers: "`{\"name\": \"<backup>\"}`",
-        what: "Restart the game with that backup's world (the current one is kept in backups/)",
+        takes: "`{\"name\": \"<backup>\", \"dimension\": \"minecraft:the_nether\"}` (`name` must be a nonblank string; `dimension` is optional)",
+        answers: "`{\"name\": \"<backup>\", \"dimension\": \"<id>\" or null}`; `400` if no backup name is given",
+        what: "Restart the game with that backup's world, or only one dimension of it (what it replaces is kept in backups/)",
     },
     Route {
         method: "POST",
@@ -144,15 +166,22 @@ pub const ROUTES: [Route; 28] = [
         method: "GET",
         path: "/api/v1/metrics/prometheus",
         takes: "",
-        answers: "the latest sample as Prometheus text: `horizon_up`, `horizon_tps`, `horizon_mspt{stat}`, `horizon_players_online`, `horizon_memory_rss_bytes`...",
+        answers: "the latest sample as Prometheus text: `horizon_up`, `horizon_tps`, `horizon_mspt{stat}`, `horizon_players_online`, `horizon_memory_rss_bytes`, `horizon_loaded_chunks{dimension}` and `horizon_entities{dimension}` (players and block entities apart)...",
         what: "Metrics for a monitoring tool to scrape",
     },
     Route {
         method: "GET",
         path: "/api/v1/players",
         takes: "",
-        answers: "`online` (name, uuid, address, ping_ms, op_level), `max_players`, `ops`, `whitelist` (`enabled`, `players`), `bans`, `ip_bans` (with reason, source, created, expires)",
+        answers: "`online` (name, uuid, address, ping_ms, dimension, position, op_level), `max_players`, `ops`, `whitelist` (`enabled`, `players`), `bans`, `ip_bans` (with reason, source, created, expires)",
         what: "Who is online, and vanilla's lists",
+    },
+    Route {
+        method: "GET",
+        path: "/api/v1/mods",
+        takes: "",
+        answers: "`mods` (id, version) from the running engine's LoadedMods inventory; `provenance` contains `engine` (found, target, base, horizon, hooks) and `native` (id, version, sha256) from the configured program's native-mods.json. 409 when the runtime inventory is unavailable",
+        what: "The packages loaded by the running server, with build provenance separate",
     },
     Route {
         method: "POST",
@@ -252,6 +281,8 @@ pub const ROUTES: [Route; 28] = [
 pub enum Phase {
     Starting,
     Running,
+    /// The supervisor stays alive after the game stops so local management can edit its files.
+    Stopped,
     Stopping,
     /// Stopping the game to start it again (`restart`), or waiting to after a crash.
     Restarting,
@@ -262,6 +293,7 @@ impl Phase {
         match self {
             Self::Starting => "starting",
             Self::Running => "running",
+            Self::Stopped => "stopped",
             Self::Stopping => "stopping",
             Self::Restarting => "restarting",
         }
@@ -303,6 +335,8 @@ impl Log {
 
 /// How long a game started on another release has to come up before the switch is undone.
 pub const UPDATE_TIMEOUT: Duration = Duration::from_secs(300);
+/// The longest a new release may take to come up: a day.
+pub const MAX_UPDATE_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// Updates and rollbacks (update.rs): what the check found, what is under way, how the last one ended.
 #[derive(Default)]
@@ -327,8 +361,11 @@ pub struct Shared {
     pub log: Mutex<Log>,
     pub stop: AtomicBool,
     pub restart: AtomicBool,
-    /// The backup to put in place before the game starts again (`restore`).
-    pub restore: Mutex<Option<String>>,
+    /// Stop the supervisor after the engine exits; a game-issued stop leaves the API available.
+    pub shutdown: AtomicBool,
+    /// The backup (and, when only one dimension comes back, its id) to put in place before the game starts
+    /// again (`restore`).
+    pub restore: Mutex<Option<(String, Option<String>)>>,
     /// Held while a backup is written: one at a time.
     pub backing_up: Mutex<()>,
     pub started: Instant,
@@ -344,6 +381,8 @@ pub struct Shared {
     pub event_added: std::sync::Condvar,
     /// The management protocol's connections, which its notifications go to (management.rs).
     pub management: crate::management::Clients,
+    /// `[proxy]`'s listener, when it is on (proxy/mod.rs).
+    pub proxy: Mutex<Option<crate::proxy::Proxy>>,
 }
 
 impl Shared {
@@ -365,6 +404,7 @@ impl Shared {
             log: Mutex::new(Log::default()),
             stop: AtomicBool::new(false),
             restart: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
             restore: Mutex::new(None),
             backing_up: Mutex::new(()),
             started: Instant::now(),
@@ -375,7 +415,15 @@ impl Shared {
             events: Mutex::default(),
             event_added: std::sync::Condvar::new(),
             management: crate::management::Clients::default(),
+            proxy: Mutex::new(None),
         })
+    }
+
+    /// What `[proxy]` is told as the game starts, stops and ends (proxy/mod.rs); nothing when it is off.
+    pub fn proxy(&self, tell: impl FnOnce(&crate::proxy::Proxy)) {
+        if let Some(proxy) = self.proxy.lock().unwrap().as_ref() {
+            tell(proxy);
+        }
     }
 
     /// Ends an update or rollback: its outcome, in the log and in `status`.
@@ -417,7 +465,16 @@ impl Shared {
             update.busy = Some("Looking for the newest release".into());
         }
         if let Some(tag) = tag {
-            if !install.release(&tag).is_dir() || tag.contains(['/', '\\']) {
+            // A plain release name, as `update::unpack` requires: ".." is a folder without a slash, and
+            // would point `current` at the install's root.
+            // On Windows `releases\C:` joins to the drive-relative path `C:`, so a tag with a colon
+            // is refused too, and it must be exactly one normal path component.
+            let mut parts = std::path::Path::new(&tag).components();
+            let plain = !tag.starts_with('.')
+                && !tag.contains(['/', '\\', ':'])
+                && matches!(parts.next(), Some(std::path::Component::Normal(_)))
+                && parts.next().is_none();
+            if !plain || !install.release(&tag).is_dir() {
                 self.update.lock().unwrap().busy = None;
                 return Err(format!(
                     "{tag} isn't installed (`horizon-server update` downloads it)"
@@ -432,7 +489,7 @@ impl Shared {
             .spawn(move || {
                 let fetched = (|| {
                     let current = install.current().unwrap_or_default();
-                    let release = update::release(None)?;
+                    let release = update::release(&install, None)?;
                     if !update::update_available(&release.tag, &current) {
                         return Ok(None);
                     }
@@ -464,8 +521,15 @@ impl Shared {
         self.state.lock().unwrap().phase = phase;
         self.emit("phase", json!({ "phase": phase.name() }));
     }
-    fn phase(&self) -> Phase {
+    pub(crate) fn phase(&self) -> Phase {
         self.state.lock().unwrap().phase
+    }
+    /// Stops the game and then the supervisor itself (`POST /api/v1/stop`, the management `server/stop`): the
+    /// process exits, as vanilla's does. Only a `stop` that reaches the game some other way leaves the supervisor
+    /// in [`Phase::Stopped`].
+    pub fn shut_down(&self) {
+        self.shutdown.store(true, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
     }
 
     /// A backup while the server runs: the game saves everything and stops writing while the zip is made.
@@ -477,23 +541,62 @@ impl Shared {
                 engine::Control::connect(&self.dir)
                     .map_err(|e| format!("the game didn't answer: {e}"))?,
             ),
-            // Between a crash and the restart nothing writes the world.
-            Phase::Restarting => None,
+            // Between game runs nothing writes the world.
+            Phase::Stopped | Phase::Restarting => None,
             Phase::Starting | Phase::Stopping => {
                 return Err("the game is starting or stopping: try again in a moment".into());
             }
         };
         if let Some(game) = game.as_mut() {
-            for command in ["console save-off", "console save-all flush"] {
-                game.ask(command)
-                    .map_err(|e| format!("the game didn't save: {e}"))?;
+            let saved = game
+                .ask("console save-off")
+                .and_then(reject_control_error)
+                .and_then(|_| {
+                    // A big world's flush can take longer than an ordinary reply.
+                    game.set_reply_timeout(FLUSH_TIMEOUT)?;
+                    let flushed = game
+                        .ask("console save-all flush")
+                        .and_then(reject_control_error);
+                    let _ = game.set_reply_timeout(engine::REPLY_TIMEOUT);
+                    flushed
+                });
+            if let Err(e) = saved {
+                // Saving may be off already (a save-off whose reply was lost counts): it goes back
+                // on, or the game would run without autosaving until the next backup.
+                save_on(&self.dir, None);
+                return Err(format!("the game didn't save: {e}"));
             }
         }
         let result = backup::create(&self.dir, &config, file_name);
         if let Some(game) = game.as_mut() {
-            let _ = game.ask("console save-on");
+            save_on(&self.dir, Some(game));
         }
         result
+    }
+}
+
+/// A JSON error is a reply, but it does not mean the requested save command ran.
+fn reject_control_error(reply: Value) -> std::io::Result<Value> {
+    if let Some(error) = reply.get("error").filter(|error| !error.is_null()) {
+        let message = error
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| error.to_string());
+        return Err(std::io::Error::other(message));
+    }
+    Ok(reply)
+}
+
+/// How long a backup waits for the game's `save-all flush`.
+const FLUSH_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Saving back on after a backup: over `game` when it is still in step, else (or when that
+/// fails) over a connection of its own, since a reply that timed out leaves the old one out of
+/// step.
+fn save_on(dir: &std::path::Path, game: Option<&mut engine::Control>) {
+    let sent = game.is_some_and(|g| g.ask("console save-on").is_ok());
+    if !sent {
+        let _ = engine::Control::connect(dir).and_then(|mut g| g.ask("console save-on"));
     }
 }
 
@@ -529,36 +632,23 @@ fn updates(shared: &Shared) -> Value {
     })
 }
 
-/// A random token: two 64-bit hashes keyed by the OS's random hasher seeds, the time and the process.
+/// A random token: 128 bits from the OS's random generator, as 32 hex digits.
 pub fn random_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    (0..2u64)
-        .map(|i| {
-            let mut h = std::collections::hash_map::RandomState::new().build_hasher();
-            h.write_u64(i);
-            h.write_u128(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_nanos()),
-            );
-            h.write_u32(std::process::id());
-            format!("{:016x}", h.finish())
-        })
-        .collect()
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS random generator");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 pub fn same_token(a: &str, b: &str) -> bool {
-    a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+    // Digests of a fixed length: not even the token's length shows in the time taken.
+    use sha2::{Digest, Sha256};
+    let (x, y) = (Sha256::digest(a.as_bytes()), Sha256::digest(b.as_bytes()));
+    x.iter().zip(y.iter()).fold(0u8, |d, (p, q)| d | (p ^ q)) == 0
 }
 
-/// Writes a file only its owner can read.
-pub fn write_private(path: &Path, text: impl AsRef<[u8]>) -> std::io::Result<()> {
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    options.open(path)?.write_all(text.as_ref())
-}
+/// Writes a file only its owner can read: through a private temporary file renamed over it
+/// (`horizon_platform::server_files::private_file`), so an older, wider-readable file never keeps the token.
+pub use horizon_platform::server_files::private_file::write_private;
 
 /// Removes the endpoint file when the supervisor ends.
 pub struct Endpoint(PathBuf);
@@ -579,7 +669,7 @@ pub fn start(shared: Arc<Shared>) -> Result<Endpoint, String> {
         "" => random_token(),
         token => token.to_owned(),
     };
-    let public = !crate::config::private(address.ip());
+    let public = !config::private(address.ip());
     if public {
         crate::supervisor::note(
             &shared,
@@ -660,7 +750,8 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             let line = serde_json::from_slice::<Value>(&request.body)
                 .ok()
                 .and_then(|v| v["line"].as_str().map(str::to_owned));
-            let Some(line) = line.filter(|l| !l.trim().is_empty() && !l.contains('\n')) else {
+            let Some(line) = line.filter(|l| !l.trim().is_empty() && !l.contains(['\n', '\r']))
+            else {
                 return Response::error(400, "the body must be {\"line\": \"<one command>\"}");
             };
             if shared.state.lock().unwrap().phase != Phase::Running {
@@ -674,7 +765,14 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             }
         }
         ("POST", "/api/v1/stop") => {
-            shared.stop.store(true, Ordering::SeqCst);
+            shared.shut_down();
+            Response::json(200, &json!({ "ok": true }))
+        }
+        ("POST", "/api/v1/start") => {
+            if shared.phase() != Phase::Stopped {
+                return Response::error(409, "the game isn't stopped right now");
+            }
+            shared.restart.store(true, Ordering::SeqCst);
             Response::json(200, &json!({ "ok": true }))
         }
         ("POST", "/api/v1/restart") => {
@@ -702,20 +800,34 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         }
         ("POST", "/api/v1/restore") => {
             let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-            match backup::find(&shared.dir, body["name"].as_str().unwrap_or_default()) {
+            let Some(name) = body["name"]
+                .as_str()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            else {
+                return Response::error(400, "a backup name is required");
+            };
+            match backup::find(&shared.dir, name) {
                 Ok(name) => {
-                    *shared.restore.lock().unwrap() = Some(name.clone());
+                    let dimension = match body["dimension"].as_str() {
+                        None => None,
+                        Some(d) => match backup::dimension_folder(d) {
+                            Ok((id, _)) => Some(id),
+                            Err(e) => return Response::error(400, &e),
+                        },
+                    };
+                    *shared.restore.lock().unwrap() = Some((name.clone(), dimension.clone()));
                     shared.restart.store(true, Ordering::SeqCst);
-                    Response::json(200, &json!({ "name": name }))
+                    Response::json(200, &json!({ "name": name, "dimension": dimension }))
                 }
                 Err(e) => Response::error(404, &e),
             }
         }
         ("POST", "/api/v1/update") => {
             let body: Value = serde_json::from_slice(&request.body).unwrap_or(Value::Null);
-            let timeout = body["timeout"]
-                .as_u64()
-                .map_or(UPDATE_TIMEOUT, Duration::from_secs);
+            let timeout = body["timeout"].as_u64().map_or(UPDATE_TIMEOUT, |s| {
+                Duration::from_secs(s.max(1)).min(MAX_UPDATE_TIMEOUT)
+            });
             match shared.start_update(body["tag"].as_str().map(str::to_owned), timeout) {
                 Ok(()) => Response::json(200, &json!({ "ok": true })),
                 Err(e) => Response::error(409, &e),
@@ -723,6 +835,7 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         }
         ("GET", "/api/v1/metrics/prometheus") => admin::prometheus(shared),
         ("GET", "/api/v1/players") => admin::players(shared),
+        ("GET", "/api/v1/mods") => admin::mods(shared),
         ("POST", "/api/v1/players/kick") => admin::act(shared, Action::Kick, &request.body),
         ("POST", "/api/v1/players/ban") => admin::act(shared, Action::Ban, &request.body),
         ("POST", "/api/v1/players/pardon") => admin::act(shared, Action::Pardon, &request.body),
@@ -763,6 +876,31 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
             }
             Response::file(shared.dir.join(backup::DIR).join(name), name)
         }
+        ("GET", "/api/v1/crash-reports") => {
+            let list: Vec<Value> = crash_reports(&shared.dir)
+                .into_iter()
+                .map(|(name, bytes)| json!({ "name": name, "bytes": bytes }))
+                .collect();
+            Response::json(200, &json!({ "reports": list }))
+        }
+        ("GET", "/api/v1/crash-reports/read") => {
+            // Only a name the listing holds is read, so a path (`../`, `/`) matches nothing.
+            let name = request.param("name").unwrap_or_default();
+            if !crash_reports(&shared.dir).iter().any(|(n, _)| n == name) {
+                return Response::error(
+                    404,
+                    "no such crash report (`GET /api/v1/crash-reports` lists them)",
+                );
+            }
+            match std::fs::read(shared.dir.join(CRASH_DIR).join(name)) {
+                Ok(bytes) => Response::text(
+                    200,
+                    "text/plain; charset=utf-8",
+                    String::from_utf8_lossy(&bytes).into_owned(),
+                ),
+                Err(e) => Response::error(409, &e.to_string()),
+            }
+        }
         ("GET", "/api/v1/config") => match settings::shown(&shared.dir) {
             Ok(config) => Response::json(200, &json!({ "config": config })),
             Err(e) => Response::error(409, &e),
@@ -771,6 +909,25 @@ pub fn route(shared: &Arc<Shared>, request: &Request) -> Response {
         (_, path) if ROUTES.iter().any(|r| r.path == path) => Response::error(405, "wrong method"),
         _ => Response::error(404, "no such endpoint"),
     }
+}
+
+/// Where the game writes its crash reports, under the server folder.
+const CRASH_DIR: &str = "crash-reports";
+
+/// The crash reports (`*.txt` files directly in `crash-reports/`) with their sizes, newest name first.
+fn crash_reports(dir: &std::path::Path) -> Vec<(String, u64)> {
+    let mut out: Vec<(String, u64)> = std::fs::read_dir(dir.join(CRASH_DIR))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let meta = e.metadata().ok().filter(|m| m.is_file())?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            name.ends_with(".txt").then_some((name, meta.len()))
+        })
+        .collect();
+    out.sort_by(|a, b| b.0.cmp(&a.0));
+    out
 }
 
 /// `PATCH /api/v1/config`: `config set` for a program, without the settings that change who can reach the
@@ -801,12 +958,8 @@ fn patch_config(shared: &Shared, body: &[u8]) -> Response {
         lines.push(format!("{key}={text}"));
     }
     let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
-    let live = |line: &str| {
-        shared.phase() == Phase::Running
-            && engine::Control::connect(&shared.dir)
-                .and_then(|mut c| c.ask(&format!("console {line}")))
-                .is_ok()
-    };
+    let live =
+        |line: &str| shared.phase() == Phase::Running && settings::ask_game(&shared.dir, line);
     let running = matches!(shared.phase(), Phase::Running | Phase::Restarting);
     match settings::apply(
         &shared.dir,
@@ -825,6 +978,22 @@ fn patch_config(shared: &Shared, body: &[u8]) -> Response {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A shorter wait for the endpoint file in tests that expect it never to appear.
+    pub(crate) static ENDPOINT_WAIT: std::cell::Cell<Option<Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// How long `Client::open` waits for the endpoint file of a server that holds the lock.
+fn endpoint_wait() -> Duration {
+    #[cfg(test)]
+    if let Some(wait) = ENDPOINT_WAIT.with(|w| w.get()) {
+        return wait;
+    }
+    Duration::from_secs(5)
+}
+
 /// The API of the server running in a folder, for the CLI.
 pub struct Client {
     address: SocketAddr,
@@ -839,7 +1008,7 @@ impl Client {
         }
         // The supervisor writes the endpoint just after taking the lock: give it a moment.
         let path = dir.join(ENDPOINT);
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + endpoint_wait();
         let text = loop {
             match std::fs::read_to_string(&path) {
                 Ok(text) => break text,
@@ -920,6 +1089,352 @@ impl Client {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    fn an_update_names_a_release_not_a_folder_around_it() {
+        let root = std::fs::canonicalize(std::env::temp_dir())
+            .unwrap()
+            .join(format!("horizon-server-update-tag-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("releases/v2")).unwrap();
+        let dir = root.join("server");
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::with_install(&dir, Some(Install { root: root.clone() }));
+        for tag in ["..", ".", "", ".hidden", "v2/../v2", "..\\x", "C:", "C:x"] {
+            let err = shared
+                .start_update(Some(tag.into()), Duration::from_secs(1))
+                .unwrap_err();
+            assert!(err.contains("isn't installed"), "{tag:?}: {err}");
+            assert!(shared.update.lock().unwrap().pending.is_none(), "{tag:?}");
+        }
+        shared
+            .start_update(Some("v2".into()), Duration::from_secs(1))
+            .unwrap();
+        assert_eq!(
+            shared
+                .update
+                .lock()
+                .unwrap()
+                .pending
+                .as_ref()
+                .map(|p| p.0.as_str()),
+            Some("v2")
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn tokens_compare_whole() {
+        assert!(same_token("abc123", "abc123"));
+        assert!(!same_token("abc123", "abc124"));
+        assert!(!same_token("abc123", "abc1234"));
+        assert!(!same_token("", "a"));
+    }
+
+    fn wire_reply(
+        address: SocketAddr,
+        method: &str,
+        path: &str,
+        host: &str,
+        token: Option<&str>,
+        body: &str,
+    ) -> Value {
+        use std::io::{Read, Write};
+        let mut stream = std::net::TcpStream::connect(address).unwrap();
+        let authorization = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        write!(
+            stream,
+            "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{authorization}Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        stream.flush().unwrap();
+        let mut text = String::new();
+        stream.read_to_string(&mut text).unwrap();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap();
+        let mut lines = head.lines();
+        let status = lines
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|status| status.parse::<u16>().ok())
+            .unwrap();
+        let headers: Vec<Value> = lines
+            .filter_map(|line| {
+                let (name, value) = line.split_once(": ")?;
+                Some(json!([name, value]))
+            })
+            .collect();
+        json!({
+            "status": status,
+            "headers": headers,
+            "body": serde_json::from_str::<Value>(body).unwrap(),
+        })
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn auth_and_command_replies_match_api_v1_goldens() {
+        let golden: Value =
+            serde_json::from_str(include_str!("../testdata/api-v1-auth-command.json")).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-auth-command-goldens-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+        let toml =
+            crate::config::TEMPLATE.replace("token = \"\"", "token = \"test-token-for-api\"");
+        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let endpoint = start(shared).unwrap();
+        let endpoint_info: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(ENDPOINT)).unwrap()).unwrap();
+        let address: SocketAddr = endpoint_info["address"].as_str().unwrap().parse().unwrap();
+        let token = endpoint_info["token"].as_str().unwrap();
+        let host = address.to_string();
+        let call =
+            |case: &str, method: &str, path: &str, request_token: Option<&str>, body: &str| {
+                let actual = wire_reply(address, method, path, &host, request_token, body);
+                assert_eq!(actual, golden[case], "{case}");
+            };
+        let call_host = |case: &str, host: &str| {
+            let actual = wire_reply(address, "GET", "/api/v1/status", host, Some(token), "");
+            assert_eq!(actual, golden[case], "{case}");
+        };
+        call("missing_token", "GET", "/api/v1/status", None, "");
+        call("wrong_token", "GET", "/api/v1/status", Some("wrong"), "");
+        call_host("wrong_host", "example.invalid");
+        call(
+            "command_malformed",
+            "POST",
+            "/api/v1/command",
+            Some(token),
+            "not json",
+        );
+        call(
+            "command_missing_line",
+            "POST",
+            "/api/v1/command",
+            Some(token),
+            "{}",
+        );
+        call(
+            "command_newline",
+            "POST",
+            "/api/v1/command",
+            Some(token),
+            r#"{"line":"say hi\nthere"}"#,
+        );
+        call(
+            "command_blank",
+            "POST",
+            "/api/v1/command",
+            Some(token),
+            r#"{"line":"   "}"#,
+        );
+        call(
+            "command_stopped",
+            "POST",
+            "/api/v1/command",
+            Some(token),
+            r#"{"line":"list"}"#,
+        );
+        call("unknown_endpoint", "GET", "/api/v1/nope", Some(token), "");
+        call("wrong_method", "GET", "/api/v1/command", Some(token), "");
+        drop(endpoint);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn observability_reply(mut response: Response, dynamic: &[&str]) -> Value {
+        assert!(response.stream.is_none());
+        let mut body = serde_json::from_str::<Value>(&response.body)
+            .unwrap_or_else(|_| Value::String(response.body.clone()));
+        for field in dynamic {
+            if let Some(value) = body.get_mut(*field) {
+                *value = json!("<dynamic>");
+            }
+        }
+        if let Some(text) = body.as_str() {
+            let text = text
+                .lines()
+                .map(|line| {
+                    if line.starts_with("horizon_supervisor_uptime_seconds ") {
+                        "horizon_supervisor_uptime_seconds <dynamic>"
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            body = Value::String(if response.body.ends_with('\n') {
+                format!("{text}\n")
+            } else {
+                text
+            });
+        }
+        json!({
+            "status": response.status,
+            "content_type": response.content_type,
+            "headers": std::mem::take(&mut response.headers),
+            "body": body,
+        })
+    }
+
+    #[test]
+    fn observability_replies_match_api_v1_goldens() {
+        let golden: Value =
+            serde_json::from_str(include_str!("../testdata/api-v1-observability.json")).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-observability-goldens-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        {
+            let mut state = shared.state.lock().unwrap();
+            state.crashes = 2;
+            state.last_crash = Some("exit status: 1".into());
+            state.sample = json!({
+                "t": 200,
+                "rss_bytes": 536_870_912u64,
+                "cpu_percent": 12.5,
+                "game": {
+                    "tps": 19.9,
+                    "target_tps": 20.0,
+                    "mspt": { "average": 8.25, "p50": 7.0, "p95": 12.5, "p99": 18.0 },
+                    "players": [{ "name": "Alex" }, { "name": "Steve" }],
+                    "max_players": 20,
+                    "chunks": 321,
+                },
+            });
+        }
+        shared.record(json!({ "t": 100, "game": { "tps": 20.0 } }));
+        shared.record(shared.state.lock().unwrap().sample.clone());
+        shared.log.lock().unwrap().push("first line".into());
+        shared.log.lock().unwrap().push("second line".into());
+
+        let call = |path: &str, query: &str, dynamic: &[&str]| {
+            observability_reply(
+                route(
+                    &shared,
+                    &Request {
+                        method: "GET".into(),
+                        path: path.into(),
+                        query: query.into(),
+                        headers: Vec::new(),
+                        body: Vec::new(),
+                    },
+                ),
+                dynamic,
+            )
+        };
+        let cases = [
+            (
+                "status_stopped",
+                "/api/v1/status",
+                "",
+                &["pid", "uptime_seconds"][..],
+            ),
+            ("logs_all", "/api/v1/logs", "", &[][..]),
+            ("logs_since", "/api/v1/logs", "since=1", &[][..]),
+            ("logs_invalid_since", "/api/v1/logs", "since=nope", &[][..]),
+            ("metrics_all", "/api/v1/metrics", "", &[][..]),
+            ("metrics_since", "/api/v1/metrics", "since=100", &[][..]),
+            (
+                "metrics_invalid_since",
+                "/api/v1/metrics",
+                "since=nope",
+                &[][..],
+            ),
+            (
+                "prometheus_stopped",
+                "/api/v1/metrics/prometheus",
+                "",
+                &[][..],
+            ),
+        ];
+        for (case, path, query, dynamic) in cases {
+            assert_eq!(call(path, query, dynamic), golden[case], "{case}");
+        }
+        shared.set_phase(Phase::Running);
+        assert_eq!(
+            call("/api/v1/metrics/prometheus", "", &[]),
+            golden["prometheus_running"],
+            "prometheus_running"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    const LIFECYCLE_GOLDENS: &str = include_str!("../testdata/api-v1-lifecycle.json");
+
+    fn golden_phase(name: &str) -> Phase {
+        match name {
+            "starting" => Phase::Starting,
+            "running" => Phase::Running,
+            "stopped" => Phase::Stopped,
+            "stopping" => Phase::Stopping,
+            "restarting" => Phase::Restarting,
+            _ => panic!("unknown golden phase {name:?}"),
+        }
+    }
+
+    fn normalize_lifecycle_reply(path: &str, body: &mut Value) {
+        if path == "/api/v1/status" {
+            assert!(body["version"].is_string());
+            assert!(body["pid"].is_u64());
+            assert!(body["uptime_seconds"].is_u64());
+            assert!(body["engine_uptime_seconds"].is_u64());
+            body["version"] = json!("$VERSION");
+            body["pid"] = json!("$PID");
+            body["uptime_seconds"] = json!("$TIME");
+            body["engine_uptime_seconds"] = json!("$TIME");
+        }
+    }
+
+    #[test]
+    fn lifecycle_replies_match_api_v1_goldens() {
+        let cases: Value = serde_json::from_str(LIFECYCLE_GOLDENS).unwrap();
+        for case in cases.as_array().unwrap() {
+            let shared = Shared::with_install(Path::new("unused"), None);
+            let sample = json!({ "t": 200, "tps": 20, "players": 2 });
+            {
+                let mut state = shared.state.lock().unwrap();
+                state.phase = golden_phase(case["phase"].as_str().unwrap());
+                state.engine_pid = Some(4242);
+                state.engine_started = Some(Instant::now());
+                state.crashes = 2;
+                state.last_crash = Some("exit status: 1".into());
+                state.sample = sample.clone();
+            }
+            shared.record(json!({ "t": 100, "tps": 19, "players": 1 }));
+            shared.record(sample);
+            shared.log.lock().unwrap().push("first".into());
+            shared.log.lock().unwrap().push("second".into());
+
+            let raw_path = case["path"].as_str().unwrap();
+            let (path, query) = raw_path.split_once('?').unwrap_or((raw_path, ""));
+            let response = route(
+                &shared,
+                &Request {
+                    method: case["method"].as_str().unwrap().into(),
+                    path: path.into(),
+                    query: query.into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+            );
+            let mut body: Value = serde_json::from_str(&response.body).unwrap();
+            normalize_lifecycle_reply(path, &mut body);
+            assert_eq!(response.status, case["status"], "{}", case["name"]);
+            assert_eq!(body, case["body"], "{}", case["name"]);
+        }
+    }
+
     #[test]
     fn log_keeps_the_last_lines_numbered() {
         let mut log = Log::default();
@@ -941,10 +1456,176 @@ mod tests {
     }
 
     #[test]
+    fn tokens_are_32_hex_digits_and_differ() {
+        let (a, b) = (random_token(), random_token());
+        assert_eq!(a.len(), 32);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_backup_whose_flush_fails_turns_saving_back_on() {
+        let dir = std::env::temp_dir().join(format!("horizon-server-flush-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        // A game that answers everything but drops the connection on the flush, as a reply that
+        // timed out leaves it.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::fs::write(
+            horizon_server_launch::control_path(&dir),
+            json!({"port": port, "token": "t"}).to_string(),
+        )
+        .unwrap();
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let heard = asked.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut writer = stream;
+                let mut line = String::new();
+                while std::io::BufRead::read_line(&mut reader, &mut line).unwrap_or(0) > 0 {
+                    let asked = line.trim().to_owned();
+                    line.clear();
+                    heard.lock().unwrap().push(asked.clone());
+                    if asked == "console save-all flush" {
+                        break;
+                    }
+                    let _ = std::io::Write::write_all(&mut writer, b"{\"ok\":true}\n");
+                }
+            }
+        });
+        let shared = Shared::new(&dir);
+        shared.set_phase(Phase::Running);
+        let said = shared.back_up("test.zip").unwrap_err();
+        assert!(said.contains("didn't save"), "{said}");
+        let asked = asked.lock().unwrap().clone();
+        let commands: Vec<&str> = asked
+            .iter()
+            .filter(|l| !l.starts_with("auth "))
+            .map(String::as_str)
+            .collect();
+        assert_eq!(
+            commands,
+            [
+                "console save-off",
+                "console save-all flush",
+                "console save-on"
+            ],
+            "saving goes back on, over a connection of its own"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_backup_rejects_control_errors_while_startup_is_finishing() {
+        for (case, failed_command, expected_commands) in [
+            (
+                "save-off",
+                "console save-off",
+                vec!["console save-off", "console save-on"],
+            ),
+            (
+                "flush",
+                "console save-all flush",
+                vec![
+                    "console save-off",
+                    "console save-all flush",
+                    "console save-on",
+                ],
+            ),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "horizon-server-backup-startup-error-{}-{case}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(dir.join(".horizon")).unwrap();
+            std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::fs::write(
+                horizon_server_launch::control_path(&dir),
+                json!({"port": port, "token": "t"}).to_string(),
+            )
+            .unwrap();
+            let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+            let heard = asked.clone();
+            let failed_command = failed_command.to_owned();
+            let server = std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                let mut handlers = Vec::new();
+                while handlers.len() < 2 && std::time::Instant::now() < deadline {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let heard = heard.clone();
+                            let failed_command = failed_command.clone();
+                            handlers.push(std::thread::spawn(move || {
+                                let mut reader =
+                                    std::io::BufReader::new(stream.try_clone().unwrap());
+                                let mut writer = stream;
+                                let mut line = String::new();
+                                while std::io::BufRead::read_line(&mut reader, &mut line)
+                                    .unwrap_or(0)
+                                    > 0
+                                {
+                                    let request = line.trim().to_owned();
+                                    line.clear();
+                                    heard.lock().unwrap().push(request.clone());
+                                    let reply = if request == failed_command {
+                                        b"{\"error\":\"the dedicated server is still starting\"}\n"
+                                            .as_slice()
+                                    } else {
+                                        b"{\"ok\":true}\n".as_slice()
+                                    };
+                                    std::io::Write::write_all(&mut writer, reply).unwrap();
+                                    // Keep this connection alive after an error. An old caller that
+                                    // ignores the JSON error will continue to flush and can expose
+                                    // the false-positive backup this test guards against.
+                                    if request == "console save-on" {
+                                        return;
+                                    }
+                                }
+                            }));
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(error) => panic!("accept control request: {error}"),
+                    }
+                }
+                assert_eq!(handlers.len(), 2, "save-on uses a separate connection");
+                for handler in handlers {
+                    handler.join().unwrap();
+                }
+            });
+
+            let shared = Shared::new(&dir);
+            shared.set_phase(Phase::Running);
+            let error = shared.back_up("test.zip").unwrap_err();
+            assert!(error.contains("didn't save"), "{error}");
+            server.join().unwrap();
+            let requests = asked.lock().unwrap().clone();
+            let commands: Vec<&str> = requests
+                .iter()
+                .filter(|request| !request.starts_with("auth "))
+                .map(String::as_str)
+                .collect();
+            assert_eq!(commands, expected_commands, "{case}");
+            assert!(backup::list(&dir).is_empty(), "{case} made a backup");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn the_api_wants_its_token() {
         let dir = std::env::temp_dir().join(format!("horizon-server-api-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".horizon")).unwrap();
-        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
         let shared = Shared::new(&dir);
         let _endpoint = start(shared.clone()).unwrap();
         let v: Value =
@@ -993,6 +1674,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "daily"]
     fn a_token_and_a_port_from_server_toml() {
         let dir =
             std::env::temp_dir().join(format!("horizon-server-api-fixed-{}", std::process::id()));
@@ -1003,13 +1685,13 @@ mod tests {
             .unwrap()
             .port();
         let token = "a-token-for-the-discord-bot";
-        let toml = crate::config::TEMPLATE
+        let toml = config::TEMPLATE
             .replace(
                 "[api]\nbind = \"\"",
                 &format!("[api]\nbind = \"127.0.0.1:{port}\""),
             )
             .replace("token = \"\"", &format!("token = \"{token}\""));
-        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        std::fs::write(dir.join(config::FILE), toml).unwrap();
         let _endpoint = start(Shared::new(&dir)).unwrap();
         let address: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
         let get = |token: &str| {
@@ -1030,13 +1712,72 @@ mod tests {
     }
 
     #[test]
+    fn crash_reports_over_the_api() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-server-api-crash-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("crash-reports")).unwrap();
+        std::fs::write(dir.join("secret.txt"), "not a report").unwrap();
+        std::fs::write(
+            dir.join("crash-reports/crash-2026-11-01_10.00.00-server.txt"),
+            "old",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("crash-reports/crash-2026-11-02_10.00.00-server.txt"),
+            "---- Horizon Crash Report ----\nOutOfMemory",
+        )
+        .unwrap();
+        std::fs::write(dir.join("crash-reports/notes.log"), "skipped").unwrap();
+        let shared = Shared::with_install(&dir, None);
+        let get = |path: &str, query: &str| {
+            let r = route(
+                &shared,
+                &Request {
+                    method: "GET".into(),
+                    path: path.into(),
+                    query: query.into(),
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                },
+            );
+            (r.status, r.body)
+        };
+        let (status, body) = get("/api/v1/crash-reports", "");
+        let list: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(list["reports"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            list["reports"][0]["name"],
+            "crash-2026-11-02_10.00.00-server.txt"
+        );
+        let (status, text) = get(
+            "/api/v1/crash-reports/read",
+            "name=crash-2026-11-02_10.00.00-server.txt",
+        );
+        assert_eq!(status, 200);
+        assert!(text.contains("OutOfMemory"));
+        for name in [
+            "../secret.txt",
+            "..%2Fsecret.txt",
+            "/etc/passwd",
+            "notes.log",
+            "",
+        ] {
+            let (status, body) = get("/api/v1/crash-reports/read", &format!("name={name}"));
+            assert_eq!(status, 404, "{name}");
+            assert!(!body.contains("not a report"), "{name}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn config_and_backups_over_the_api() {
         let dir =
             std::env::temp_dir().join(format!("horizon-server-api-admin-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("backups")).unwrap();
-        let toml = crate::config::TEMPLATE
-            .replace("token = \"\"", "token = \"a-token-for-the-discord-bot\"");
-        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        let toml =
+            config::TEMPLATE.replace("token = \"\"", "token = \"a-token-for-the-discord-bot\"");
+        std::fs::write(dir.join(config::FILE), toml).unwrap();
         std::fs::write(
             dir.join("backups/2026-10-31T12-00-00Z-manual.zip"),
             b"PK\x05\x06zip",
@@ -1078,7 +1819,7 @@ mod tests {
             outcome["restart"],
             json!(["server.max_players", "world.difficulty"])
         );
-        let saved = crate::config::Config::load(&dir).unwrap();
+        let saved = config::Config::load(&dir).unwrap();
         assert_eq!(
             (saved.world.difficulty.as_str(), saved.server.max_players),
             ("hard", 50)
@@ -1088,6 +1829,7 @@ mod tests {
             "api.allow_public",
             "panel.bind",
             "properties.enable-rcon",
+            "anticheat.strikes=",
         ] {
             let (status, _) = call(
                 "PATCH",
@@ -1104,10 +1846,7 @@ mod tests {
             json!({ "changes": { "world.difficulty": "brutal" } }),
         );
         assert_eq!(status, 400);
-        assert_eq!(
-            crate::config::Config::load(&dir).unwrap().world.difficulty,
-            "hard"
-        );
+        assert_eq!(config::Config::load(&dir).unwrap().world.difficulty, "hard");
 
         let name = "2026-10-31T12-00-00Z-manual.zip";
         let response = route(
@@ -1140,6 +1879,291 @@ mod tests {
             200
         );
         assert!(backup::list(&dir).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn restore_requires_a_nonblank_backup_name() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-server-restore-validation-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("backups")).unwrap();
+        // One backup: a blank name used to match it as a prefix and restore it (#20180).
+        std::fs::write(root.join("backups/2026-01-01_00-00-00-manual.zip"), b"zip").unwrap();
+        let shared = Shared::with_install(&root, None);
+        for body in [
+            "",
+            "{}",
+            r#"{"name":null}"#,
+            r#"{"name":42}"#,
+            r#"{"name":""}"#,
+            r#"{"name":" "}"#,
+        ] {
+            let response = route(
+                &shared,
+                &Request {
+                    method: "POST".into(),
+                    path: "/api/v1/restore".into(),
+                    query: String::new(),
+                    headers: Vec::new(),
+                    body: body.as_bytes().to_vec(),
+                },
+            );
+            assert_eq!(response.status, 400, "{body:?}");
+            assert!(shared.restore.lock().unwrap().is_none(), "{body:?}");
+            assert!(!shared.restart.load(Ordering::SeqCst), "{body:?}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    fn backup_reply(mut response: Response) -> Value {
+        let body = if let Some(write) = response.stream.take() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            write(&server);
+            server.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut bytes = Vec::new();
+            std::io::Read::read_to_end(&mut client, &mut bytes).unwrap();
+            Value::String(
+                bytes
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(""),
+            )
+        } else {
+            serde_json::from_str(&response.body).unwrap()
+        };
+        json!({
+            "status": response.status,
+            "content_type": response.content_type,
+            "headers": response.headers,
+            "body": body,
+        })
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn backup_replies_match_api_v1_goldens() {
+        let golden: Value =
+            serde_json::from_str(include_str!("../testdata/api-v1-backups.json")).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-backup-goldens-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("backups")).unwrap();
+        std::fs::create_dir_all(dir.join("world/dimensions/minecraft/the_end")).unwrap();
+        std::fs::write(dir.join(crate::config::FILE), crate::config::TEMPLATE).unwrap();
+        std::fs::write(dir.join("world/level.dat"), b"level").unwrap();
+        std::fs::write(
+            dir.join("world/dimensions/minecraft/the_end/region.mca"),
+            b"end",
+        )
+        .unwrap();
+        let name = "2026-11-04_00-00-00-golden.zip";
+        std::fs::write(dir.join("backups").join(name), b"PK\x05\x06zip").unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let call = |method: &str, target: &str, body: Value| {
+            let (path, query) = target.split_once('?').unwrap_or((target, ""));
+            route(
+                &shared,
+                &Request {
+                    method: method.into(),
+                    path: path.into(),
+                    query: query.into(),
+                    headers: Vec::new(),
+                    body: body.to_string().into_bytes(),
+                },
+            )
+        };
+        let check = |case: &str, response: Response| {
+            assert_eq!(backup_reply(response), golden[case], "{case}");
+        };
+        check("list", call("GET", "/api/v1/backups", Value::Null));
+        check(
+            "download",
+            call(
+                "GET",
+                &format!("/api/v1/backups/download?name={name}"),
+                Value::Null,
+            ),
+        );
+        check(
+            "restore",
+            call("POST", "/api/v1/restore", json!({ "name": name })),
+        );
+        check(
+            "restore_dimension",
+            call(
+                "POST",
+                "/api/v1/restore",
+                json!({ "name": name, "dimension": "the_end" }),
+            ),
+        );
+        check(
+            "bad_dimension",
+            call(
+                "POST",
+                "/api/v1/restore",
+                json!({ "name": name, "dimension": "../end" }),
+            ),
+        );
+        check(
+            "restore_missing",
+            call("POST", "/api/v1/restore", json!({ "name": "missing" })),
+        );
+        check(
+            "delete_missing",
+            call("DELETE", "/api/v1/backups?name=../server.toml", Value::Null),
+        );
+        check(
+            "delete",
+            call(
+                "DELETE",
+                &format!("/api/v1/backups?name={name}"),
+                Value::Null,
+            ),
+        );
+        check("list_empty", call("GET", "/api/v1/backups", Value::Null));
+
+        let mut created = backup_reply(call(
+            "POST",
+            "/api/v1/backups",
+            json!({ "name": "created" }),
+        ));
+        let created_name = created["body"]["name"].as_str().unwrap();
+        assert!(created_name.ends_with("-created.zip"));
+        assert!(dir.join("backups").join(created_name).is_file());
+        created["body"]["name"] = json!("$BACKUP");
+        assert_eq!(created, golden["create"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn stopped_supervisor_can_edit_lists_and_start_again() {
+        let dir =
+            std::env::temp_dir().join(format!("horizon-server-api-stopped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(config::FILE), config::TEMPLATE).unwrap();
+        config::update(&dir, "server", "online_mode", toml::Value::Boolean(false)).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let request = |method: &str, path: &str, body: &[u8]| {
+            route(
+                &shared,
+                &Request {
+                    method: method.into(),
+                    path: path.into(),
+                    query: String::new(),
+                    headers: Vec::new(),
+                    body: body.to_vec(),
+                },
+            )
+        };
+        let response = request("POST", "/api/v1/players/op", br#"{"name":"Alex"}"#);
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(response.body.contains("Made Alex a server operator"));
+        let response = request("POST", "/api/v1/start", b"");
+        assert_eq!(response.status, 200, "{}", response.body);
+        assert!(shared.restart.load(Ordering::SeqCst));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn config_reply(response: Response) -> Value {
+        assert!(response.stream.is_none());
+        json!({
+            "status": response.status,
+            "content_type": response.content_type,
+            "headers": response.headers,
+            "body": serde_json::from_str::<Value>(&response.body).unwrap(),
+        })
+    }
+
+    #[test]
+    fn config_replies_match_api_v1_goldens() {
+        let golden: Value =
+            serde_json::from_str(include_str!("../testdata/api-v1-config.json")).unwrap();
+        let dir = std::env::temp_dir().join(format!(
+            "horizon-server-api-config-goldens-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let toml = crate::config::TEMPLATE
+            .replace("token = \"\"", "token = \"a-token-for-the-config-test\"")
+            .replace(
+                "webhook = \"\"",
+                "webhook = \"https://discord.com/api/webhooks/123/config-test\"",
+            );
+        std::fs::write(dir.join(crate::config::FILE), toml).unwrap();
+        let shared = Shared::with_install(&dir, None);
+        shared.set_phase(Phase::Stopped);
+        let call = |method: &str, body: &[u8]| {
+            config_reply(route(
+                &shared,
+                &Request {
+                    method: method.into(),
+                    path: "/api/v1/config".into(),
+                    query: String::new(),
+                    headers: Vec::new(),
+                    body: body.to_vec(),
+                },
+            ))
+        };
+        let check = |case: &str, method: &str, body: &[u8]| {
+            assert_eq!(call(method, body), golden[case], "{case}");
+        };
+
+        check("get", "GET", b"");
+        check("malformed", "PATCH", b"not json");
+        check(
+            "protected",
+            "PATCH",
+            br#"{"changes":{"api.token":"replacement"}}"#,
+        );
+        check(
+            "invalid_range",
+            "PATCH",
+            br#"{"changes":{"server.max_players":0}}"#,
+        );
+        check(
+            "invalid_shape",
+            "PATCH",
+            br#"{"changes":{"world.seed":[1,2]}}"#,
+        );
+        check(
+            "unknown",
+            "PATCH",
+            br#"{"changes":{"server.unknown":true}}"#,
+        );
+        check(
+            "patch_stopped",
+            "PATCH",
+            br#"{"changes":{"world.difficulty":"hard","server.max_players":50}}"#,
+        );
+
+        shared.set_phase(Phase::Running);
+        check(
+            "patch_running",
+            "PATCH",
+            br#"{"changes":{"server.port":25566,"backups.keep":7}}"#,
+        );
+        let saved = crate::config::Config::load(&dir).unwrap();
+        assert_eq!(
+            (
+                saved.world.difficulty.as_str(),
+                saved.server.max_players,
+                saved.server.port,
+                saved.backups.keep,
+            ),
+            ("hard", 50, 25566, 7)
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

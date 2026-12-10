@@ -34,7 +34,7 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
     move |name: &str| {
         let home = root.join(crate::modpacks::slug(name));
         if home.exists() {
-            return Err(format!("There is already an instance called {name}."));
+            return Err(instances::name_taken(name));
         }
         fs::create_dir_all(&home).unwrap();
         Ok(Instance {
@@ -46,6 +46,8 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
             icon: None,
             group: None,
             version: None,
+            channel: Default::default(),
+            native_profile: crate::native_mods::Profile::Optimized,
             played: Duration::ZERO,
             last_played: None,
             launch: Default::default(),
@@ -55,6 +57,22 @@ fn maker(root: &Path) -> impl Fn(&str) -> Result<Instance, String> + '_ {
 }
 
 const NONE: &dyn Fn(&str, f32) = &|_, _| {};
+
+/// Bytes `build_import::is_game` accepts as a game build: this platform's
+/// executable magic followed by the mod API mark every Horizon program
+/// carries. Not a real program -- `what` only has to recognise one.
+fn fake_program() -> Vec<u8> {
+    let magic: &[u8] = if cfg!(windows) {
+        b"MZ"
+    } else if cfg!(target_os = "macos") {
+        &[0xcf, 0xfa, 0xed, 0xfe]
+    } else {
+        b"ELF"
+    };
+    let mut bytes = magic.to_vec();
+    bytes.extend_from_slice(&horizon_platform::mod_package::game_identity::MARK);
+    bytes
+}
 
 #[test]
 fn says_what_a_dropped_file_is() {
@@ -86,6 +104,17 @@ fn says_what_a_dropped_file_is() {
             (p, Ok(Dropped::Modpack))
         },
         {
+            let p = dir.join("prism.zip");
+            zip_file(
+                &p,
+                &[
+                    ("Example/mmc-pack.json", b"{}"),
+                    ("Example/.minecraft/mods/example.jar", b""),
+                ],
+            );
+            (p, Ok(Dropped::Modpack))
+        },
+        {
             let p = dir.join("rp.zip");
             zip_file(&p, &[("pack.mcmeta", b"{}"), ("assets/a.png", b"")]);
             (p, Ok(Dropped::Pack(packs::Kind::Resource)))
@@ -108,7 +137,7 @@ fn says_what_a_dropped_file_is() {
         },
         {
             let p = dir.join("glow.hshader");
-            put(&p, b"PK");
+            zip_file(&p, &[("horizon-shaders.toml", b"")]);
             (p, Ok(Dropped::Pack(packs::Kind::Shader)))
         },
         {
@@ -118,6 +147,48 @@ fn says_what_a_dropped_file_is() {
                 &[("options.txt", b"lang:fr_ch\n"), ("saves/W/level.dat", b"")],
             );
             (p, Ok(Dropped::Instance))
+        },
+        // A game build: the Windows program, taken on its extension without
+        // being read, so `build_import` is the one to say why a file is not a
+        // game for this computer.
+        {
+            let p = dir.join("horizon-client.exe");
+            put(&p, b"not read");
+            (p, Ok(Dropped::Build))
+        },
+        // A browser's second copy keeps the extension, so it is a build too.
+        {
+            let p = dir.join("horizon-client (1).exe");
+            put(&p, b"not read");
+            (p, Ok(Dropped::Build))
+        },
+        // A build for Linux or macOS has no extension: read, and recognised
+        // by its magic and the mod API mark.
+        {
+            let p = dir.join("horizon-client");
+            put(&p, &fake_program());
+            (p, Ok(Dropped::Build))
+        },
+        // An Actions artifact is a zip around the program: nothing a pack or
+        // an instance holds matches, so the build check is the one that does.
+        {
+            let p = dir.join("artifact.zip");
+            // Named as the game is on this platform: from_zip looks for that
+            // entry, which is horizon-client.exe on Windows.
+            zip_file(&p, &[(crate::backend::CLIENT, fake_program().as_slice())]);
+            (p, Ok(Dropped::Build))
+        },
+        // Named as the game but holding nothing like it: not a build.
+        {
+            let p = dir.join("horizon-client-notes");
+            put(&p, b"just notes");
+            (p, Err(()))
+        },
+        // An extensionless file that is not the game is still nothing.
+        {
+            let p = dir.join("README");
+            put(&p, b"hello");
+            (p, Err(()))
         },
         {
             let p = dir.join("random.zip");
@@ -134,6 +205,42 @@ fn says_what_a_dropped_file_is() {
         assert_eq!(what(&file).map_err(|_| ()), want, "{}", file.display());
     }
     fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_dropped_zip_reports_the_central_directory_limit() {
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    zip.start_file("manifest.json", zip::write::SimpleFileOptions::default())
+        .unwrap();
+    zip.write_all(b"{}").unwrap();
+    let mut bytes = zip.finish().unwrap().into_inner();
+    // A ZIP32 end record with no comment is 22 bytes. Its directory size starts at byte 12.
+    let size = bytes.len() - 22 + 12;
+    bytes[size..size + 4].copy_from_slice(&(128_u32 << 20).to_le_bytes());
+
+    let scratch = tempfile::tempdir().unwrap();
+    for name in ["oversized.zip", "oversized.hshader"] {
+        let path = scratch.path().join(name);
+        fs::write(&path, &bytes).unwrap();
+        let error = what(&path).unwrap_err();
+        assert!(error.contains("ZIP central directory size"), "{error}");
+    }
+}
+
+/// A retired `.hnmod` dropped on the window says what it is and where its current version is,
+/// not the generic list of what can be dropped. Any letter case, without reading the file.
+#[test]
+fn a_dropped_hnmod_is_named_as_the_retired_format() {
+    let scratch = tempfile::tempdir().unwrap();
+    for name in ["zoom-2.0.0.hnmod", "Zoom.HNMOD"] {
+        let path = scratch.path().join(name);
+        fs::write(&path, b"not even a zip").unwrap();
+        let error = what(&path).unwrap_err();
+        assert!(error.starts_with(name), "{error}");
+        assert!(error.contains("old .hnmod format"), "{error}");
+        assert!(error.contains("Mods page"), "{error}");
+        assert!(!error.contains("can't be imported"), "{error}");
+    }
 }
 
 #[test]
@@ -205,5 +312,127 @@ fn an_export_comes_back_as_an_instance_and_nothing_escapes_its_folder() {
         )],
     );
     assert!(import_into(&java, NONE, &maker(&made)).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Modrinth's layers: `client-overrides/` wins over `overrides/`, in whichever order the archive
+/// keeps them. A zip tool that sorts its entries puts `client-overrides/` first.
+#[test]
+fn client_overrides_win_over_overrides_in_any_archive_order() {
+    let dir = scratch("client-overrides");
+    let made = dir.join("instances");
+    let client: (&str, &[u8]) = ("client-overrides/options.txt", b"client");
+    let shared: (&str, &[u8]) = ("overrides/options.txt", b"shared");
+    for (name, first, second) in [
+        ("Client first", client, shared),
+        ("Shared first", shared, client),
+    ] {
+        let index = format!(
+            r#"{{"formatVersion":1,"name":"{name}","files":[],"dependencies":{{"minecraft":"26.3"}}}}"#
+        );
+        let pack = dir.join(format!("{name}.mrpack"));
+        zip_file(
+            &pack,
+            &[("modrinth.index.json", index.as_bytes()), first, second],
+        );
+        let i = import_into(&pack, NONE, &maker(&made)).unwrap();
+        assert_eq!(
+            fs::read(i.home.join("options.txt")).unwrap(),
+            b"client",
+            "{name}"
+        );
+    }
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_java_pack_cannot_plant_the_browsers_list() {
+    let dir = scratch("planted-list");
+    let made = dir.join("instances");
+    let pack = dir.join("planted.mrpack");
+    let list = br#"{"entries":[{"source":"modrinth","project":"p","slug":"p","title":"p",
+        "kind":"mod","version":"1","number":"1","file":"mods/a.jar",
+        "checksum":"SHA-512:00","page":""}]}"#;
+    zip_file(
+        &pack,
+        &[
+            (
+                "modrinth.index.json",
+                br#"{"name":"Planted","files":[],"dependencies":{"fabric-loader":"0.16"}}"#,
+            ),
+            ("overrides/mod-browser.json", list),
+            ("client-overrides/Mod-Browser.json", list),
+            ("overrides/mods/a.jar", b"jar"),
+        ],
+    );
+    let i = import_mrpack_into(&pack, NONE, &maker(&made)).unwrap();
+    assert!(i.home.join("mods/a.jar").is_file());
+    let names: Vec<_> = fs::read_dir(&i.home)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["mods"]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_zip_bomb_stops_at_the_limit_and_leaves_nothing() {
+    let dir = scratch("bomb");
+    let made = dir.join("instances");
+    // 64 KiB of zeros compresses to almost nothing; the limit here is 16 KiB.
+    let bomb = dir.join("bomb.zip");
+    zip_file(
+        &bomb,
+        &[
+            ("options.txt", b"ok"),
+            ("saves/Big/region/r.0.0.mca", &[0u8; 64 << 10]),
+        ],
+    );
+    assert!(fs::metadata(&bomb).unwrap().len() < 4 << 10);
+    let refused = import_any(&bomb, NONE, &maker(&made), false, 16 << 10).unwrap_err();
+    assert!(refused.contains("more than 16 KiB"), "{refused}");
+    assert!(!made.join("bomb").exists(), "the half-made instance goes");
+    // Under the limit, all of it comes in; the limit counts every file together.
+    let two = dir.join("two.zip");
+    zip_file(
+        &two,
+        &[
+            ("options.txt", &[1u8; 8 << 10]),
+            ("servers.dat", &[2u8; 8 << 10]),
+        ],
+    );
+    let i = import_any(&two, NONE, &maker(&made), false, 16 << 10).unwrap();
+    assert_eq!(fs::read(i.home.join("servers.dat")).unwrap().len(), 8 << 10);
+    let three = dir.join("three.zip");
+    zip_file(
+        &three,
+        &[
+            ("options.txt", &[1u8; 8 << 10]),
+            ("servers.dat", &[2u8; 8 << 10 | 1]),
+        ],
+    );
+    assert!(import_any(&three, NONE, &maker(&made), false, 16 << 10).is_err());
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_mrpack_bomb_stops_at_the_limit_too() {
+    // import_mrpack_into takes every path a pack carries (a Java instance): the same cap applies.
+    let dir = scratch("mrpack-bomb");
+    let made = dir.join("instances");
+    let pack = dir.join("bomb.mrpack");
+    zip_file(
+        &pack,
+        &[
+            (
+                "modrinth.index.json",
+                br#"{"name":"Bomb","files":[],"dependencies":{"fabric-loader":"0.16"}}"#,
+            ),
+            ("overrides/kubejs/data.bin", &[0u8; 64 << 10]),
+        ],
+    );
+    let refused = import_any(&pack, NONE, &maker(&made), true, 16 << 10).unwrap_err();
+    assert!(refused.contains("more than 16 KiB"), "{refused}");
+    assert!(!made.join("bomb").exists(), "the half-made instance goes");
     fs::remove_dir_all(&dir).unwrap();
 }

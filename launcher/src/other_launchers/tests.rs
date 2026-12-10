@@ -70,7 +70,20 @@ fn prism_and_multimc_instances() {
         ]
     );
     assert_eq!(in_folder(&fabric, None)[0].name, "My Fabric");
-    // Fabric comes along at the same version; Forge isn't installed by Horizon yet.
+    // The launcher's folder and its instances folder find the same instances, never taken for
+    // the CurseForge app's Instances (one name where case is ignored).
+    let games = |found: &[Found]| -> Vec<(String, PathBuf)> {
+        found
+            .iter()
+            .map(|f| (f.name.clone(), f.game.clone()))
+            .collect()
+    };
+    assert_eq!(games(&in_folder(&root, None)), games(&found));
+    assert_eq!(
+        games(&in_folder(&root.join("instances"), None)),
+        games(&found)
+    );
+    // The loader comes along at the same version.
     assert_eq!(
         loader(&found[0]),
         Some(crate::loaders::Loader {
@@ -78,7 +91,10 @@ fn prism_and_multimc_instances() {
             version: "0.16.9".into()
         })
     );
-    assert_eq!(loader(&found[1]), None);
+    assert_eq!(
+        loader(&found[1]).map(|l| (l.kind, l.version)),
+        Some((crate::loaders::Kind::Forge, "14.23.5.2860".into()))
+    );
     assert_eq!(in_folder(&root.join("instances"), Some("MultiMC")).len(), 2);
     let named = root.join("MultiMC/instances/old");
     fs::create_dir_all(named.parent().unwrap()).unwrap();
@@ -133,6 +149,91 @@ fn official_launcher_profiles() {
     );
     assert_eq!(found[1].game, custom);
     assert_eq!(found[0].game, root);
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A profile may name any game folder, but one from an archive must not carry the player's
+/// home, a folder above the launcher's, or a folder the game never ran in into an instance.
+#[test]
+fn a_profile_naming_a_folder_that_is_no_game_folder_is_left_out() {
+    let base = scratch("game-dirs");
+    let home = base.join("home");
+    let root = home.join("Downloads/pack");
+    let elsewhere = base.join("Games/modded");
+    write(&elsewhere.join("saves/World/level.dat"), "level");
+    let relative = root.join("instances/a");
+    write(&relative.join("options.txt"), "version:4786");
+    let other_launcher = base.join("Other/.minecraft");
+    write(&other_launcher.join("launcher_profiles.json"), "{}");
+    write(&other_launcher.join("saves/W/level.dat"), "level");
+    let empty = base.join("Empty");
+    fs::create_dir_all(&empty).unwrap();
+    let secrets = home.join(".ssh");
+    write(&secrets.join("config"), "Host *");
+    let at = |p: &Path| p.to_string_lossy().into_owned();
+    let new = base.join("New");
+    let dirs = [
+        ("Elsewhere", at(&elsewhere)),
+        ("Relative", "instances/a".into()),
+        ("Other launcher", at(&other_launcher)),
+        ("Not yet played", at(&new)),
+        ("Picked, empty", at(&empty)),
+        ("Home", at(&home)),
+        ("Above home", at(&base)),
+        ("Above the launcher", at(&home.join("Downloads"))),
+        ("Climbing", "../../.ssh".into()),
+        ("Root", "/".into()),
+        ("No game", at(&secrets)),
+    ];
+    let profiles: serde_json::Map<String, Value> = dirs
+        .iter()
+        .map(|(name, dir)| {
+            let profile = json!({"type": "custom", "name": name, "lastVersionId": "1.21.1",
+                "gameDir": dir});
+            (name.to_string(), profile)
+        })
+        .collect();
+    write(
+        &root.join("launcher_profiles.json"),
+        &json!({ "profiles": profiles }).to_string(),
+    );
+    let found = official_profiles_in(&root, Some(&home));
+    let listed: Vec<(&str, &Path, bool)> = found
+        .iter()
+        .map(|f| (f.name.as_str(), f.game.as_path(), f.shared))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("Elsewhere", elsewhere.as_path(), false),
+            ("Not yet played", new.as_path(), false),
+            ("Other launcher", other_launcher.as_path(), true),
+            ("Picked, empty", empty.as_path(), false),
+            ("Relative", relative.as_path(), false),
+        ]
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+/// A game folder that holds the new instance's folder (a profile naming the folder Horizon keeps
+/// its instances in) copies everything but that: copying it would never end.
+#[test]
+fn copying_leaves_out_the_folder_it_copies_into() {
+    let root = scratch("into-itself");
+    let game = root.join("game");
+    write(&game.join("saves/World/level.dat"), "level");
+    let to = game.join("horizon/instances/new");
+    let found = Found {
+        launcher: OFFICIAL,
+        name: "x".into(),
+        minecraft: Some("1.21.1".into()),
+        loader: None,
+        game: game.clone(),
+        shared: false,
+    };
+    copy_game(&found, &to).unwrap();
+    assert!(to.join("saves/World/level.dat").is_file());
+    assert!(!to.join("horizon").exists());
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -231,6 +332,15 @@ fn curseforge_and_modrinth_app_instances_are_their_game_folders() {
     let pack = curseforge.join("Instances/All the Mods");
     assert_eq!(in_folder(&curseforge, None), [found[1].clone()]);
     assert_eq!(in_folder(&pack, None), [found[1].clone()]);
+    // The app's Instances folder itself, the one it shows the player, finds the same.
+    assert_eq!(
+        in_folder(&curseforge.join("Instances"), None),
+        [found[1].clone()]
+    );
+    // A folder of game folders with none of the app's files is not taken for it.
+    let plain = root.join("plain");
+    write(&plain.join("world/options.txt"), "");
+    assert_eq!(in_folder(&plain, None), []);
     assert_eq!(in_folder(&modrinth, None), [found[0].clone()]);
 
     // The app's own files stay behind.
@@ -311,4 +421,126 @@ fn atlauncher_loader_types_match_whatever_the_case() {
     }
     assert!(atlauncher_loader(&json!({"loaderVersion": {"type": "Forge"}})).is_none());
     assert!(atlauncher_loader(&json!({})).is_none());
+}
+
+#[test]
+fn curseforge_instances_read_their_version_and_loader() {
+    let root = scratch("cf-target");
+    let instance = |name: &str, files: &[(&str, &str)]| {
+        let dir = root.join("Instances").join(name);
+        fs::create_dir_all(dir.join("mods")).unwrap();
+        for (file, text) in files {
+            write(&dir.join(file), text);
+        }
+    };
+    instance(
+        "fabric",
+        &[(
+            "minecraftinstance.json",
+            r#"{"gameVersion": "1.21.5", "baseModLoader": {"name": "fabric-0.16.14-1.21.5"}}"#,
+        )],
+    );
+    instance(
+        "neo",
+        &[(
+            "minecraftinstance.json",
+            r#"{"gameVersion": "1.21.1", "baseModLoader": {"name": "neoforge-21.1.133"}}"#,
+        )],
+    );
+    instance(
+        "manifest",
+        &[(
+            "manifest.json",
+            r#"{"minecraft": {"version": "1.20.1", "modLoaders": [{"id": "forge-47.2.0", "primary": true}]}}"#,
+        )],
+    );
+    instance("neither", &[]);
+    instance("broken", &[("minecraftinstance.json", "{ not json")]);
+    instance(
+        "unknown",
+        &[(
+            "minecraftinstance.json",
+            r#"{"gameVersion": "1.12.2", "baseModLoader": {"name": "liteloader-1.0"}}"#,
+        )],
+    );
+    instance(
+        "vanilla",
+        &[("minecraftinstance.json", r#"{"gameVersion": "1.21.4"}"#)],
+    );
+    let found = curseforge_instances(&root);
+    let by = |name: &str| found.iter().find(|f| f.name == name).unwrap();
+    let loader = |name, version: &str| {
+        Some(Loader {
+            name,
+            version: version.into(),
+        })
+    };
+    assert_eq!(by("fabric").minecraft.as_deref(), Some("1.21.5"));
+    assert_eq!(by("fabric").loader, loader("fabric", "0.16.14"));
+    assert_eq!(by("neo").minecraft.as_deref(), Some("1.21.1"));
+    assert_eq!(by("neo").loader, loader("neoforge", "21.1.133"));
+    assert_eq!(by("manifest").minecraft.as_deref(), Some("1.20.1"));
+    assert_eq!(by("manifest").loader, loader("forge", "47.2.0"));
+    assert_eq!(by("unknown").minecraft.as_deref(), Some("1.12.2"));
+    assert_eq!(by("unknown").loader, None);
+    assert_eq!(by("vanilla").minecraft.as_deref(), Some("1.21.4"));
+    assert_eq!(by("vanilla").loader, None);
+    for name in ["neither", "broken"] {
+        assert_eq!(
+            (by(name).minecraft.clone(), by(name).loader.clone()),
+            (None, None)
+        );
+    }
+    // Without a recorded version, a version is still asked for; with one, it is not.
+    assert!(import(by("neither"), "x", None)
+        .unwrap_err()
+        .contains("--minecraft"));
+    // The Instances folder itself reads all of them the same way.
+    let all = in_folder(&root.join("Instances"), None);
+    assert_eq!(all, found);
+    // A folder pointing at one instance reads it the same way.
+    let one = in_folder(&root.join("Instances/neo"), None);
+    assert_eq!(one.len(), 1);
+    assert_eq!(one[0].minecraft.as_deref(), Some("1.21.1"));
+    assert_eq!(one[0].loader, loader("neoforge", "21.1.133"));
+    // The Modrinth App's profiles are left as they were.
+    let profile = root.join("profiles/p");
+    write(
+        &profile.join("minecraftinstance.json"),
+        r#"{"gameVersion": "1.21.1"}"#,
+    );
+    fs::create_dir_all(profile.join("mods")).unwrap();
+    let modrinth = modrinth_app_profiles(&root);
+    assert_eq!(modrinth[0].minecraft, None);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[test]
+fn copying_an_instance_leaves_its_links_behind() {
+    let root = scratch("links");
+    let private = root.join("private.txt");
+    fs::write(&private, "secret").unwrap();
+    let game = root.join("game");
+    fs::create_dir_all(game.join("config")).unwrap();
+    fs::write(game.join("servers.dat"), "own").unwrap();
+    std::os::unix::fs::symlink(&private, game.join("options.txt")).unwrap();
+    std::os::unix::fs::symlink(&private, game.join("config/inner.txt")).unwrap();
+    std::os::unix::fs::symlink(&root, game.join("saves")).unwrap();
+    let found = Found {
+        launcher: "Prism Launcher",
+        name: "x".into(),
+        minecraft: None,
+        loader: None,
+        game,
+        shared: false,
+    };
+    let to = root.join("to");
+    copy_game(&found, &to).unwrap();
+    assert_eq!(fs::read_to_string(to.join("servers.dat")).unwrap(), "own");
+    assert!(to.join("config").is_dir());
+    for gone in ["options.txt", "config/inner.txt", "saves"] {
+        assert!(to.join(gone).symlink_metadata().is_err(), "{gone}");
+    }
+    let _ = fs::remove_dir_all(&root);
 }

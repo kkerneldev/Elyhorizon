@@ -10,7 +10,7 @@ use crate::{
     ui,
 };
 use horizon_assets::item_model::{DisplayContext, ItemEnv};
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 use serde_json::Value;
 use std::{collections::BTreeSet, path::Path};
 
@@ -40,7 +40,8 @@ pub struct FlatSettings {
     pub features: bool,
     pub lakes: bool,
     pub layers: Vec<FlatLayer>,
-    pub structure_overrides: Vec<String>,
+    /// None uses every structure set; an empty list disables all of them.
+    pub structure_overrides: Option<Vec<String>>,
 }
 impl Default for FlatSettings {
     fn default() -> Self {
@@ -63,7 +64,10 @@ impl Default for FlatSettings {
                     height: 1,
                 },
             ],
-            structure_overrides: vec!["minecraft:strongholds".into(), "minecraft:villages".into()],
+            structure_overrides: Some(vec![
+                "minecraft:strongholds".into(),
+                "minecraft:villages".into(),
+            ]),
         }
     }
 }
@@ -102,14 +106,14 @@ impl FlatSettings {
         let flag = |key: &str, default: bool| {
             crate::save::number(tag.get(key)).map_or(default, |value| value != 0)
         };
-        let structure_overrides = match tag.get("structure_overrides") {
-            Some(Tag::String(text)) => vec![text.to_string_lossy()],
-            Some(Tag::List(list)) => list
+        let structure_overrides = tag.get("structure_overrides").map(|value| match value {
+            Tag::String(text) => vec![text.to_string_lossy()],
+            Tag::List(list) => list
                 .iter()
                 .filter_map(|value| crate::save::text(Some(value)))
                 .collect(),
             _ => Vec::new(),
-        };
+        });
         Some(Self {
             biome: crate::save::text(tag.get("biome")).unwrap_or_else(|| "minecraft:plains".into()),
             features: flag("features", false),
@@ -121,7 +125,7 @@ impl FlatSettings {
     /// FlatLevelGeneratorSettings.CODEC, as world_gen_settings stores it.
     pub fn to_tag(&self) -> Tag {
         let string = |text: &str| Tag::String(text.into());
-        Tag::compound([
+        let fields = [
             ("biome", string(&self.biome)),
             ("features", Tag::Byte(i8::from(self.features))),
             ("lakes", Tag::Byte(i8::from(self.lakes))),
@@ -139,16 +143,17 @@ impl FlatSettings {
                         .collect(),
                 ),
             ),
-            (
-                "structure_overrides",
-                Tag::List(
-                    self.structure_overrides
-                        .iter()
-                        .map(|id| string(id))
-                        .collect(),
-                ),
-            ),
-        ])
+        ];
+        Tag::compound(
+            fields
+                .into_iter()
+                .chain(self.structure_overrides.as_ref().map(|ids| {
+                    (
+                        "structure_overrides",
+                        Tag::List(ids.iter().map(|id| string(id)).collect()),
+                    )
+                })),
+        )
     }
     /// `CreateFlatWorldScreen.save`: the text the preset screen shows.
     pub fn to_share(&self) -> String {
@@ -168,46 +173,26 @@ impl FlatSettings {
     }
     /// `PresetFlatWorldScreen.fromString`: `layers;biome`, keeping the
     /// decorations the screen was opened with. `None` for a malformed list,
-    /// as vanilla falls back to the preset's own settings.
+    /// as vanilla falls back to `FlatLevelGeneratorSettings.getDefault`.
+    /// Nothing is trimmed: a space or an empty entry voids the whole list.
     pub fn parse(
         text: &str,
         blocks: &BTreeSet<String>,
         biomes: &BTreeSet<String>,
         base: &Self,
     ) -> Option<Self> {
-        let (layer_text, biome_text) = text.split_once(';').unwrap_or((text, ""));
-        let mut layers = Vec::new();
-        let mut total = 0;
-        for part in layer_text.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            let (height, block) = match part.split_once('*') {
-                Some((height, block)) => (height.trim().parse::<i32>().ok()?, block.trim()),
-                None => (1, part),
-            };
-            let block = namespaced(block);
-            if !blocks.is_empty() && !blocks.contains(&block) {
-                return None;
-            }
-            let height = height.max(0).min(Y_SIZE - total);
-            if height == 0 {
-                continue;
-            }
-            total += height;
-            layers.push(FlatLayer { block, height });
-        }
+        // Splitter.on(';'): the first part is the layers, the second the biome.
+        let mut parts = text.split(';');
+        let layers = parse_layers(blocks, parts.next()?);
         if layers.is_empty() {
             return None;
         }
-        let mut biome = namespaced(biome_text.trim());
-        if biome == "minecraft:" || biome.is_empty() {
-            biome = "minecraft:plains".into();
-        }
-        if !biomes.is_empty() && !biomes.contains(&biome) {
-            biome = "minecraft:plains".into();
-        }
+        // `Identifier.tryParse`, then the biome registry; plains otherwise.
+        let biome = parts
+            .next()
+            .and_then(horizon_client_core::identifier::parse_identifier)
+            .filter(|id| !id.ends_with(':') && (biomes.is_empty() || biomes.contains(id)))
+            .unwrap_or_else(|| "minecraft:plains".into());
         Some(Self {
             biome,
             layers,
@@ -215,13 +200,47 @@ impl FlatSettings {
         })
     }
 }
-/// `Identifier.parse`: bare names get the default namespace.
-fn namespaced(id: &str) -> String {
-    if id.is_empty() || id.contains(':') {
-        id.to_owned()
-    } else {
-        format!("minecraft:{id}")
+/// `PresetFlatWorldScreen.getLayersInfoFromString`: one bad entry voids the
+/// list; a zero-height layer is kept, and layers past `Y_SIZE` are dropped
+/// (but still checked).
+fn parse_layers(blocks: &BTreeSet<String>, text: &str) -> Vec<FlatLayer> {
+    // String.split(","): trailing empty entries go, inner ones stay.
+    let mut depths: Vec<&str> = text.split(',').collect();
+    while depths.last() == Some(&"") {
+        depths.pop();
     }
+    let mut layers = Vec::new();
+    let mut first_free = 0;
+    for depth in depths {
+        let Some(layer) = parse_layer(blocks, depth, first_free) else {
+            return Vec::new();
+        };
+        let max_height = Y_SIZE - first_free;
+        if max_height > 0 {
+            first_free += layer.height;
+            layers.push(layer);
+        }
+    }
+    layers
+}
+/// `PresetFlatWorldScreen.getLayerInfoFromString`: `[height*]block`, the
+/// height as `Integer.parseInt` reads it (at least 0) and cut to the room
+/// left below `Y_SIZE`, the block as `Identifier.parse` reads it.
+fn parse_layer(blocks: &BTreeSet<String>, text: &str, first_free: i32) -> Option<FlatLayer> {
+    let (height, block) = match text.split_once('*') {
+        Some((height, block)) => (
+            horizon_core::text::parse_java_integer(height)?.max(0),
+            block,
+        ),
+        None => (1, text),
+    };
+    let height = height.min(Y_SIZE - first_free);
+    let block = horizon_client_core::identifier::parse_identifier(block)?;
+    // No block has an empty name (`minecraft:`).
+    if block.ends_with(':') || (!blocks.is_empty() && !blocks.contains(&block)) {
+        return None;
+    }
+    Some(FlatLayer { block, height })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -241,6 +260,8 @@ pub struct State {
     pub(super) selected: Option<usize>,
     pub(super) scroll: ui::Scroll,
     preset_selected: Option<usize>,
+    /// The preset last pressed (`PresetsList.Entry.select`): the focus only selects a row.
+    preset_pressed: Option<usize>,
     preset_scroll: ui::Scroll,
     presets: Vec<Preset>,
     blocks: BTreeSet<String>,
@@ -268,6 +289,7 @@ impl State {
             selected: None,
             scroll: ui::Scroll::default(),
             preset_selected: None,
+            preset_pressed: None,
             preset_scroll: ui::Scroll::default(),
             presets,
             blocks,
@@ -277,6 +299,7 @@ impl State {
     pub(super) fn open_presets(&mut self) {
         self.page = Page::Presets;
         self.preset_selected = None;
+        self.preset_pressed = None;
         self.preset_scroll = ui::Scroll::default();
         self.share = self.settings.to_share();
         self.share_focused = false;
@@ -301,7 +324,7 @@ impl State {
         // PresetFlatWorldScreen keeps the selected preset's decorations while
         // the share text supplies its layers and biome.
         let base = self
-            .preset_selected
+            .preset_pressed
             .and_then(|index| self.presets.get(index))
             .map(|preset| preset.settings.clone())
             .unwrap_or_else(|| self.settings.clone());
@@ -319,6 +342,7 @@ impl State {
             return;
         };
         self.preset_selected = Some(index);
+        self.preset_pressed = Some(index);
         self.share = preset.settings.to_share();
         self.share_focused = false;
     }
@@ -335,10 +359,27 @@ fn load(root: &Path) -> (Vec<Preset>, BTreeSet<String>, BTreeSet<String>) {
     let tag_path =
         root.join("data/minecraft/tags/worldgen/flat_level_generator_preset/visible.json");
     if let Ok(text) = std::fs::read_to_string(tag_path)
-        && let Ok(Value::Object(tag)) = serde_json::from_str(&text)
-        && let Some(Value::Array(ids)) = tag.get("values")
+        && let Ok(tag) = serde_json::from_str::<Value>(&text)
     {
-        for id in ids.iter().filter_map(Value::as_str) {
+        fn members(root: &Path, tag: &Value, active: &mut BTreeSet<String>) -> Vec<String> {
+            horizon_world::tag_layers::TagLayers::from_file(tag).build(|id| {
+                if !active.insert(id.to_owned()) {
+                    return Vec::new();
+                }
+                let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+                let file = root.join(format!(
+                    "data/{namespace}/tags/worldgen/flat_level_generator_preset/{path}.json"
+                ));
+                let out = std::fs::read(file)
+                    .ok()
+                    .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                    .map(|v| members(root, &v, active))
+                    .unwrap_or_default();
+                active.remove(id);
+                out
+            })
+        }
+        for id in members(root, &tag, &mut BTreeSet::new()) {
             let Some((namespace, path)) = id.split_once(':') else {
                 continue;
             };
@@ -384,15 +425,17 @@ fn preset_settings(value: &Value) -> Option<FlatSettings> {
     if layers.is_empty() {
         return None;
     }
-    let structure_overrides = match settings.get("structure_overrides") {
-        Some(Value::String(id)) => vec![id.clone()],
-        Some(Value::Array(ids)) => ids
-            .iter()
-            .filter_map(Value::as_str)
-            .map(str::to_owned)
-            .collect(),
-        _ => Vec::new(),
-    };
+    let structure_overrides = settings
+        .get("structure_overrides")
+        .map(|value| match value {
+            Value::String(id) => vec![id.clone()],
+            Value::Array(ids) => ids
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            _ => Vec::new(),
+        });
     Some(FlatSettings {
         biome: settings
             .get("biome")
@@ -462,8 +505,10 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
         label: lang::get_or(key, fallback),
         enabled,
         id,
+        agent_id: None,
         icon: None,
         trailing: None,
+        action: None,
     };
     match state.page {
         Page::Layers => {
@@ -477,7 +522,8 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                     "Remove Layer",
                     state.selected.is_some(),
                     70,
-                ),
+                )
+                .identified("remove-layer"),
                 b(
                     x + 158.0,
                     h - 52.0,
@@ -486,9 +532,14 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                     "Presets",
                     true,
                     71,
-                ),
-                b(x, h - 28.0, 150.0, "gui.done", "Done", true, 72),
-                b(x + 158.0, h - 28.0, 150.0, "gui.cancel", "Cancel", true, 73),
+                )
+                .identified("presets"),
+                b(x, h - 28.0, 150.0, "gui.done", "Done", true, 72)
+                    .identified("done")
+                    .does(crate::widgets::Action::Done),
+                b(x + 158.0, h - 28.0, 150.0, "gui.cancel", "Cancel", true, 73)
+                    .identified("cancel")
+                    .does(crate::widgets::Action::Cancel),
             ]
         }
         Page::Presets => vec![
@@ -500,7 +551,8 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                 "Select",
                 state.selecting().is_some() || state.share.len() > 1,
                 74,
-            ),
+            )
+            .identified("use-preset"),
             b(
                 w / 2.0 + 5.0,
                 h - 28.0,
@@ -509,7 +561,9 @@ pub(super) fn buttons(w: f32, h: f32, state: &State) -> Vec<Button> {
                 "Cancel",
                 true,
                 75,
-            ),
+            )
+            .identified("cancel")
+            .does(crate::widgets::Action::Cancel),
         ],
     }
 }
@@ -560,10 +614,40 @@ pub(super) fn click(state: &mut State, cursor: (f32, f32), size: (f32, f32)) {
         }
     }
 }
+/// The focus landed on the row at `cursor`: it is selected (`AbstractSelectionList.setFocused`),
+/// and the share box keeps its text until the row is pressed. Whether a row was there.
+pub(super) fn focus_row(state: &mut State, cursor: (f32, f32), size: (f32, f32)) -> bool {
+    match state.page {
+        Page::Layers => {
+            let row = layer_row(state, cursor, size);
+            if row.is_some() {
+                state.selected = row;
+            }
+            row.is_some()
+        }
+        Page::Presets => {
+            let row = preset_row(state, cursor, size);
+            if row.is_some() {
+                state.preset_selected = row;
+                state.share_focused = false;
+            }
+            row.is_some()
+        }
+    }
+}
 fn share_field(size: (f32, f32)) -> [f32; 4] {
     [50.0, 40.0, (size.0.ceil() - 100.0).max(1.0), 20.0]
 }
 
+/// A list row the controller can focus and the control socket names, while its
+/// middle is in the list's view.
+pub(super) fn row_target(name: &str, rect: [f32; 4], top: f32, bottom: f32) {
+    let mid = rect[1] + rect[3] / 2.0;
+    if mid > top && mid < bottom {
+        crate::widgets::record_as(name, rect, true, crate::widgets::Kind::Row);
+        crate::widgets::target_as(rect, crate::widgets::Kind::Row);
+    }
+}
 pub(super) fn wheel(state: &mut State, delta: f32, cursor: (f32, f32), size: (f32, f32)) {
     let (top, bottom, _, content) = list_area(state, size);
     if cursor.1 < top || cursor.1 >= bottom {
@@ -595,9 +679,11 @@ pub(super) fn draw(
     batch: &mut HudBatch,
     cursor: (f32, f32),
     state: &State,
+    phases: &mut dyn FnMut(crate::screen_draw::RenderPhase, &mut HudBatch),
 ) {
     let (w, h) = (batch.width.ceil(), batch.height.ceil());
     ui::menu_background(batch, atlas, 0.0, 0.0, w, h, false);
+    phases(crate::screen_draw::RenderPhase::Background, batch);
     match state.page {
         Page::Layers => draw_layers(title, atlas, items, batch, cursor, state, (w, h)),
         Page::Presets => draw_presets(title, atlas, items, batch, cursor, state, (w, h)),
@@ -690,6 +776,7 @@ fn draw_layers(
     for (row, layer) in state.settings.layers.iter().rev().enumerate() {
         let y = top + 2.0 + HEADER + row as f32 * LAYER_ROW - offset;
         let target = [left - 2.0, y - 1.0, ROW_WIDTH + 4.0, LAYER_ROW];
+        row_target(&item_name(&layer.block), target, top, bottom);
         let hovered = ui::hovered(cursor, target[0], target[1], target[2], target[3]);
         if selected == Some(row) {
             batch.fill(
@@ -838,6 +925,7 @@ fn draw_presets(
     for (row, preset) in state.presets.iter().enumerate() {
         let y = top + 2.0 + row as f32 * PRESET_ROW - offset;
         let target = [left - 2.0, y - 1.0, ROW_WIDTH + 4.0, PRESET_ROW];
+        row_target(&preset_name(&preset.id), target, top, bottom);
         let hovered = ui::hovered(cursor, target[0], target[1], target[2], target[3]);
         if state.preset_selected == Some(row) {
             batch.fill(
@@ -910,7 +998,7 @@ fn layer_state(renderer: &ItemRenderer, id: &str) -> ItemRenderState {
     )
 }
 /// The 18x18 slot behind a layer's item icon (`container/slot`), then the item
-/// (`GuiGraphics.renderItem`): its GUI model, so a block shows as the isometric
+/// (`GuiGraphicsExtractor.item`): its GUI model, so a block shows as the isometric
 /// block. Without item models, or for an id with none, the flat sprite stands in.
 fn slot(
     atlas: &HudAtlas,
@@ -1034,7 +1122,10 @@ pub(super) fn selection_after_removal(row: usize, remaining: usize) -> Option<us
 
 #[cfg(test)]
 mod tests {
-    use super::{layer_item, selection_after_removal};
+    use super::{
+        FlatSettings, Page, Preset, State, click, focus_row, layer_item, list_area,
+        selection_after_removal,
+    };
     use crate::item_render::ItemRenderer;
     use std::path::Path;
 
@@ -1049,6 +1140,105 @@ mod tests {
         assert_eq!(selection_after_removal(0, 0), None, "nothing left");
     }
 
+    /// `PresetFlatWorldScreen.fromString` trims nothing: a space or an empty
+    /// entry voids the list (Classic Flat), an untrimmed biome is plains, a
+    /// zero-height layer stays and only layers past `Y_SIZE` are dropped.
+    #[test]
+    fn preset_text_is_read_as_vanilla_reads_it() {
+        let set = |ids: &[&str]| ids.iter().map(|id| (*id).to_owned()).collect();
+        let blocks = set(&[
+            "minecraft:bedrock",
+            "minecraft:dirt",
+            "minecraft:grass_block",
+            "minecraft:stone",
+        ]);
+        let biomes = set(&["minecraft:plains", "minecraft:desert"]);
+        let base = FlatSettings::default();
+        let parse = |text: &str| FlatSettings::parse(text, &blocks, &biomes, &base);
+        let layers = |text: &str| {
+            parse(text).map(|settings| {
+                settings
+                    .layers
+                    .iter()
+                    .map(|layer| (layer.block.clone(), layer.height))
+                    .collect::<Vec<_>>()
+            })
+        };
+        let layer = |block: &str, height: i32| (format!("minecraft:{block}"), height);
+
+        assert_eq!(
+            parse("minecraft:bedrock, 2*minecraft:dirt, minecraft:grass_block;minecraft:plains"),
+            None,
+            "spaces after the commas"
+        );
+        assert_eq!(
+            parse("minecraft:bedrock,,minecraft:stone"),
+            None,
+            "empty entry"
+        );
+        assert_eq!(parse(",minecraft:stone"), None, "leading empty entry");
+        assert_eq!(parse(" 3*minecraft:stone"), None, "space before a height");
+        assert_eq!(
+            layers("minecraft:bedrock,minecraft:stone,"),
+            Some(vec![layer("bedrock", 1), layer("stone", 1)]),
+            "String.split drops trailing empty entries"
+        );
+        assert_eq!(
+            parse("minecraft:stone;minecraft:desert ").map(|settings| settings.biome),
+            Some("minecraft:plains".to_owned()),
+            "untrimmed biome"
+        );
+        assert_eq!(
+            parse("stone;desert;ignored").map(|settings| settings.biome),
+            Some("minecraft:desert".to_owned()),
+            "the second part is the biome"
+        );
+        assert_eq!(
+            layers("0*minecraft:stone,-4*dirt,minecraft:grass_block"),
+            Some(vec![
+                layer("stone", 0),
+                layer("dirt", 0),
+                layer("grass_block", 1)
+            ]),
+            "zero-height layers stay"
+        );
+        assert_eq!(
+            layers("4000*stone,100*dirt,grass_block"),
+            Some(vec![layer("stone", 4000), layer("dirt", 64)]),
+            "layers past Y_SIZE are dropped"
+        );
+        assert_eq!(
+            parse("4064*stone,Stone"),
+            None,
+            "a dropped layer is still checked"
+        );
+    }
+
+    /// `PresetsList`: the focus selects a row and leaves the share box to a press
+    /// (`Entry.select`), so stepping through the list keeps what was typed there.
+    #[test]
+    fn only_a_press_puts_a_preset_in_the_share_box() {
+        let mut state = State::new(Path::new("missing"), None);
+        let mut settings = FlatSettings::default();
+        settings.layers.clear();
+        let share = settings.to_share();
+        state.presets.push(Preset {
+            id: "minecraft:test".to_owned(),
+            display: "Test".to_owned(),
+            settings,
+        });
+        state.page = Page::Presets;
+        state.share = "typed".to_owned();
+        let size = (480.0, 262.0);
+        let (top, _, left, _) = list_area(&state, size);
+        let row = (left + 1.0, top + 3.0);
+        assert!(focus_row(&mut state, row, size));
+        assert_eq!(state.selecting(), Some(0));
+        assert_eq!(state.share, "typed");
+        click(&mut state, row, size);
+        assert_eq!(state.share, share);
+    }
+
     /// The grass block icon of a Superflat layer is tinted by the grass
     /// colormap (`minecraft:grass` tint source), not the missing-tint magenta.
     #[test]
@@ -1059,7 +1249,16 @@ mod tests {
         if !root.join("entity-models.json").exists() {
             return;
         }
-        let renderer = ItemRenderer::load(&root).unwrap();
+        let data = crate::test_resources::item_data(
+            &root,
+            horizon_world::native_load_context::DataLoadOrigin::ClientPreload,
+        )
+        .unwrap();
+        let renderer = ItemRenderer::load(
+            &horizon_assets::resource_source::ResourceRoot::directory(root.to_path_buf()),
+            &data,
+        )
+        .unwrap();
         let tinted: Vec<i32> = super::layer_state(&renderer, "minecraft:grass_block")
             .layers
             .iter()

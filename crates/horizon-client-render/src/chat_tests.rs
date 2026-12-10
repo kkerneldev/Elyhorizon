@@ -1,16 +1,105 @@
 use super::*;
 use crate::{font::Font, hud::Rect};
-use std::{collections::HashMap, path::Path};
+use std::collections::HashMap;
 
 /// The Chat option's default: no restriction.
 fn full() -> ChatAbilities {
     ChatAbilities::new(ChatVisibility::Full)
 }
 
+#[test]
+fn a_multi_line_message_is_one_marked_log_line() {
+    let line = chat_log_line("first\nsecond\r\n[12:00:00] [main/ERROR]: forged");
+    assert_eq!(line.lines().count(), 1);
+    assert_eq!(
+        line,
+        "[CHAT] first\\nsecond\\r\\n[12:00:00] [main/ERROR]: forged"
+    );
+}
+
+#[test]
+fn accepted_suggestions_report_utf16_ranges_and_tab_cycles() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        players: vec!["Steve".into(), "Steven".into()],
+        ..Registries::default()
+    };
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "😀 hi st");
+    assert!(screen.take_suggestion_completion().is_none());
+    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    assert!(
+        screen.take_suggestion_completion().is_none(),
+        "opening is not accepting"
+    );
+    for (shift, text) in [(false, "Steve"), (false, "Steven"), (true, "Steve")] {
+        screen.key(&m, &c, &VecDeque::new(), K::Tab, shift, false);
+        assert_eq!(screen.value(), format!("😀 hi {text}"));
+        assert_eq!(
+            screen.take_suggestion_completion(),
+            Some(SuggestionCompletion {
+                original: "😀 hi st".into(),
+                range: (6, 8),
+                text: text.into(),
+                input: format!("😀 hi {text}"),
+            })
+        );
+        assert!(
+            screen.take_suggestion_completion().is_none(),
+            "reported once"
+        );
+    }
+    screen.key(&m, &c, &VecDeque::new(), K::ArrowDown, false, false);
+    assert!(
+        screen.take_suggestion_completion().is_none(),
+        "selection is not accepting"
+    );
+    screen.key(&m, &c, &VecDeque::new(), K::Escape, false, false);
+    assert!(screen.take_suggestion_completion().is_none());
+}
+
+#[test]
+fn clicked_suggestion_reports_the_actual_length_limited_input() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        players: vec!["Steve".into()],
+        ..Registries::default()
+    };
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.input.max_length = 6;
+    screen.type_text(&m, &c, "hi st");
+    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    let [x, y, _, _] = screen.suggestions.as_ref().unwrap().rect;
+    assert!(screen.click(&m, &c, f64::from(x + 1), f64::from(y + 1)));
+    assert_eq!(screen.value(), "hi Ste");
+    assert_eq!(
+        screen.take_suggestion_completion(),
+        Some(SuggestionCompletion {
+            original: "hi st".into(),
+            range: (3, 5),
+            text: "Steve".into(),
+            input: "hi Ste".into(),
+        })
+    );
+    assert!(screen.take_suggestion_completion().is_none());
+}
+
 fn font() -> Font {
     // The missing-glyph metrics let these tests run without game assets.
     Font::load(
-        Path::new("/nonexistent-horizon-chat-test-resources"),
+        &horizon_assets::resource_source::ResourceSource::default(),
         &HashMap::new(),
         &[],
         (1, 1),
@@ -26,16 +115,23 @@ fn font() -> Font {
     )
 }
 
+/// `Text::copyable` with English's `chat.square_brackets`, so these tests need no game assets.
+fn copyable(value: String) -> Text {
+    let brackets = crate::lang::Language::of(
+        crate::lang::DEFAULT,
+        [("chat.square_brackets".to_owned(), "[%s]".to_owned())],
+    );
+    crate::lang::scoped(brackets, || Text::copyable(value)).0
+}
+
 fn add(chat: &mut Chat, font: &Font, content: Text) {
     for content in font.wrap_components(&content, chat.max_width()) {
-        chat.lines.insert(
-            0,
-            Line {
-                added: 0,
-                content,
-                tag: None,
-            },
-        );
+        chat.lines.push_front(Line {
+            added: 0,
+            content,
+            tag: None,
+            message: "".into(),
+        });
     }
 }
 
@@ -45,12 +141,13 @@ fn smooth_chat_slides_a_line_in_and_can_hide_the_indicator() {
         smooth: true,
         ..Chat::default()
     };
-    chat.lines.push(Line {
+    chat.lines.push_back(Line {
         added: 0,
         content: Text::literal("hi"),
         tag: Some(std::sync::Arc::new(Tag::system_single_player(
             SYSTEM_INDICATOR,
         ))),
+        message: "hi".into(),
     });
     let text_alpha = |draws: &[GuiDraw]| {
         draws.iter().find_map(|d| match d {
@@ -99,7 +196,7 @@ fn clicking_seed_copies_the_raw_value_only_inside_the_link() {
     let font = font();
     for seed in [1, -42, i64::MIN, i64::MAX] {
         let mut chat = Chat::default();
-        let seed_text = Text::copyable(seed.to_string()).with_color(text::GOLD);
+        let seed_text = copyable(seed.to_string()).with_color(text::GOLD);
         assert_eq!(seed_text.plain(), format!("[{seed}]"));
         assert_eq!(seed_text.spans[0].style.color, Some(text::GOLD));
         assert_eq!(seed_text.spans[1].style.color, Some(text::GREEN));
@@ -120,6 +217,37 @@ fn clicking_seed_copies_the_raw_value_only_inside_the_link() {
             assert_eq!(chat.click_at(&font, 360, x, y), None, "{x}, {y}");
         }
     }
+}
+
+#[test]
+fn shift_clicking_the_seed_link_has_the_value_to_type() {
+    let font = font();
+    let seed = i64::MIN;
+    let mut chat = Chat::default();
+    // The `/seed` line as the command builds it: the link is the message's argument.
+    add(
+        &mut chat,
+        &font,
+        Text::literal("Seed: ").append(copyable(seed.to_string())),
+    );
+    let link = ClickEvent::CopyToClipboard(seed.to_string());
+    let mut linked = 0;
+    let mut x = 0.0;
+    while x < 400.0 {
+        if let Some(style) = chat.style_at(&font, 360, x, 315.0)
+            && style.click == Some(link.clone())
+        {
+            // ChatScreen.handleComponentClicked with Shift held types this into the box.
+            assert_eq!(
+                style.insertion.as_deref(),
+                Some(seed.to_string().as_str()),
+                "at {x}"
+            );
+            linked += 1;
+        }
+        x += 0.5;
+    }
+    assert!(linked > 0, "the seed number is a link");
 }
 
 #[test]
@@ -199,7 +327,7 @@ fn locate_coordinates_fill_chat_with_teleport_without_submitting() {
         assert_eq!(link.component()["click_event"]["command"], expected);
         let mut chat = Chat::default();
         add(&mut chat, &font, Text::literal("Found at ").append(link));
-        let mut screen = ChatScreen::new(&m, &commands, "draft", 0, 640, 360, full());
+        let mut screen = ChatScreen::new(&m, &commands, "draft", false, 0, 640, 360, full());
         let x = 4.0 + f64::from(font.width("Found at "));
         assert!(!screen.click(&m, &commands, x, 315.0));
         let Some(ClickEvent::SuggestCommand(command)) = chat.click_at(&font, 360, x, 315.0) else {
@@ -214,7 +342,7 @@ fn locate_coordinates_fill_chat_with_teleport_without_submitting() {
             screen.key(
                 &m,
                 &commands,
-                &[],
+                &VecDeque::new(),
                 winit::keyboard::KeyCode::Enter,
                 false,
                 false
@@ -222,6 +350,53 @@ fn locate_coordinates_fill_chat_with_teleport_without_submitting() {
             ChatAction::Submit(expected.to_owned())
         );
     }
+}
+
+/// `EditBox.onClick`: a double click selects the word under the pointer; a
+/// single click only places the caret there.
+#[test]
+fn a_double_click_in_the_chat_box_selects_the_word() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "hello world");
+    // The pointer on the last letter: the first click places the caret there,
+    // the second takes the word.
+    let x = f64::from(screen.input.x) + f64::from(font.width("hello world")) - 1.0;
+    let y = f64::from(screen.input.y) + 2.0;
+    assert!(screen.click(&m, &c, x, y));
+    assert!((10..=11).contains(&screen.input.cursor));
+    assert_eq!(screen.input.highlight, screen.input.cursor);
+    assert!(screen.click(&m, &c, x, y));
+    assert_eq!((screen.input.highlight, screen.input.cursor), (6, 11));
+    assert_eq!(screen.input.selected_text(), "world");
+}
+
+#[test]
+fn explicit_single_clicks_do_not_turn_into_word_selection() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "hello world", false, 0, 640, 360, full());
+    let x = f64::from(screen.input.x) + f64::from(font.width("hello world")) - 1.0;
+    let y = f64::from(screen.input.y) + 2.0;
+    for _ in 0..2 {
+        assert!(screen.click_event(&m, &c, x, y, false));
+        assert!((10..=11).contains(&screen.input.cursor));
+        assert_eq!(screen.input.highlight, screen.input.cursor);
+        assert_eq!(screen.input.selected_text(), "");
+    }
+    assert!(screen.click_event(&m, &c, x, y, true));
+    assert_eq!(screen.input.selected_text(), "world");
 }
 
 #[test]
@@ -235,11 +410,12 @@ fn history_arrows_recall_messages_and_restore_the_draft() {
         dispatcher: crate::command::vanilla::game_dispatcher(),
         registries: &registries,
     };
-    let history = vec!["first message".to_owned(), "latest message".to_owned()];
+    let history = VecDeque::from(["first message".to_owned(), "latest message".to_owned()]);
     let mut screen = ChatScreen::new(
         &m,
         &commands,
         "unfinished draft",
+        false,
         history.len(),
         640,
         360,
@@ -262,6 +438,180 @@ fn history_arrows_recall_messages_and_restore_the_draft() {
 }
 
 #[test]
+fn chat_history_capacity_is_shared_by_messages_display_and_recall() {
+    use winit::keyboard::KeyCode::{ArrowDown, ArrowUp};
+
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let commands = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let shown = |chat: &Chat| {
+        chat.layout(360, 0.0, true)
+            .into_iter()
+            .filter_map(|draw| match draw {
+                GuiDraw::Text { text, .. } => Some(text.plain()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let emit = |chat: &mut Chat, i| {
+        chat.add_message(
+            &font,
+            Text::literal(format!("upper-{i:05}\nlower-{i:05}")),
+            None,
+            ChatSource::Server,
+            0,
+            true,
+        );
+    };
+
+    // Run vanilla after the extended instance to also catch leaked policy.
+    for (request, cap) in [(Some(16_384), 16_384), (None, 100)] {
+        let mut chat = Chat::default();
+        if let Some(request) = request {
+            chat.configure_history_capacity(request);
+        }
+        for i in 0..=cap {
+            emit(&mut chat, i);
+            let submitted = format!("sent-{i}");
+            chat.add_recent(&submitted);
+            chat.add_recent(&submitted);
+        }
+
+        let messages = chat.recent_lines(cap + 1);
+        assert_eq!(messages.len(), cap);
+        assert_eq!(messages[0], format!("upper-{cap:05}\nlower-{cap:05}"));
+        assert_eq!(messages[cap - 1], "upper-00001\nlower-00001");
+
+        chat.scroll_by(i32::MAX, true);
+        let oldest = cap / 2 + 1;
+        assert_eq!(shown(&chat)[0], format!("upper-{oldest:05}"));
+        assert_eq!(shown(&chat)[1], format!("lower-{oldest:05}"));
+
+        // Re-layout can recover a retained message outside the wrapped-line cap,
+        // but an evicted message must not come back.
+        chat.set_search_with(&font, Some("upper-00000"));
+        assert!(shown(&chat).is_empty());
+        chat.set_search_with(&font, Some("upper-00001"));
+        assert_eq!(shown(&chat), ["upper-00001", "lower-00001"]);
+        chat.set_search_with(&font, None);
+        chat.scroll_by(7, true);
+        let anchored = shown(&chat);
+        emit(&mut chat, cap + 1);
+        assert_eq!(shown(&chat), anchored);
+
+        let mut screen = ChatScreen::new(
+            &m,
+            &commands,
+            "draft",
+            false,
+            chat.recent.len(),
+            640,
+            360,
+            full(),
+        );
+        for i in (1..=cap).rev() {
+            screen.key(&m, &commands, &chat.recent, ArrowUp, false, false);
+            assert_eq!(screen.value(), format!("sent-{i}"));
+        }
+        screen.key(&m, &commands, &chat.recent, ArrowUp, false, false);
+        assert_eq!(screen.value(), "sent-1");
+        screen.key(&m, &commands, &chat.recent, ArrowDown, false, false);
+        assert_eq!(screen.value(), "sent-2");
+    }
+}
+
+/// `ChatScreen.isDraft`: the box opens on the draft kept from last time
+/// (`ChatComponent.createScreen` passes `true`, which `ChatScreen.init`
+/// stores), so the text draws grey italic through `ChatScreen.formatChat`
+/// and the first Backspace clears the whole draft instead of one character.
+/// Editing the draft (`onEdited`) ends both.
+#[test]
+fn a_restored_draft_is_grey_italic_and_one_backspace_clears_it() {
+    use winit::keyboard::KeyCode::Backspace;
+
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    // The input's own text as the game draws it: x 4, y height - 12.
+    let input_text = |screen: &mut ChatScreen| -> Text {
+        screen
+            .draw(&m, (0, 0), 0, i32::MIN)
+            .into_iter()
+            .find_map(|draw| match draw {
+                Draw::Text {
+                    text, x: 4, y: 348, ..
+                } => Some(text),
+                _ => None,
+            })
+            .expect("the input draws its text")
+    };
+    let draft_style = |t: &Text| {
+        t.spans
+            .iter()
+            .all(|s| s.style.color == Some(text::GRAY) && s.style.is_italic())
+    };
+    let mut screen = ChatScreen::new(&m, &c, "half-written", true, 0, 640, 360, full());
+    assert_eq!(screen.value(), "half-written");
+    assert!(
+        draft_style(&input_text(&mut screen)),
+        "the restored draft draws grey italic"
+    );
+    // Typing into the draft (`onEdited`) ends the draft style, and Backspace
+    // eats one character again.
+    screen.type_text(&m, &c, "!");
+    assert_eq!(screen.value(), "half-written!");
+    let typed = input_text(&mut screen);
+    assert!(
+        !typed.spans.iter().any(|s| s.style.is_italic()),
+        "an edited draft is not grey italic"
+    );
+    assert_eq!(
+        screen.key(&m, &c, &VecDeque::new(), Backspace, false, false),
+        ChatAction::None
+    );
+    assert_eq!(screen.value(), "half-written");
+    // A draft left alone clears whole on its first Backspace.
+    let mut screen = ChatScreen::new(&m, &c, "half-written", true, 0, 640, 360, full());
+    assert_eq!(
+        screen.key(&m, &c, &VecDeque::new(), Backspace, false, false),
+        ChatAction::None
+    );
+    assert_eq!(screen.value(), "", "the first Backspace clears the draft");
+    // The flag is gone with it: typing is ordinary text, and Backspace eats
+    // one character.
+    screen.type_text(&m, &c, "hi");
+    assert_eq!(screen.value(), "hi");
+    let typed = input_text(&mut screen);
+    assert!(!typed.spans.iter().any(|s| s.style.is_italic()));
+    assert_eq!(
+        screen.key(&m, &c, &VecDeque::new(), Backspace, false, false),
+        ChatAction::None
+    );
+    assert_eq!(screen.value(), "h");
+    // A box opened on ordinary text deletes one character at a time.
+    let mut screen = ChatScreen::new(&m, &c, "half-written", false, 0, 640, 360, full());
+    assert!(!draft_style(&input_text(&mut screen)));
+    assert_eq!(
+        screen.key(&m, &c, &VecDeque::new(), Backspace, false, false),
+        ChatAction::None
+    );
+    assert_eq!(screen.value(), "half-writte");
+    // A command draft is grey italic as a whole: `formatChat` is registered
+    // before `CommandSuggestions.formatText`, so it wins over the argument
+    // colours.
+    let mut screen = ChatScreen::new(&m, &c, "/give @s stone", true, 0, 640, 360, full());
+    assert!(draft_style(&input_text(&mut screen)));
+}
+
+#[test]
 fn mod_commands_are_coloured_and_complete_like_vanilla_ones() {
     let font = font();
     let m = Measure(&font);
@@ -281,7 +631,7 @@ fn mod_commands_are_coloured_and_complete_like_vanilla_ones() {
             dispatcher,
             registries: &registries,
         };
-        let mut screen = ChatScreen::new(&m, &c, "", 0, 640, 360, full());
+        let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
         screen.type_text(&m, &c, line);
         screen
     };
@@ -295,7 +645,14 @@ fn mod_commands_are_coloured_and_complete_like_vanilla_ones() {
         registries: &registries,
     };
     let mut screen = typed(&modded, "/coo");
-    screen.key(&m, &c, &[], winit::keyboard::KeyCode::Tab, false, false);
+    screen.key(
+        &m,
+        &c,
+        &VecDeque::new(),
+        winit::keyboard::KeyCode::Tab,
+        false,
+        false,
+    );
     assert_eq!(screen.value(), "/coords");
 }
 
@@ -331,11 +688,18 @@ fn chat_completes_the_servers_custom_completions_with_the_players() {
             dispatcher,
             registries,
         };
-        let mut screen = ChatScreen::new(&m, &c, "", 0, 640, 360, full());
+        let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
         screen.type_text(&m, &c, line);
         // Chat shows no list by itself: Tab shows it, Tab again uses it.
         for _ in 0..2 {
-            screen.key(&m, &c, &[], winit::keyboard::KeyCode::Tab, false, false);
+            screen.key(
+                &m,
+                &c,
+                &VecDeque::new(),
+                winit::keyboard::KeyCode::Tab,
+                false,
+                false,
+            );
         }
         screen.value().to_owned()
     };
@@ -377,9 +741,16 @@ fn ask_server_nodes_wait_for_the_servers_completions() {
         registries: &registries,
     };
     let tab = |screen: &mut ChatScreen| {
-        screen.key(&m, &c, &[], winit::keyboard::KeyCode::Tab, false, false);
+        screen.key(
+            &m,
+            &c,
+            &VecDeque::new(),
+            winit::keyboard::KeyCode::Tab,
+            false,
+            false,
+        );
     };
-    let mut screen = ChatScreen::new(&m, &c, "", 0, 640, 360, full());
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "/bossbar get pt");
     let (request, sent) = screen.take_request().expect("the server is asked");
     assert_eq!(sent, "/bossbar get pt");
@@ -393,15 +764,25 @@ fn ask_server_nodes_wait_for_the_servers_completions() {
     tab(&mut screen);
     assert_eq!(screen.value(), "/bossbar get pt");
     screen.server_suggestions(&m, &c, request, (13, 2), reply("pt6:check"));
+    assert!(screen.take_suggestion_completion().is_none());
     tab(&mut screen);
     assert_eq!(screen.value(), "/bossbar get pt6:check");
+    assert_eq!(
+        screen.take_suggestion_completion(),
+        Some(SuggestionCompletion {
+            original: "/bossbar get pt".into(),
+            range: (13, 15),
+            text: "pt6:check".into(),
+            input: "/bossbar get pt6:check".into(),
+        })
+    );
     // Without the server's provider the local list is done at once.
     let local = crate::command::vanilla::game_dispatcher();
     let c = Commands {
         dispatcher: local,
         registries: &registries,
     };
-    let mut screen = ChatScreen::new(&m, &c, "", 0, 640, 360, full());
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
     screen.type_text(&m, &c, "/bossbar get pt");
     assert_eq!(screen.take_request(), None);
 }
@@ -460,7 +841,14 @@ fn the_chat_option_decides_what_may_be_sent() {
         registries: &registries,
     };
     let enter = |screen: &mut ChatScreen| {
-        screen.key(&m, &c, &[], winit::keyboard::KeyCode::Enter, false, false)
+        screen.key(
+            &m,
+            &c,
+            &VecDeque::new(),
+            winit::keyboard::KeyCode::Enter,
+            false,
+            false,
+        )
     };
     for (visibility, chat, command) in [
         (ChatVisibility::Full, true, true),
@@ -471,7 +859,7 @@ fn the_chat_option_decides_what_may_be_sent() {
         assert_eq!(abilities.allows("hi"), chat, "{visibility:?}");
         assert_eq!(abilities.allows("/time set day"), command, "{visibility:?}");
         for (line, allowed) in [("hi", chat), ("/time set day", command)] {
-            let mut screen = ChatScreen::new(&m, &c, "", 0, 640, 360, abilities);
+            let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, abilities);
             screen.type_text(&m, &c, line);
             match enter(&mut screen) {
                 ChatAction::Submit(sent) => {
@@ -497,7 +885,16 @@ fn restricted_input_says_why_it_will_not_send() {
         registries: &registries,
     };
     let usage = |visibility, line: &str| {
-        let mut screen = ChatScreen::new(&m, &c, "", 0, 640, 360, ChatAbilities::new(visibility));
+        let mut screen = ChatScreen::new(
+            &m,
+            &c,
+            "",
+            false,
+            0,
+            640,
+            360,
+            ChatAbilities::new(visibility),
+        );
         screen.type_text(&m, &c, line);
         screen.usage.iter().map(|t| t.plain()).collect::<Vec<_>>()
     };
@@ -700,4 +1097,522 @@ fn a_chat_message_is_cut_to_the_256_utf16_units_the_packet_holds() {
     // A cut between the halves of a pair keeps the character below it.
     let mixed = format!("{}\u{1f600}", "b".repeat(255));
     assert_eq!(normalize_chat_message(&mixed), "b".repeat(255));
+}
+
+/// PvP & HUD's chat options: the time before each message, and a repeated message counted on
+/// its own lines instead of filling the chat.
+#[test]
+fn timestamps_and_compact_chat_change_the_lines_not_the_messages() {
+    let font = font();
+    let mut chat = Chat {
+        clock: Some((9, 5)),
+        ..Chat::default()
+    };
+    chat.qol.compact = true;
+    let says = |chat: &mut Chat, text: &str| {
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Server,
+            0,
+            false,
+        );
+    };
+    let shown =
+        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
+    says(&mut chat, "gg");
+    says(&mut chat, "gg");
+    says(&mut chat, "gg");
+    assert_eq!(shown(&chat), ["gg (x3)"]);
+    says(&mut chat, "wp");
+    says(&mut chat, "gg");
+    assert_eq!(shown(&chat), ["gg", "wp", "gg (x3)"]);
+    assert_eq!(chat.received, 5, "every message still counts as received");
+    chat.qol.timestamps = true;
+    chat.rewrap(&font);
+    assert_eq!(
+        shown(&chat),
+        ["[09:05] gg", "[09:05] wp", "[09:05] gg (x3)"]
+    );
+    // Copying takes the message as it came: no time, no count.
+    assert_eq!(&*chat.lines[2].message, "gg");
+    // Turned off, the history shows each repeat as it was counted.
+    chat.qol = ChatQol::default();
+    chat.rewrap(&font);
+    assert_eq!(shown(&chat), ["gg", "wp", "gg (x3)"]);
+}
+
+/// PvP & HUD's chat search: only the messages holding the query show, in any case; clearing
+/// it brings every line back.
+#[test]
+fn the_chat_search_keeps_the_matching_messages() {
+    let font = font();
+    let mut chat = Chat::default();
+    for text in ["Alpha one", "beta", "ALPHABET soup"] {
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Server,
+            0,
+            false,
+        );
+    }
+    let shown =
+        |chat: &Chat| -> Vec<String> { chat.lines.iter().map(|l| l.content.plain()).collect() };
+    chat.set_search_with(&font, Some("alpha"));
+    assert!(chat.searching());
+    assert_eq!(shown(&chat), ["ALPHABET soup", "Alpha one"]);
+    // A new message that doesn't match stays out of sight until the search ends.
+    chat.add_message(
+        &font,
+        Text::literal("gamma"),
+        None,
+        ChatSource::Server,
+        0,
+        false,
+    );
+    assert_eq!(shown(&chat).len(), 2);
+    chat.set_search_with(&font, Some("  "));
+    assert!(!chat.searching());
+    assert_eq!(
+        shown(&chat),
+        ["gamma", "ALPHABET soup", "beta", "Alpha one"]
+    );
+}
+
+/// Search and copy read a message as the chat shows it: legacy `§` codes format it, they
+/// aren't text.
+#[test]
+fn the_chat_search_and_copy_skip_legacy_codes() {
+    let font = font();
+    let mut chat = Chat::default();
+    for text in ["He§cllo", "§aplain"] {
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Server,
+            0,
+            false,
+        );
+    }
+    assert_eq!(&*chat.lines[1].message, "Hello");
+    chat.set_search_with(&font, Some("hello"));
+    assert_eq!(chat.lines.len(), 1);
+    // `c` and `a` are codes here, not letters of either message.
+    chat.set_search_with(&font, Some("c"));
+    assert_eq!(chat.lines.len(), 0);
+}
+
+/// `ChatComponent`'s queue row: the pending count, the click that shows the
+/// next held message, and the hover text that says so.
+#[test]
+fn the_queue_row_counts_held_messages_and_opens_the_next() {
+    use crate::text::ClickEvent;
+    let line = queue_line(3);
+    assert_eq!(line.plain(), "chat.queue");
+    let style = line.chars().next().unwrap().1;
+    assert!(matches!(
+        &style.click,
+        Some(ClickEvent::Custom { id, payload: None }) if id.as_str() == QUEUE_EXPAND_ID
+    ));
+    assert_eq!(
+        style.hover.as_deref().map(Text::plain),
+        Some("chat.queue.tooltip".to_string())
+    );
+}
+
+/// The row sits in the band below the messages (`chatBottom .. +9`) and is
+/// only there while the queue holds something.
+#[test]
+fn the_queue_row_is_drawn_under_the_messages_only_while_queued() {
+    let font = font();
+    let mut chat = Chat::default();
+    add(&mut chat, &font, Text::literal("hi"));
+    chat.queue = 3;
+    let draws = chat.layout(361, 0.0, false);
+    assert!(
+        draws
+            .iter()
+            .any(|d| matches!(d, GuiDraw::Text { text, .. } if text.plain() == "chat.queue"))
+    );
+    assert!(draws.iter().any(|d| matches!(
+        d,
+        GuiDraw::Fill {
+            x0: -2,
+            y0: 321,
+            x1: 324,
+            y1: 330,
+            ..
+        }
+    )));
+    chat.queue = 0;
+    assert!(
+        !chat
+            .layout(361, 0.0, false)
+            .iter()
+            .any(|d| matches!(d, GuiDraw::Text { text, .. } if text.plain() == "chat.queue"))
+    );
+}
+
+/// The row's glyphs take the click (a `ClickableStyleFinder` over the row),
+/// and nothing above or below it does.
+#[test]
+fn a_click_on_the_queue_row_is_the_next_held_message() {
+    let font = font();
+    let mut chat = Chat::default();
+    add(&mut chat, &font, Text::literal("hi"));
+    chat.queue = 2;
+    let height = 361;
+    let scale = chat.options.scale;
+    let bottom = ((height - 40) as f64 / scale).floor();
+    let at = |chat: &Chat, gui_x: f64, gui_y: f64| {
+        chat.queue_style_at(&font, height, (gui_x + 4.0) * scale, gui_y * scale)
+    };
+    assert!(at(&chat, 0.5, bottom + 1.0).is_some());
+    assert!(at(&chat, 0.5, bottom + 2.0).is_some());
+    assert!(at(&chat, 0.5, bottom).is_none());
+    assert!(at(&chat, 0.5, bottom + 10.0).is_none());
+    assert!(at(&chat, -1.0, bottom + 2.0).is_none());
+    chat.queue = 0;
+    assert!(at(&chat, 0.5, bottom + 2.0).is_none());
+}
+
+/// A repeat merged by compact chat leaves a reader scrolled up where they were.
+#[test]
+fn a_compact_repeat_keeps_the_scrolled_view_still() {
+    let font = font();
+    let mut chat = Chat::default();
+    chat.qol.compact = true;
+    let says = |chat: &mut Chat, text: &str| {
+        chat.add_message(
+            &font,
+            Text::literal(text),
+            None,
+            ChatSource::Server,
+            0,
+            true,
+        );
+    };
+    for i in 0..60 {
+        says(&mut chat, &format!("line {i}"));
+    }
+    says(&mut chat, "gg");
+    chat.scroll_by(5, true);
+    assert_eq!(chat.scroll, 5);
+    says(&mut chat, "gg");
+    assert_eq!(chat.lines[0].content.plain(), "gg (x2)");
+    assert_eq!(chat.scroll, 5);
+    // A new message still pushes the view up by its line.
+    says(&mut chat, "new");
+    assert_eq!(chat.scroll, 6);
+}
+
+/// `FilterMask.applyWithFormatting`: a pass-through mask keeps the message, a
+/// fully filtered one hides it, and a partial one turns each masked UTF-16 unit
+/// into a dark grey `#` whose hover reads `chat.filtered`.
+#[test]
+fn a_server_filter_mask_hides_or_masks_the_message() {
+    let text = |v: &serde_json::Value| crate::component::to_text(v, &mut |s| Text::literal(s));
+    let shown = |content: &str, mask: (i32, Vec<i64>)| {
+        filtered_message(content, &mask).map(|v| text(&v).plain())
+    };
+    assert_eq!(shown("hello", (0, vec![])), Some("hello".to_owned()));
+    assert_eq!(shown("hello", (1, vec![])), None);
+    assert_eq!(shown("hello", (2, vec![0b0110])), Some("h##lo".to_owned()));
+    assert_eq!(
+        shown("hello", (2, vec![0b1_0001])),
+        Some("#ell#".to_owned())
+    );
+    // An emoji is two UTF-16 units, so two bits and two `#`.
+    assert_eq!(
+        shown("a\u{1F600}b", (2, vec![0b0110])),
+        Some("a##b".to_owned())
+    );
+    // Bit 65 is in the second word.
+    let long = "x".repeat(70);
+    let mut expected = long.clone();
+    expected.replace_range(65..66, "#");
+    assert_eq!(shown(&long, (2, vec![0, 0b10])), Some(expected));
+    let masked = text(&filtered_message("hello", &(2, vec![0b0110])).unwrap());
+    let hash = masked.spans.iter().find(|s| s.text == "##").unwrap();
+    assert_eq!(hash.style.color, Some(text::DARK_GRAY));
+    let hover = hash.style.hover.as_ref().unwrap();
+    assert_eq!(hover.spans[0].text, "chat.filtered");
+    assert!(
+        masked
+            .spans
+            .iter()
+            .filter(|s| s.text != "##")
+            .all(|s| s.style.color.is_none())
+    );
+}
+
+/// `ChatComponent.refreshTrimmedMessages`: a filter change lays the lines out
+/// again but keeps `chatScrollbarPos` and `newMessageSinceScroll`; only
+/// `rescaleChat` resets them, after `resetChatScroll`.
+#[test]
+fn a_chat_option_change_keeps_the_readers_place_but_a_rescale_does_not() {
+    let font = font();
+    let mut chat = Chat::default();
+    for i in 0..60 {
+        chat.add_message(
+            &font,
+            Text::literal(format!("line {i}")),
+            None,
+            ChatSource::Server,
+            0,
+            false,
+        );
+    }
+    chat.scroll = 3;
+    chat.new_since_scroll = true;
+    chat.set_abilities(&font, ChatAbilities::new(ChatVisibility::System));
+    assert_eq!(chat.scroll, 3);
+    assert!(chat.new_since_scroll);
+    let atlas = crate::hud::HudAtlas::build(&crate::resource_source::ResourceSource::directory(
+        "/nonexistent/horizon-test-assets".into(),
+    ))
+    .unwrap();
+    chat.rescale(&atlas);
+    assert_eq!(chat.scroll, 0);
+    assert!(!chat.new_since_scroll);
+}
+
+/// `SuggestionsList.extractRenderState`: the list's rectangle asks for the
+/// pointing hand; outside it the cursor stays the arrow.
+#[test]
+fn the_suggestion_list_asks_for_the_pointing_hand() {
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "/");
+    let rect = screen
+        .suggestions
+        .as_ref()
+        .expect("the root commands are a suggestion list")
+        .rect;
+    let _ = crate::widgets::take_cursor();
+    screen.draw(&m, (rect[0] + 2, rect[1] + 2), 0, 0);
+    assert_eq!(
+        crate::widgets::take_cursor(),
+        crate::widgets::Cursor::PointingHand
+    );
+    let _ = crate::widgets::take_cursor();
+    screen.draw(&m, (rect[0] - 1, rect[1] + 2), 0, 0);
+    assert_eq!(crate::widgets::take_cursor(), crate::widgets::Cursor::Arrow);
+}
+
+/// The shown suggestion list, top to bottom.
+fn shown(screen: &ChatScreen) -> Vec<&str> {
+    screen.suggestions.as_ref().map_or_else(Vec::new, |l| {
+        l.list.iter().map(|s| s.text.as_str()).collect()
+    })
+}
+
+/// Mods' completions for plain chat (`take_chat_query`, `add_chat_suggestions`)
+/// join the players' names as `Suggestions.merge` joins two lists: one of each,
+/// sorted ignoring case; `CommandSuggestions.sortSuggestions` then puts first
+/// those starting with the typed word, compared as typed.
+#[test]
+fn mods_chat_suggestions_join_the_players_in_vanillas_order() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        players: vec!["Steve".into(), "Alex".into()],
+        ..Registries::default()
+    };
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "hi st");
+    let (input, cursor) = screen.take_chat_query().expect("plain chat asks mods");
+    assert_eq!((input.as_str(), cursor), ("hi st", 5));
+    assert_eq!(screen.take_chat_query(), None, "asked once per change");
+    let entries = ["stack", "Strider", "st", "Steve", ":star:"].map(String::from);
+    screen.add_chat_suggestions(&input, cursor, entries.to_vec());
+    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    // "st" only repeats the word and "Steve" is listed once.
+    assert_eq!(shown(&screen), ["stack", ":star:", "Steve", "Strider"]);
+    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    assert_eq!(screen.value(), "hi stack");
+    assert_eq!(
+        screen.take_suggestion_completion(),
+        Some(SuggestionCompletion {
+            original: "hi st".into(),
+            range: (3, 5),
+            text: "stack".into(),
+            input: "hi stack".into(),
+        })
+    );
+}
+
+/// A mod's completion replaces the word before the cursor and keeps the text
+/// after it, as a player's name does (`getLastWordIndex` of the text up to the
+/// cursor). It is shown whether or not it starts with that word.
+#[test]
+fn a_mods_chat_suggestion_replaces_the_word_before_the_cursor() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries::default();
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "hi :sm there");
+    screen.edit_input(&m, &c, |field| field.set_cursor_and_highlight(&m, 6));
+    let (input, cursor) = screen.take_chat_query().expect("plain chat asks mods");
+    assert_eq!((input.as_str(), cursor), ("hi :sm there", 6));
+    screen.add_chat_suggestions(&input, cursor, vec!["😄".into()]);
+    for _ in 0..2 {
+        screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    }
+    assert_eq!(screen.value(), "hi 😄 there");
+    assert_eq!(
+        screen.take_suggestion_completion(),
+        Some(SuggestionCompletion {
+            original: "hi :sm there".into(),
+            range: (3, 6),
+            text: "😄".into(),
+            input: "hi 😄 there".into(),
+        })
+    );
+}
+
+/// Commands keep vanilla's completions: mods are not asked about one and what
+/// they offer never joins its list. Blank text asks nothing; a draft the chat
+/// opens on does; an answer for text that has since changed joins nothing.
+#[test]
+fn chat_suggestions_leave_commands_blank_text_and_stale_answers_alone() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        permission: 4,
+        ..Registries::default()
+    };
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let new =
+        |initial: &str, draft: bool| ChatScreen::new(&m, &c, initial, draft, 0, 640, 360, full());
+
+    let mut command = new("", false);
+    command.type_text(&m, &c, "/gamem");
+    assert_eq!(command.take_chat_query(), None, "a command");
+    command.add_chat_suggestions("/gamem", 6, vec!["gamemodes".into()]);
+    // Escape hides the list; Tab shows it again from what is pending.
+    command.key(&m, &c, &VecDeque::new(), K::Escape, false, false);
+    command.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    assert_eq!(shown(&command), ["gamemode"]);
+
+    let mut blank = new("", false);
+    assert_eq!(blank.take_chat_query(), None, "an empty box");
+    blank.type_text(&m, &c, "   ");
+    assert_eq!(blank.take_chat_query(), None, "spaces");
+
+    let mut draft = new("hello", true);
+    assert_eq!(draft.take_chat_query(), Some(("hello".into(), 5)));
+
+    let mut stale = new("", false);
+    stale.type_text(&m, &c, "hi st");
+    let (input, cursor) = stale.take_chat_query().expect("plain chat asks mods");
+    stale.type_text(&m, &c, "a");
+    stale.add_chat_suggestions(&input, cursor, vec!["stack".into()]);
+    assert_eq!(stale.take_chat_query(), Some(("hi sta".into(), 6)));
+    stale.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    assert!(shown(&stale).is_empty());
+    assert_eq!(stale.value(), "hi sta");
+}
+
+/// A completion in the middle of the text works vanilla's list out again with
+/// the cursor at the end (`EditBox.setValue`), then moves the cursor back to
+/// the completion's end (`SuggestionsList.useSuggestion`). Mods are asked at
+/// the cursor the list was worked out with, so their entries join the players'
+/// names for the same word.
+#[test]
+fn after_a_completion_mods_are_asked_at_the_lists_cursor() {
+    use winit::keyboard::KeyCode as K;
+    let font = font();
+    let m = Measure(&font);
+    let registries = Registries {
+        players: vec!["Alex".into(), "Theresa".into()],
+        ..Registries::default()
+    };
+    let c = Commands {
+        dispatcher: crate::command::vanilla::game_dispatcher(),
+        registries: &registries,
+    };
+    let mut screen = ChatScreen::new(&m, &c, "", false, 0, 640, 360, full());
+    screen.type_text(&m, &c, "hi al ther");
+    screen.edit_input(&m, &c, |field| field.set_cursor_and_highlight(&m, 5));
+    for _ in 0..2 {
+        screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    }
+    assert_eq!(screen.value(), "hi Alex ther");
+    assert_eq!(
+        screen.input.cursor, 7,
+        "the cursor stays after the completion"
+    );
+    let (input, cursor) = screen.take_chat_query().expect("the completion asks mods");
+    assert_eq!((input.as_str(), cursor), ("hi Alex ther", 12));
+    screen.add_chat_suggestions(&input, cursor, vec!["Theo".into()]);
+    // Escape hides the list; Tab shows it again from what is pending.
+    screen.key(&m, &c, &VecDeque::new(), K::Escape, false, false);
+    screen.key(&m, &c, &VecDeque::new(), K::Tab, false, false);
+    assert_eq!(shown(&screen), ["Theo", "Theresa"]);
+}
+
+/// The lines a message adds, as the loop did before only the survivors were kept:
+/// every wrapped line inserted at the front, the trim to 100 after the last.
+fn reference_lines(chat: &Chat, font: &Font, content: &Text, previous: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = previous.to_vec();
+    let shown = chat.displayed(content);
+    for line in font.wrap_components(&shown, chat.max_width()) {
+        lines.insert(0, line.plain());
+    }
+    lines.truncate(100);
+    lines
+}
+
+fn stored(chat: &Chat) -> Vec<String> {
+    chat.lines.iter().map(|l| l.content.plain()).collect()
+}
+
+#[test]
+fn a_long_message_keeps_the_newest_hundred_lines_newest_first() {
+    let font = font();
+    let mut chat = Chat::default();
+    let mut expected: Vec<String> = Vec::new();
+    // Short messages, one of a few lines, then ones past the 100-line cap.
+    let long = "abc ".repeat(40_000);
+    let few = "abc ".repeat(chat.max_width() as usize / 2);
+    let mut over_100 = false;
+    let mut few_lines = 0;
+    for text in ["first", &few, &long, "last", &long] {
+        let content = Text::literal(text);
+        expected = reference_lines(&chat, &font, &content, &expected);
+        chat.add_message(&font, content, None, ChatSource::Server, 0, false);
+        assert_eq!(stored(&chat), expected);
+        assert!(chat.lines.len() <= 100);
+        over_100 |= chat.messages[0].wrapped > 100;
+        if text == few {
+            few_lines = chat.messages[0].wrapped;
+        }
+    }
+    assert!(over_100, "one message must wrap into more than 100 lines");
+    assert!((2..100).contains(&few_lines), "got {few_lines}");
 }

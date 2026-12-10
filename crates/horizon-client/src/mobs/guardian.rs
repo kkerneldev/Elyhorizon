@@ -7,13 +7,17 @@ use super::{
     anim::{Poses, State},
     control::{MoveKind, Operation, rotlerp},
     goals::{
-        Cx, Goal, LOOK, LookAtPlayer, MOVE, NearestTarget, RandomLookAround, Stroll, goal_clone,
+        Cx, Goal, LOOK, LookAtPlayer, MOVE, NearestTarget, Prey, RandomLookAround, Stroll,
+        goal_clone,
     },
     nav::NavKind,
     path::PathType,
+    trader::MoveTowardsRestriction,
 };
+use crate::health::DamageLevel;
 use horizon_core::geometry::trig::Mth;
 use horizon_core::{geometry::Vec3, random::RandomSource};
+use horizon_world::move_gate::MoveGate;
 use std::f32::consts::PI;
 
 // Guardian state: `flag` an active beam target (DATA_ID_ATTACK_TARGET),
@@ -28,6 +32,8 @@ const EYE_Y: usize = 4;
 pub fn is_elder(m: &Mob) -> bool {
     m.species() == Species::ElderGuardian
 }
+/// `Guardian.class` for `LookAtPlayerGoal`: an elder guardian is a guardian.
+const GUARDIAN_CLASS: &[Species] = &[Species::Guardian, Species::ElderGuardian];
 fn attack_duration(m: &Mob) -> i32 {
     if is_elder(m) { 60 } else { 80 }
 }
@@ -44,22 +50,28 @@ pub fn register(m: &mut Mob) {
     }
     let g = &mut m.ai.goals;
     g.add(4, GuardianAttack { attack_time: 0 });
-    g.add(7, Stroll::new(1.0).interval(if elder { 400 } else { 80 }));
-    g.add(8, LookAtPlayer::new(8.0));
-    g.add(9, RandomLookAround::default());
-    // GuardianAttackSelector: players, squid and axolotls beyond 3 blocks.
-    m.ai.targets.add(
-        1,
-        NearestTarget::player(true).when(|m, w| {
-            w.player
-                .as_ref()
-                .is_some_and(|p| p.position.distance_squared(m.position) > 9.0)
-        }),
+    g.add(5, MoveTowardsRestriction::new(1.0).looking());
+    g.add(
+        7,
+        Stroll::new(1.0)
+            .interval(if elder { 400 } else { 80 })
+            .looking(),
     );
+    g.add(8, LookAtPlayer::new(8.0));
+    // `LookAtPlayerGoal(this, Guardian.class, 12.0F, 0.01F)`: the elder
+    // guardians inherit the goal, so its class matches them too.
+    g.add(
+        8,
+        LookAtPlayer::species(GUARDIAN_CLASS, 12.0).probability(0.01),
+    );
+    g.add(9, RandomLookAround::default());
+    // `NearestAttackableTargetGoal<>(this, LivingEntity.class, 10, true,
+    // false, GuardianAttackSelector)`: one search over players, squid and
+    // axolotls beyond 3 blocks, keeping the nearest of them all.
     m.ai.targets.add(
         1,
-        NearestTarget::species(
-            &[Species::Squid, Species::GlowSquid, Species::Axolotl],
+        NearestTarget::new(
+            Prey::PlayerOrSpecies(vec![Species::Squid, Species::GlowSquid, Species::Axolotl]),
             true,
         )
         .beyond(9.0),
@@ -78,6 +90,10 @@ impl Goal for GuardianAttack {
     fn every_tick(&self) -> bool {
         true
     }
+    /// `GuardianAttackGoal.stop`: the guardian strolls as soon as the beam ends.
+    fn strolls_on_stop(&self) -> bool {
+        true
+    }
     fn can_use(&mut self, m: &mut Mob, cx: &mut Cx) -> bool {
         m.target_info(cx.w).is_some_and(|t| t.alive)
     }
@@ -94,9 +110,9 @@ impl Goal for GuardianAttack {
             m.look_at_speed([t.position.x, t.eye_y, t.position.z], 90.0, 90.0);
         }
     }
-    fn stop(&mut self, m: &mut Mob, _cx: &mut Cx) {
+    fn stop(&mut self, m: &mut Mob, cx: &mut Cx) {
         m.extra.flag = false;
-        m.ai.target = None;
+        m.set_ai_target(cx.w, None);
     }
     fn tick(&mut self, m: &mut Mob, cx: &mut Cx) {
         let (Some(who), Some(t)) = (m.ai.target, m.target_info(cx.w)) else {
@@ -105,7 +121,7 @@ impl Goal for GuardianAttack {
         m.ai.nav.stop();
         m.look_at_speed([t.position.x, t.eye_y, t.position.z], 90.0, 90.0);
         if !m.sees(cx.w, who) {
-            m.ai.target = None;
+            m.set_ai_target(cx.w, None);
             return;
         }
         self.attack_time += 1;
@@ -128,23 +144,29 @@ impl Goal for GuardianAttack {
                 + if is_elder(m) { 2.0 } else { 0.0 };
             let from = [m.position.x, m.position.y, m.position.z];
             match who {
-                Who::Player => cx.events.push(MobEvent::DamagePlayer {
-                    amount: magic,
-                    from,
-                    kind: "minecraft:indirect_magic",
-                }),
-                Who::Mob(id) => cx.events.push(MobEvent::AttackMob {
+                Who::Player => cx
+                    .events
+                    .push(cx.w.route_player_event(MobEvent::DamagePlayer {
+                        amount: magic,
+                        from,
+                        kind: "minecraft:indirect_magic",
+                        // The laser is `hurtServer` only; `doHurtTarget`'s
+                        // melee hit that follows runs the post-attack effects.
+                        attack: false,
+                    })),
+                Who::Mob(id) => cx.events.push(MobEvent::DamageMob {
                     target: id,
                     amount: magic,
                     source: Damage {
                         kind: DamageKind::Magic,
                         attacker: Some(Who::Mob(m.id)),
                         from: Some(from),
+                        attacker_species: Some(m.species()),
                     },
                 }),
             }
             super::ai::do_hurt_target(m, who, cx);
-            m.ai.target = None;
+            m.set_ai_target(cx.w, None);
         }
     }
 }
@@ -202,12 +224,18 @@ pub fn move_control(m: &mut Mob) {
     m.extra.flag2 = true;
 }
 /// `Guardian.travelInWater`; on land the usual travel.
-pub fn travel(m: &mut Mob, w: &MobWorld, input: Vec3, events: &mut Vec<MobEvent>) -> bool {
+pub fn travel(
+    m: &mut Mob,
+    w: &MobWorld,
+    level: &mut DamageLevel<'_>,
+    input: Vec3,
+    events: &mut Vec<MobEvent>,
+) -> bool {
     if !m.fluids.in_water {
         return false;
     }
     m.move_relative(0.1, input);
-    m.do_move(w, events);
+    m.do_move(w, level, events, &mut MoveGate::new());
     m.velocity = m.velocity.scale(0.9);
     if !m.extra.flag2 && m.ai.target.is_none() {
         m.velocity.y -= 0.005;
@@ -242,13 +270,12 @@ pub fn tail_and_spikes(m: &mut Mob) {
         a.v[SPIKES] += (1.0 - a.v[SPIKES]) * 0.06;
     }
 }
-/// `Guardian.aiStep`: the client animations, air, flopping on land, the
-/// beam's clock, and the spikes' thorns.
+/// `Guardian.aiStep`: the client animations, air, flopping on land and the
+/// beam's clock. The spikes are in [`hurt_server`].
 pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     if !m.alive() {
         return;
     }
-    let moving = m.extra.flag2;
     let in_water = m.fluids.in_water;
     tail_and_spikes(m);
     client_tick(m);
@@ -262,17 +289,19 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
             .add_vector(Vec3::new(f64::from(x) * 0.4, 0.5, f64::from(z) * 0.4));
         m.yaw = m.random.next_float() * 360.0;
         m.on_ground = false;
-        let flop = if is_elder(m) {
-            "entity.elder_guardian.flop"
-        } else {
-            "entity.guardian.flop"
-        };
-        events.push(MobEvent::Sound(
-            flop,
-            [m.position.x, m.position.y, m.position.z],
-            1.0,
-            1.0,
-        ));
+        if !m.silent {
+            let flop = if is_elder(m) {
+                "entity.elder_guardian.flop"
+            } else {
+                "entity.guardian.flop"
+            };
+            events.push(MobEvent::Sound(
+                flop,
+                [m.position.x, m.position.y, m.position.z],
+                1.0,
+                1.0,
+            ));
+        }
     }
     if m.extra.flag {
         m.yaw = m.head_yaw;
@@ -280,42 +309,56 @@ pub fn ai_step(m: &mut Mob, w: &MobWorld, events: &mut Vec<MobEvent>) {
     // The eye follows the active target, else the player (the camera).
     let look = match m.target_info(w).filter(|_| m.extra.flag) {
         Some(t) => Some([t.position.x, t.eye_y, t.position.z]),
-        None => w.player.as_ref().map(|p| p.eye),
+        None => w.selected_player().map(|p| p.eye),
     };
     if let Some(look) = look {
         look_at(m, look);
     }
-    // Guardian.hurtServer: a still guardian's spikes hurt a melee attacker.
-    if m.hurt_time == 10
-        && !moving
-        && let Some((d, _)) = m.last_damage
+}
+/// `Guardian.hurtServer`: a guardian that is not moving hurts the living thing
+/// that hit it for 2, before `LivingEntity.hurtServer`'s guards (a blow it
+/// refuses draws the spikes too). `#avoids_guardian_thorns` (magic, thorns,
+/// explosions) is exempt, and so is a projectile: its direct entity is not
+/// living, though its owner is what `Damage::attacker` names. The kinds below
+/// are the ones whose direct entity is the living attacker itself (a player's
+/// blow, a mob's melee, a bee's sting, a warden's boom).
+pub fn hurt_server(m: &mut Mob, d: &Damage) {
+    if !m.extra.flag2
         && matches!(
             d.kind,
             DamageKind::PlayerAttack
                 | DamageKind::MaceSmash
                 | DamageKind::Spear
                 | DamageKind::MobAttack
+                | DamageKind::MobAttackNoAggro
+                | DamageKind::Sting
+                | DamageKind::SonicBoom
         )
     {
         let from = [m.position.x, m.position.y, m.position.z];
         match d.attacker {
-            Some(Who::Player) => events.push(MobEvent::DamagePlayer {
+            Some(Who::Player) => m.outbox.push(MobEvent::DamagePlayer {
                 amount: 2.0,
                 from,
                 kind: "minecraft:thorns",
+                attack: false,
             }),
-            Some(Who::Mob(id)) => events.push(MobEvent::AttackMob {
+            Some(Who::Mob(id)) => m.outbox.push(MobEvent::DamageMob {
                 target: id,
                 amount: 2.0,
                 source: Damage {
                     kind: DamageKind::Thorns,
                     attacker: Some(Who::Mob(m.id)),
                     from: Some(from),
+                    attacker_species: Some(m.species()),
                 },
             }),
             None => {}
         }
     }
+    // `Guardian.hurtServer`: after the spikes, any hurt at all triggers the
+    // stroll, before `super.hurtServer`'s guards.
+    m.ai.goals.trigger_stroll();
 }
 /// `GuardianModel.setupAnim`'s eye: it follows `look` (the attack target's
 /// eye, else the camera's), from where the guardian faces.
@@ -332,20 +375,114 @@ pub fn look_at(m: &mut Mob, look: [f64; 3]) {
     let dot = view[0] * side[0] + view[1] * side[1];
     m.anim.v[EYE_X] = dot.abs().sqrt() * 2.0 * dot.signum();
 }
+/// The GUARDIAN_ELDER_EFFECT parameter of an elder's curse
+/// (`isSilent() ? 0.0F : 1.0F`); the client plays the curse sound only for 1.
+pub fn elder_curse_param(silent: bool) -> f32 {
+    if silent { 0.0 } else { 1.0 }
+}
 /// `ElderGuardian.customServerAiStep`: every minute, mining fatigue III for
 /// players within 50 blocks; a home within 16 blocks.
 pub fn elder_server_ai_step(m: &mut Mob, cx: &mut Cx) {
     if (m.age as i64 + i64::from(m.id)) % 1200 == 0 {
         cx.events.push(MobEvent::ElderCurse {
             at: [m.position.x, m.position.y, m.position.z],
+            silent: m.silent,
         });
     }
-    if m.extra.home.is_none() {
-        m.extra.home = Some([
-            m.position.x.floor() as i32,
-            m.position.y.floor() as i32,
-            m.position.z.floor() as i32,
-        ]);
+    if m.ai.home.is_none() {
+        m.ai.home = Some((
+            [
+                m.position.x.floor() as i32,
+                m.position.y.floor() as i32,
+                m.position.z.floor() as i32,
+            ],
+            16,
+        ));
+    }
+}
+#[cfg(test)]
+mod elder_home_tests {
+    use super::*;
+    use crate::mobs::world::with_test_world;
+    use std::sync::Arc;
+
+    /// `ElderGuardian.customServerAiStep`: with no home yet, `setHomeTo(blockPosition(), 16)`,
+    /// the restriction its wandering goals read (`Mob::restricted`); a home it has is kept.
+    #[test]
+    #[ignore = "daily"]
+    fn an_elder_guardian_homes_where_it_stands() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let kind = Arc::new(types.types["minecraft:elder_guardian"].clone());
+                let mut test_level = crate::health::TestLevel::new(0);
+                let mut level = test_level.level();
+                let mut events = Vec::new();
+                let mut m = Mob::new(1, kind.clone(), Vec3::new(10.7, 64.2, -20.9), 0.0);
+                elder_server_ai_step(
+                    &mut m,
+                    &mut Cx {
+                        w,
+                        level: &mut level,
+                        events: &mut events,
+                    },
+                );
+                assert_eq!(m.ai.home, Some(([10, 64, -21], 16)));
+                assert!(!m.restricted(0.0, [20, 64, -21]));
+                assert!(m.restricted(0.0, [27, 64, -21]));
+
+                let mut kept = Mob::new(2, kind, Vec3::new(10.0, 64.0, 20.0), 0.0);
+                kept.ai.home = Some(([100, 50, 100], 24));
+                elder_server_ai_step(
+                    &mut kept,
+                    &mut Cx {
+                        w,
+                        level: &mut level,
+                        events: &mut events,
+                    },
+                );
+                assert_eq!(kept.ai.home, Some(([100, 50, 100], 24)));
+            }),
+            "vanilla data is missing"
+        );
+    }
+
+    /// `ElderGuardian.customServerAiStep`: on its minute (`(tickCount + getId()) % 1200 == 0`)
+    /// the curse goes out with `isSilent() ? 0.0F : 1.0F`, and
+    /// `ClientPacketListener.handleGameEvent` plays the curse sound only for 1.
+    #[test]
+    #[ignore = "daily"]
+    fn a_silent_elder_guardian_curses_without_the_sound() {
+        assert!(
+            with_test_world(&[], |w, types| {
+                let kind = Arc::new(types.types["minecraft:elder_guardian"].clone());
+                let mut fixture = crate::health::TestLevel::new(0);
+                let mut level = fixture.level();
+                for silent in [false, true] {
+                    let mut events = Vec::new();
+                    let mut m = Mob::new(1200, kind.clone(), Vec3::new(0.5, 64.0, 0.5), 0.0);
+                    m.silent = silent;
+                    elder_server_ai_step(
+                        &mut m,
+                        &mut Cx {
+                            w,
+                            level: &mut level,
+                            events: &mut events,
+                        },
+                    );
+                    let curses: Vec<_> = events
+                        .iter()
+                        .filter_map(|e| match e {
+                            MobEvent::ElderCurse { silent, .. } => Some(*silent),
+                            _ => None,
+                        })
+                        .collect();
+                    assert_eq!(curses, [silent]);
+                }
+            }),
+            "vanilla data is missing"
+        );
+        assert_eq!(elder_curse_param(false), 1.0);
+        assert_eq!(elder_curse_param(true), 0.0);
     }
 }
 /// Guardian.aiStep's visual attack clock, also used by server clients.
@@ -483,5 +620,62 @@ pub fn attack_scale(m: &Mob) -> f32 {
         m.extra.counter2 as f32 / attack_duration(m) as f32
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mobs::world::with_test_world;
+    use std::sync::Arc;
+
+    fn flop(kind: &str, silent: bool) -> Option<(Mob, Vec<MobEvent>)> {
+        let mut result = None;
+        let ran = with_test_world(&[], |w, types| {
+            let mut mob = Mob::new(
+                1,
+                Arc::new(types.types[kind].clone()),
+                Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            register(&mut mob);
+            mob.on_ground = true;
+            mob.fluids.in_water = false;
+            mob.silent = silent;
+            let mut events = Vec::new();
+            ai_step(&mut mob, w, &mut events);
+            result = Some((mob, events));
+        });
+        if !ran {
+            return None;
+        }
+        result
+    }
+
+    /// `Guardian.aiStep`: a guardian out of water flops, and the flop is heard
+    /// (the elder's own sound) unless the guardian is silent (`!isSilent()`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_silent_guardian_flops_without_a_sound() {
+        for (kind, sound) in [
+            ("minecraft:guardian", "entity.guardian.flop"),
+            ("minecraft:elder_guardian", "entity.elder_guardian.flop"),
+        ] {
+            for silent in [false, true] {
+                let Some((mob, events)) = flop(kind, silent) else {
+                    return;
+                };
+                assert!(!mob.on_ground && mob.velocity.y > 0.0, "{kind} flops");
+                let sounds: Vec<_> = events
+                    .iter()
+                    .filter_map(|e| match e {
+                        MobEvent::Sound(s, ..) => Some(*s),
+                        _ => None,
+                    })
+                    .collect();
+                let heard: &[&str] = if silent { &[] } else { &[sound] };
+                assert_eq!(sounds, heard, "{kind} silent={silent}");
+            }
+        }
     }
 }

@@ -23,7 +23,17 @@ impl ParsingContext<'_> {
         span: &mut Span,
         ty: &mut Handle<Type>,
     ) -> Result<()> {
-        while self.parse_array_specifier_single(frontend, ctx, span, ty)? {}
+        // Each dimension nests the type one level deeper, and entry-point inputs and outputs
+        // are flattened by walking it recursively: each is a nesting step. A declarator's
+        // specifiers add to those its type already has, so the whole rank is counted.
+        while self.parse_array_specifier_single(frontend, ctx, span, ty)? {
+            let mut nesting = frontend.nesting;
+            let mut inner = *ty;
+            while let TypeInner::Array { base, .. } = ctx.module.types[inner].inner {
+                nesting = nesting.descend(*span)?;
+                inner = base;
+            }
+        }
         Ok(())
     }
 
@@ -35,14 +45,16 @@ impl ParsingContext<'_> {
         span: &mut Span,
         ty: &mut Handle<Type>,
     ) -> Result<bool> {
-        if self.bump_if(frontend, TokenValue::LeftBracket).is_some() {
+        if let Some(open) = self.bump_if(frontend, TokenValue::LeftBracket) {
             let size = if let Some(Token { meta, .. }) =
                 self.bump_if(frontend, TokenValue::RightBracket)
             {
                 span.subsume(meta);
                 ArraySize::Dynamic
             } else {
-                let (value, constant_span) = self.parse_uint_constant(frontend, ctx)?;
+                let (value, constant_span) = frontend.with_nesting(open.meta, |frontend| {
+                    self.parse_uint_constant(frontend, ctx)
+                })?;
                 let size = NonZeroU32::new(value).ok_or(Error {
                     kind: ErrorKind::SemanticError("Array size must be greater than zero".into()),
                     meta: constant_span,
@@ -88,12 +100,14 @@ impl ParsingContext<'_> {
                 let mut members = Vec::new();
                 // Std430 strides match those of array types declared outside a struct, so
                 // `S(float[2](a, b))` composes; uniform blocks lay out their own members.
-                let span = self.parse_struct_declaration_list(
-                    frontend,
-                    ctx,
-                    &mut members,
-                    StructLayout::Std430,
-                )?;
+                let span = frontend.with_nesting(meta, |frontend| {
+                    self.parse_struct_declaration_list(
+                        frontend,
+                        ctx,
+                        &mut members,
+                        StructLayout::Std430,
+                    )
+                })?;
                 let end_meta = self.expect(frontend, TokenValue::RightBrace)?.meta;
                 meta.subsume(end_meta);
                 let ty = ctx.module.types.insert(

@@ -18,6 +18,7 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.level.block.Block;
 import net.minecraft.world.level.block.Blocks;
 import net.minecraft.world.level.block.entity.BlockEntity;
+import net.minecraft.world.level.block.entity.ShulkerBoxBlockEntity;
 import net.minecraft.world.level.block.state.BlockState;
 import net.minecraft.world.level.chunk.LevelChunk;
 import net.minecraft.world.level.levelgen.LegacyRandomSource;
@@ -144,6 +145,11 @@ public final class VanillaBlockUpdateOracle {
         // A real level always holds the block entity of an entity block; this
         // one creates it on first use and replaces it when the block changes.
         Map<BlockPos, BlockEntity> blockEntities;
+        @Override public void setBlockEntity(BlockEntity be) {
+            if (blockEntities == null) blockEntities = new HashMap<>();
+            be.setLevel(this);
+            blockEntities.put(be.getBlockPos().immutable(), be);
+        }
         @Override public BlockEntity getBlockEntity(BlockPos p) {
             return blockEntityFor(p, getBlockState(p));
         }
@@ -255,6 +261,12 @@ public final class VanillaBlockUpdateOracle {
                     if (out.size() >= max) return;
                 }
             }
+        }
+        /** Level.hasEntities (HangingEntity.canCoexist) over the level's entities. */
+        @Override public <T extends Entity> boolean hasEntities(net.minecraft.world.level.entity.EntityTypeTest<Entity, T> type, AABB box, java.util.function.Predicate<? super T> filter) {
+            List<T> out = new ArrayList<>();
+            getEntities(type, box, filter, out, 1);
+            return !out.isEmpty();
         }
         /** ServerLevel.getEntity(id) over the level's entities. */
         @Override public Entity getEntity(int id) {
@@ -628,6 +640,12 @@ public final class VanillaBlockUpdateOracle {
 
     static World build(JsonObject f) throws Exception {
         World w = make(World.class);
+        if (f.has("border")) {
+            var b = f.getAsJsonArray("border");
+            w.border = new net.minecraft.world.level.border.WorldBorder();
+            w.border.setCenter(b.get(0).getAsDouble(), b.get(1).getAsDouble());
+            w.border.setSize(b.get(2).getAsDouble());
+        }
         // Saplings, grass and moss place features through the chunk source's generator.
         if (Chunks.generator == null) Chunks.generator = make(net.minecraft.world.level.levelgen.FlatLevelSource.class);
         set(net.minecraft.server.level.ServerLevel.class, w, "chunkSource", make(Chunks.class));
@@ -686,6 +704,14 @@ public final class VanillaBlockUpdateOracle {
                 FluidState fs = state.getFluidState();
                 if (fs.isRandomlyTicking()) fs.randomTick(w, p, w.rng);
             }
+            case "shulker_conductor" -> {
+                var box = (ShulkerBoxBlockEntity) w.getBlockEntity(p);
+                box.triggerEvent(1, 1);
+                float progress = f.get("lid_progress").getAsFloat();
+                if (progress != 0.0f) set(ShulkerBoxBlockEntity.class, box, "progress", progress);
+                result.append("conductor ").append(state.isRedstoneConductor(w, p)).append('\n');
+            }
+            case "piston_event" -> state.triggerEvent(w, p, f.get("event").getAsInt(), f.get("dir").getAsInt());
             case "tick" -> state.tick(w, p, w.rng);
             case "ftick" -> state.getFluidState().tick(w, p, state);
             case "neighbor" -> {

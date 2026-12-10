@@ -1,7 +1,7 @@
 //! World-list operations. Metadata edits preserve every other NBT field;
 //! backups use vanilla's ZIP layout and never include the session lock.
 use crate::save::{read_dat, write_dat};
-use horizon_world::nbt::Tag;
+use horizon_core::nbt::Tag;
 use std::{
     fs,
     io::{self, Seek, Write},
@@ -24,13 +24,40 @@ fn world_path(saves: &Path, folder: &str) -> crate::Result<PathBuf> {
     Ok(path)
 }
 
+/// `DirectoryValidator.validateDirectory`: every symbolic link under the
+/// world folder, never following one. `LevelStorageSource.validateAndCreateAccess`
+/// asks this before it makes an access, and a world holding any link is not
+/// opened at all (`ContentValidationException`), so a link planted in a
+/// downloaded world cannot point the game at the rest of the disk.
+pub fn symlinks(saves: &Path, folder: &str) -> crate::Result<Vec<PathBuf>> {
+    let mut found = Vec::new();
+    collect_symlinks(&world_path(saves, folder)?, &mut found)?;
+    Ok(found)
+}
+
+fn collect_symlinks(dir: &Path, found: &mut Vec<PathBuf>) -> crate::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            found.push(entry.path());
+        } else if kind.is_dir() {
+            collect_symlinks(&entry.path(), found)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn rename(saves: &Path, folder: &str, name: &str) -> crate::Result<()> {
     let path = world_path(saves, folder)?.join("level.dat");
     let mut root = read_dat(&path).ok_or("Could not read level.dat")?;
     let Some(Tag::Compound(data)) = root.get_mut("Data") else {
         return Err("Missing level data".into());
     };
-    data.insert("LevelName".into(), Tag::String(name.trim().into()));
+    data.insert(
+        "LevelName".into(),
+        Tag::String(horizon_core::java_character::trim(name).into()),
+    );
     write_dat(&path, root)
 }
 
@@ -91,29 +118,15 @@ pub fn backups_path(saves: &Path) -> PathBuf {
     saves.parent().unwrap_or(saves).join("backups")
 }
 
+/// `Blaze3D.openPath` on the world's (or the backups') folder, made first if it is missing.
 pub(super) fn open_folder(path: &Path) -> crate::Result<()> {
     fs::create_dir_all(path)?;
-    let path = fs::canonicalize(path)?;
-    let program = if cfg!(target_os = "windows") {
-        "explorer"
-    } else if cfg!(target_os = "macos") {
-        "open"
-    } else {
-        "xdg-open"
-    };
-    // Reap the desktop opener without blocking the UI thread.
-    let mut child = std::process::Command::new(program)
-        .arg(path)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()?;
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
+    crate::desktop::open_path(path)?;
     Ok(())
 }
 
-pub fn backup(saves: &Path, folder: &str) -> crate::Result<u64> {
+/// A zip of the whole world folder in the backups folder: where it is, and its size.
+pub fn backup(saves: &Path, folder: &str) -> crate::Result<(PathBuf, u64)> {
     let world = world_path(saves, folder)?;
     let backups = backups_path(saves);
     fs::create_dir_all(&backups)?;
@@ -140,15 +153,18 @@ pub fn backup(saves: &Path, folder: &str) -> crate::Result<u64> {
             Err(e) => return Err(e.into()),
         }
     };
-    let result = (|| {
+    let result: crate::Result<u64> = (|| {
         let mut zip = zip::ZipWriter::new(file);
         write_tree(&mut zip, &world, &world, folder)?;
         Ok(zip.finish()?.metadata()?.len())
     })();
-    if result.is_err() {
-        let _ = fs::remove_file(path);
+    match result {
+        Ok(bytes) => Ok((path, bytes)),
+        Err(e) => {
+            let _ = fs::remove_file(path);
+            Err(e)
+        }
     }
-    result
 }
 
 fn write_tree<W: Write + Seek>(

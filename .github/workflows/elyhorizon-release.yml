@@ -92,7 +92,7 @@ jobs:
       - name: Build launcher
         run: cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
       - name: Build matching Horizon client
-        run: cargo build --release --locked -p horizon-client --bin horizon-client
+        run: cargo build --release --locked -p horizon-game --bin horizon-client
       - name: Check Windows runtime dependencies
         run: |
           python tools/check_imports.py launcher/target/release/horizon-launcher.exe
@@ -228,7 +228,7 @@ jobs:
       - name: Build launcher and matching client
         run: |
           cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
-          cargo build --release --locked -p horizon-client --bin horizon-client
+          cargo build --release --locked -p horizon-game --bin horizon-client
           python tools/check_imports.py target/release/horizon-client
       - name: Package Linux archive and AppImage
         run: |
@@ -364,7 +364,7 @@ jobs:
         run: |
           cargo test --manifest-path launcher/Cargo.toml --release --locked --features gpui_platform/runtime_shaders --lib --bins
           cargo build --manifest-path launcher/Cargo.toml --release --locked --features gpui_platform/runtime_shaders --bin horizon-launcher
-          cargo build --release --locked -p horizon-client --bin horizon-client
+          cargo build --release --locked -p horizon-game --bin horizon-client
       - name: Require system-only dynamic libraries
         run: |
           for binary in launcher/target/release/horizon-launcher target/release/horizon-client; do
