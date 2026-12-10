@@ -20,7 +20,9 @@ permissions:
 
 concurrency:
   group: elyhorizon-${{ github.ref_type == 'tag' && github.ref_name || inputs.version || github.ref_name }}
-  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+  # Keep a build alive when another commit reaches main. Cancelling a queued
+  # matrix run can leave GitHub with a failed workflow that has no jobs/logs.
+  cancel-in-progress: false
 
 env:
   # Keep the normal release profile for packages that can be published.
