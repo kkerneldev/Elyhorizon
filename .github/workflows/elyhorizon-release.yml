@@ -2,6 +2,7 @@ name: Elyhorizon release
 
 on:
   push:
+    branches: [main]
     tags: ['elyhorizon-v*']
   workflow_dispatch:
     inputs:
@@ -18,11 +19,16 @@ permissions:
   contents: read
 
 concurrency:
-  group: elyhorizon-${{ github.event_name == 'push' && github.ref_name || inputs.version }}
-  cancel-in-progress: false
+  group: elyhorizon-${{ github.ref_type == 'tag' && github.ref_name || inputs.version || github.ref_name }}
+  cancel-in-progress: ${{ github.event_name == 'push' && github.ref_type == 'branch' }}
+
+env:
+  # Keep the normal release profile for packages that can be published.
+  GAME_PROFILE: ${{ github.event_name == 'push' && github.ref_type == 'branch' && 'fast' || 'release' }}
 
 jobs:
   build:
+    if: github.repository == 'kkerneldev/Elyhorizon'
     runs-on: windows-latest
     timeout-minutes: 90
     outputs:
@@ -49,8 +55,10 @@ jobs:
         env:
           INPUT_VERSION: ${{ inputs.version }}
         run: |
-          $version = if ($env:GITHUB_EVENT_NAME -eq 'push') {
+          $version = if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_EVENT_NAME -eq 'push') {
             $env:GITHUB_REF_NAME -replace '^elyhorizon-v', ''
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'push') {
+            "0.0.0-ci.$env:GITHUB_RUN_NUMBER"
           } else { $env:INPUT_VERSION }
           if ($version -notmatch '^\d+\.\d+\.\d+(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?$') {
             throw 'Expected a version such as 0.2.1 or 0.2.1-beta.1'
@@ -77,27 +85,30 @@ jobs:
         run: python -m unittest tests.test_ely_oauth_release tests.test_launcher_package
       - name: Require a valid public Ely.by Desktop registration
         run: python tools/check_ely_oauth.py
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore Cargo dependencies and build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             launcher -> target
-          shared-key: elyhorizon-windows-release
+          shared-key: elyhorizon-windows-${{ env.GAME_PROFILE }}
+          cache-bin: false
+          cache-on-failure: true
       - name: Check public files
         run: python tools/check_public_tree.py
       - name: Test launcher
         run: cargo test --manifest-path launcher/Cargo.toml --release --locked --lib --bins
       - name: Test game authentication
-        run: cargo test --locked -p horizon-client-render --no-default-features --lib auth::tests
+        run: cargo test --profile $env:GAME_PROFILE --locked -p horizon-client-render --no-default-features --lib auth::tests
       - name: Build launcher
         run: cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
       - name: Build matching Horizon client
-        run: cargo build --release --locked -p horizon-game --bin horizon-client
+        run: cargo build --profile $env:GAME_PROFILE --locked -p horizon-game --bin horizon-client
       - name: Check Windows runtime dependencies
         run: |
           python tools/check_imports.py launcher/target/release/horizon-launcher.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python tools/check_imports.py target/release/horizon-client.exe
+          python tools/check_imports.py "target/$env:GAME_PROFILE/horizon-client.exe"
       - name: Package launcher and client together
         env:
           VERSION: ${{ steps.version.outputs.version }}
@@ -105,7 +116,7 @@ jobs:
           $folder = 'dist/Elyhorizon'
           New-Item -ItemType Directory -Path $folder -Force | Out-Null
           Copy-Item launcher/target/release/horizon-launcher.exe $folder
-          Copy-Item target/release/horizon-client.exe $folder
+          Copy-Item "target/$env:GAME_PROFILE/horizon-client.exe" $folder
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, docs/elyby-account.md $folder
           Copy-Item packaging/windows/elyhorizon-readme.txt "$folder/README.txt"
           $archive = "Elyhorizon-$env:VERSION-windows-x64.zip"
@@ -170,6 +181,7 @@ jobs:
           retention-days: 14
 
   linux:
+    if: github.repository == 'kkerneldev/Elyhorizon'
     name: Linux x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -192,7 +204,9 @@ jobs:
         run: |
           set -euo pipefail
           version=$INPUT_VERSION
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then version=${GITHUB_REF_NAME#elyhorizon-v}; fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#elyhorizon-v}; else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
+          fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || { echo '::error::Invalid release version'; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "HORIZON_LAUNCHER_VERSION=$version" >> "$GITHUB_ENV"
@@ -211,12 +225,15 @@ jobs:
       - name: Require a valid public Ely.by Desktop registration
         run: python tools/check_ely_oauth.py
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore Cargo dependencies and build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             launcher -> target
-          shared-key: elyhorizon-linux-release
+          shared-key: elyhorizon-linux-${{ env.GAME_PROFILE }}
+          cache-bin: false
+          cache-on-failure: true
       - name: Linux build and packaging dependencies
         run: |
           sudo apt-get update
@@ -228,18 +245,18 @@ jobs:
       - name: Build launcher and matching client
         run: |
           cargo build --manifest-path launcher/Cargo.toml --release --locked --bin horizon-launcher
-          cargo build --release --locked -p horizon-game --bin horizon-client
-          python tools/check_imports.py target/release/horizon-client
+          cargo build --profile "$GAME_PROFILE" --locked -p horizon-game --bin horizon-client
+          python tools/check_imports.py "target/$GAME_PROFILE/horizon-client"
       - name: Package Linux archive and AppImage
         run: |
           set -euo pipefail
           folder=dist/Elyhorizon
           mkdir -p "$folder"
-          install -m755 launcher/target/release/horizon-launcher target/release/horizon-client "$folder/"
+          install -m755 launcher/target/release/horizon-launcher "target/$GAME_PROFILE/horizon-client" "$folder/"
           cp LICENSE THIRD_PARTY_NOTICES.md docs/elyby-account.md "$folder/"
           cp packaging/linux/elyhorizon-readme.txt "$folder/README.txt"
           tar -C dist -czf "dist/Elyhorizon-$VERSION-linux-x86_64.tar.gz" Elyhorizon
-          bash packaging/linux/appimage.sh launcher/target/release/horizon-launcher "$VERSION" dist target/release/horizon-client
+          bash packaging/linux/appimage.sh launcher/target/release/horizon-launcher "$VERSION" dist "target/$GAME_PROFILE/horizon-client"
       - name: Verify packaged Linux executables and embedded authentication
         run: |
           set -euo pipefail
@@ -263,7 +280,7 @@ jobs:
           appdir=$(mktemp -d)
           (cd "$appdir" && "$image" --appimage-extract > /dev/null)
           "$appdir/squashfs-root/usr/bin/horizon-client" --help > /dev/null
-          cp target/release/horizon-client "$extracted/patched-client"
+          cp "target/$GAME_PROFILE/horizon-client" "$extracted/patched-client"
           patchelf --set-rpath '$ORIGIN/../lib' "$extracted/patched-client"
           cmp "$extracted/patched-client" "$appdir/squashfs-root/usr/bin/horizon-client"
           python tools/check_launcher_package.py --launcher "$extracted/Elyhorizon/horizon-launcher" --client "$extracted/Elyhorizon/horizon-client" --client-id "$expected"
@@ -303,6 +320,7 @@ jobs:
           retention-days: 14
 
   macos:
+    if: github.repository == 'kkerneldev/Elyhorizon'
     name: macOS ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -335,7 +353,9 @@ jobs:
         run: |
           set -euo pipefail
           version=$INPUT_VERSION
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then version=${GITHUB_REF_NAME#elyhorizon-v}; fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            if [[ "$GITHUB_REF_TYPE" == tag ]]; then version=${GITHUB_REF_NAME#elyhorizon-v}; else version="0.0.0-ci.$GITHUB_RUN_NUMBER"; fi
+          fi
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]] || { echo '::error::Invalid release version'; exit 1; }
           echo "VERSION=$version" >> "$GITHUB_ENV"
           echo "HORIZON_LAUNCHER_VERSION=$version" >> "$GITHUB_ENV"
@@ -354,25 +374,28 @@ jobs:
       - name: Require a valid public Ely.by Desktop registration
         run: python tools/check_ely_oauth.py
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - name: Restore Cargo dependencies and build cache
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: |
             . -> target
             launcher -> target
-          shared-key: elyhorizon-macos-${{ matrix.arch }}
+          shared-key: elyhorizon-macos-${{ matrix.arch }}-${{ env.GAME_PROFILE }}
+          cache-bin: false
+          cache-on-failure: true
       - name: Test and build launcher with runtime Metal shaders
         run: |
           cargo test --manifest-path launcher/Cargo.toml --release --locked --features gpui_platform/runtime_shaders --lib --bins
           cargo build --manifest-path launcher/Cargo.toml --release --locked --features gpui_platform/runtime_shaders --bin horizon-launcher
-          cargo build --release --locked -p horizon-game --bin horizon-client
+          cargo build --profile "$GAME_PROFILE" --locked -p horizon-game --bin horizon-client
       - name: Require system-only dynamic libraries
         run: |
-          for binary in launcher/target/release/horizon-launcher target/release/horizon-client; do
+          for binary in launcher/target/release/horizon-launcher "target/$GAME_PROFILE/horizon-client"; do
             others=$(otool -L "$binary" | tail -n +2 | awk '{print $1}' | grep -v -E '^(/usr/lib/|/System/Library/)' || true)
             [[ -z "$others" ]] || { echo "::error::$binary links non-system libraries: $others"; exit 1; }
           done
       - name: Package Elyhorizon app, ZIP and DMG
-        run: bash packaging/macos/elyhorizon.sh launcher/target/release/horizon-launcher target/release/horizon-client "$VERSION" dist '${{ matrix.arch }}'
+        run: bash packaging/macos/elyhorizon.sh launcher/target/release/horizon-launcher "target/$GAME_PROFILE/horizon-client" "$VERSION" dist '${{ matrix.arch }}'
       - name: Verify mounted installer and embedded authentication
         run: |
           set -euo pipefail
@@ -412,7 +435,7 @@ jobs:
 
   release:
     needs: [build, linux, macos]
-    if: github.event_name == 'push' || inputs.publish
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
