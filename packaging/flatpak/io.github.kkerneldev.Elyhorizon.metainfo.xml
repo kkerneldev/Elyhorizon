@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.kkerneldev.Elyhorizon</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LGPL-3.0-or-later</project_license>
+  <name>Elyhorizon</name>
+  <developer id="io.github.kkerneldev">
+    <name>kkerneldev</name>
+  </developer>
+  <summary>Horizon launcher with Ely.by account support</summary>
+  <description>
+    <p>Install, prepare and play Horizon, a Rust reimplementation of Minecraft: Java Edition.</p>
+    <p>Includes the native Horizon client and supports Ely.by browser sign-in and skins. Minecraft game files are prepared or downloaded at runtime.</p>
+  </description>
+  <launchable type="desktop-id">io.github.kkerneldev.Elyhorizon.desktop</launchable>
+  <url type="homepage">https://github.com/kkerneldev/Elyhorizon</url>
+  <url type="bugtracker">https://github.com/kkerneldev/Elyhorizon/issues</url>
+  <content_rating type="oars-1.1">
+    <content_attribute id="violence-cartoon">moderate</content_attribute>
+    <content_attribute id="social-chat">intense</content_attribute>
+  </content_rating>
+</component>

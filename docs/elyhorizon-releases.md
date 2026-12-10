@@ -33,6 +33,7 @@ for each platform (static Windows C runtime, checked DLL imports) and uploads:
 - `Elyhorizon-<version>-windows-x64-setup.exe` (installer)
 - `Elyhorizon-<version>-windows-x64.zip` (portable alternative)
 - `Elyhorizon-<version>-linux-x86_64.AppImage`
+- `Elyhorizon-<version>-linux-x86_64.flatpak`
 - `Elyhorizon-<version>-linux-x86_64.tar.gz`
 - `Elyhorizon-<version>-macos-arm64.dmg` and `.zip`
 - `Elyhorizon-<version>-macos-x64.dmg` and `.zip`
@@ -74,6 +75,26 @@ container, checking launcher startup, embedded public authentication configurati
 and the bundled client's help command. This covers startup on rolling Arch as well
 as the Ubuntu build host; it does not exercise rendering or interactive browser
 authentication. Arch's container image and package repositories track current Arch.
+
+### Flatpak
+
+The x86_64 bundle includes both executables and uses Freedesktop Platform 25.08.
+Install it from the Linux artifact or release:
+
+```sh
+flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+flatpak install --user ./Elyhorizon-<version>-linux-x86_64.flatpak
+flatpak run io.github.kkerneldev.Elyhorizon
+```
+
+Install a newer bundle over the same app ID to update it. Accounts and worlds
+are kept in the app's sandbox. The launcher does not automatically import a host
+`.minecraft` folder. CI verifies both binaries and the embedded public Ely.by
+configuration inside Flatpak; interactive browser sign-in and gameplay are
+separate manual checks.
+
+The GitHub bundle is a direct download. Listing Elyhorizon in stores with Flathub
+enabled requires a separate submission to Flathub.
 
 ## macOS packaging and verification
 

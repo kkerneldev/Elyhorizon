@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Elyhorizon
+GenericName=Game launcher
+Comment=Install and play Horizon with Ely.by support
+Exec=horizon-launcher
+Icon=io.github.kkerneldev.Elyhorizon
+Terminal=false
+Categories=Game;
+StartupWMClass=horizon-launcher

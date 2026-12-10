@@ -237,7 +237,7 @@ jobs:
       - name: Linux build and packaging dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev libssl-dev pkg-config patchelf
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev libssl-dev pkg-config patchelf flatpak flatpak-builder desktop-file-utils
       - name: Check public files
         run: python tools/check_public_tree.py
       - name: Test launcher
@@ -305,16 +305,35 @@ jobs:
             "$image" --appimage-extract > /dev/null
             ./squashfs-root/usr/bin/horizon-client --help > /dev/null
           '
+      - name: Build and verify Flatpak
+        run: |
+          set -euo pipefail
+          app=io.github.kkerneldev.Elyhorizon
+          desktop-file-validate "packaging/flatpak/$app.desktop"
+          bash packaging/flatpak/package.sh launcher/target/release/horizon-launcher "target/$GAME_PROFILE/horizon-client" "$VERSION" dist
+          flatpak install --user --noninteractive --bundle "dist/Elyhorizon-$VERSION-linux-x86_64.flatpak"
+          # Read the embedded ID and use fresh sandbox state for both executables.
+          args=(--unset-env=HORIZON_ELY_CLIENT_ID --unset-env=HORIZON_ELY_CLIENT_SECRET --unset-env=HORIZON_ELY_REDIRECT_URI)
+          for key in HORIZON_HOME HORIZON_LAUNCHER_HOME HORIZON_LAUNCHER_TRASH HORIZON_LAUNCHER_CLIPBOARD HORIZON_LAUNCHER_DESKTOP; do
+            args+=("--unset-env=$key")
+          done
+          flatpak run "${args[@]}" "$app" --version | grep '^horizon-launcher '
+          flatpak run "${args[@]}" "$app" --json account ely-status |
+            jq -e --arg id "$HORIZON_ELY_CLIENT_ID" '.client_id == $id and .bundled_client_id == $id and .flow == "authorization_code_pkce" and .code_challenge_method == "S256" and .client_secret_required == false'
+          flatpak run "${args[@]}" "$app" --json account list |
+            jq -e '.accounts == [] and .can_play == false'
+          flatpak run "${args[@]}" --command=sh "$app" -ec 'cd "$(mktemp -d)"; /app/bin/horizon-client --game-dir "$PWD" --help' > /dev/null
       - name: Checksum Linux release files
         run: |
           cd dist
-          sha256sum *.tar.gz *.AppImage > SHA256SUMS-linux
+          sha256sum *.tar.gz *.AppImage *.flatpak > SHA256SUMS-linux
       - uses: actions/upload-artifact@v4
         with:
           name: elyhorizon-linux-x86_64
           path: |
             dist/*.tar.gz
             dist/*.AppImage
+            dist/*.flatpak
             dist/SHA256SUMS-linux
           if-no-files-found: error
           retention-days: 14
@@ -488,8 +507,7 @@ jobs:
           The installer installs Elyhorizon for your Windows account, adds a Start menu shortcut,
           and includes both the launcher and matching Horizon client. Administrator access is not required.
           A portable ZIP is also available; extract it and keep both executables together.
-          Linux x86_64: download the AppImage, make it executable, and run it.
-          A tar.gz containing the launcher and matching client is also available.
+          Linux x86_64: use the AppImage, install the Flatpak bundle with `flatpak install --user ./Elyhorizon-*-linux-x86_64.flatpak`, or extract the tar.gz.
           macOS: choose arm64 for Apple Silicon or x64 for Intel; open the DMG and drag Elyhorizon into Applications.
           Mac apps are ad hoc signed, not Apple-notarized; macOS may require explicit approval to open them.
 
@@ -499,6 +517,6 @@ jobs:
           NOTES
           options=(--latest=false)
           if [[ "$VERSION" == *-* ]]; then options+=(--prerelease); fi
-          gh release create "$TAG" dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.AppImage dist/*.dmg dist/SHA256SUMS --verify-tag \
+          gh release create "$TAG" dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.AppImage dist/*.flatpak dist/*.dmg dist/SHA256SUMS --verify-tag \
             --title "Elyhorizon $VERSION" --notes-file notes.md --draft "${options[@]}"
           gh release edit "$TAG" --draft=false "${options[@]}"
