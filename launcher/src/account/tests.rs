@@ -3114,6 +3114,8 @@ fn unexpired_token_returning_401_is_refreshed_and_retried() {
         minecraft_expires_at: now() + 86_400,
         xuid: Some("xuid-1".into()),
         owns: true,
+        ely: false,
+        ely_oauth: false,
     };
     let Check::Owns(got, renewed) =
         check_with(&ep, Some("test-client"), &account, secrets, false, &|_| {})

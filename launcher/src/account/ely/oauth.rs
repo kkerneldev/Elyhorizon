@@ -579,7 +579,7 @@ fn tokens(status: u16, value: &Value, previous: Option<&Secrets>) -> Result<Secr
 
 fn profile(config: &Config, token: &str) -> Result<Account, String> {
     let (status, value) = oauth_send(
-        bearer(oauth_request("GET", &config.info_url), token),
+        oauth_request("GET", &config.info_url).set("Authorization", &format!("Bearer {token}")),
         None,
         "Ely.by profile request",
     )?;

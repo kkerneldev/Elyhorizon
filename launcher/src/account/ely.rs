@@ -119,7 +119,8 @@ fn decode(value: &Value, client: &str) -> Result<(Account, Secrets), String> {
     let name = str_field(profile, "name").ok_or_else(malformed)?;
     if uuid.len() != 32
         || !uuid.bytes().all(|b| b.is_ascii_hexdigit())
-        || !valid_offline_name(&name)
+        || !(3..=16).contains(&name.len())
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
     {
         return Err(malformed());
     }
