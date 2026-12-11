@@ -1,7 +1,12 @@
 <p align="center"><strong>English</strong> · <a href="README.ru.md">Русский</a></p>
 
 <p align="center">
-  <a href="https://github.com/horizon-rust/horizon"><img src="docs/media/brand/icon.svg" alt="Horizon logo" width="104" height="104"></a>
+  <a href="https://github.com/horizon-rust/horizon">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="docs/media/readme/title-dark.png">
+      <img src="docs/media/readme/title-light.png" alt="Horizon" width="320">
+    </picture>
+  </a>
   &nbsp;&nbsp;&nbsp;&nbsp;
   <a href="https://ely.by"><img src="docs/media/elyhorizon/elyby-logo.png" alt="Ely.by logo" width="104" height="104"></a>
 </p>
@@ -9,12 +14,12 @@
 <h1 align="center">Elyhorizon</h1>
 
 <p align="center">
-  <b>Minecraft 26.3, rewritten from scratch in Rust.</b><br>
+  <b>Horizon with Ely.by accounts.</b><br>
   Play existing worlds and servers with Ely.by accounts.
 </p>
 
 <p align="center">
-  <a href="https://github.com/kkerneldev/Elyhorizon/releases"><img src="https://img.shields.io/badge/Download-Elyhorizon-5b3fd6?style=for-the-badge" alt="Download Elyhorizon"></a>
+  <a href="https://github.com/kkerneldev/Elyhorizon/releases"><img src="docs/media/readme/download-button.png" alt="Download the Elyhorizon launcher for Windows, macOS and Linux" width="400"></a>
 </p>
 
 <p align="center">
