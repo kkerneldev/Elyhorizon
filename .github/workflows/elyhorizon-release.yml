@@ -95,8 +95,8 @@ jobs:
             . -> target
             launcher -> target
           shared-key: elyhorizon-windows-${{ env.GAME_PROFILE }}
-           cache-bin: true
-           cache-all-crates: true
+          cache-bin: true
+          cache-all-crates: true
           cache-on-failure: true
       - name: Check public files
         run: python tools/check_public_tree.py
@@ -236,8 +236,8 @@ jobs:
             . -> target
             launcher -> target
           shared-key: elyhorizon-linux-${{ env.GAME_PROFILE }}
-           cache-bin: true
-           cache-all-crates: true
+          cache-bin: true
+          cache-all-crates: true
           cache-on-failure: true
       - name: Linux build and packaging dependencies
         run: |
@@ -405,8 +405,8 @@ jobs:
             . -> target
             launcher -> target
           shared-key: elyhorizon-macos-${{ matrix.arch }}-${{ env.GAME_PROFILE }}
-           cache-bin: true
-           cache-all-crates: true
+          cache-bin: true
+          cache-all-crates: true
           cache-on-failure: true
       - name: Test and build launcher with runtime Metal shaders
         run: |
