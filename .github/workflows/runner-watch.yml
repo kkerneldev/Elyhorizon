@@ -22,6 +22,8 @@ concurrency:
 
 jobs:
   watch:
+    # Monitors the upstream self-hosted fleet and files issues in its repository.
+    if: github.repository == 'horizon-rust/horizon'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

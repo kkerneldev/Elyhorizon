@@ -106,6 +106,9 @@ env:
 
 jobs:
   decide:
+    # This release train selects upstream green commits and publishes upstream
+    # launcher assets. Fork bundles use elyhorizon-release.yml instead.
+    if: github.repository == 'horizon-rust/horizon'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     outputs:
