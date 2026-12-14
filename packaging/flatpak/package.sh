@@ -8,7 +8,8 @@ app=io.github.kkerneldev.Elyhorizon
 version=$3
 [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[A-Za-z0-9]+([.-][A-Za-z0-9]+)*)?$ ]]
 out=$(mkdir -p "$4" && cd "$4" && pwd)
-work=$(mktemp -d)
+# Flatpak has a private /tmp; stage under HOME so the builder can access it.
+work=$(mktemp -d "$HOME/elyhorizon-flatpak.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 
 mkdir "$work/payload"
@@ -24,7 +25,8 @@ flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/fl
 # Ubuntu 22.04's builder invokes appstream-compose, removed from SDK 25.08.
 # Use the maintained builder, which supports the SDK's appstreamcli instead.
 flatpak install --user --noninteractive flathub org.flatpak.Builder
-flatpak run org.flatpak.Builder --user --install-deps-from=flathub --disable-rofiles-fuse \
+flatpak run --filesystem="$work" --cwd="$work" org.flatpak.Builder \
+  --user --install-deps-from=flathub --disable-rofiles-fuse \
   --arch=x86_64 --default-branch=stable --repo=repo build "$app.yml"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
   repo "$out/Elyhorizon-$version-linux-x86_64.flatpak" "$app" stable
