@@ -210,7 +210,7 @@ mod tests {
         assert_eq!(rows.len(), 3);
 
         assert!(!rows[0].needs_sign_in);
-        assert_eq!(rows[0].subtitle, tr("Microsoft"));
+        assert_eq!(rows[0].subtitle, tr("Microsoft account"));
         assert_eq!(
             account_menu_subtitle_color(rows[0].needs_sign_in, &t),
             t.muted
@@ -224,7 +224,7 @@ mod tests {
         );
 
         assert!(!rows[2].needs_sign_in);
-        assert_eq!(rows[2].subtitle, tr("Microsoft"));
+        assert_eq!(rows[2].subtitle, tr("Microsoft account"));
         assert_eq!(
             account_menu_subtitle_color(rows[2].needs_sign_in, &t),
             t.muted
