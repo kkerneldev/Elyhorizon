@@ -75,15 +75,25 @@ static LOADED: Mutex<Option<Loaded>> = Mutex::new(None);
 
 /// The index read last in this run, without asking the network: for what must not wait.
 pub fn known_index() -> Option<Arc<Index>> {
-    LOADED.lock().unwrap().as_ref().map(|l| l.index.clone())
+    known_index_in(&LOADED)
+}
+
+fn known_index_in(slot: &Mutex<Option<Loaded>>) -> Option<Arc<Index>> {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|l| l.index.clone())
 }
 
 /// Whether `url` is an icon or screenshot the index read last names under a base of the registry list it was
 /// verified by: such an image may come from that base.
 pub fn listed_image(url: &str) -> bool {
-    LOADED
-        .lock()
-        .unwrap()
+    listed_image_in(&LOADED, url)
+}
+
+fn listed_image_in(slot: &Mutex<Option<Loaded>>, url: &str) -> bool {
+    slot.lock()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|l| names_image(l, url))
 }
@@ -154,7 +164,7 @@ pub(super) fn loaded() -> Result<Loaded, String> {
             list::text(&home, list, &list::get, &list::now)
         });
     };
-    if let Some(l) = LOADED.lock().unwrap().as_ref() {
+    if let Some(l) = LOADED.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
         if l.files.list.is_none() && l.at.elapsed() < FRESH {
             return Ok(l.clone());
         }
@@ -168,7 +178,7 @@ pub(super) fn loaded() -> Result<Loaded, String> {
         files,
         at: Instant::now(),
     };
-    *LOADED.lock().unwrap() = Some(loaded.clone());
+    *LOADED.lock().unwrap_or_else(|e| e.into_inner()) = Some(loaded.clone());
     Ok(loaded)
 }
 
@@ -180,7 +190,7 @@ pub(super) fn from_list(
     text: impl FnOnce(&list::Verified) -> Result<String, String>,
 ) -> Result<Loaded, String> {
     if let Ok(list) = &list {
-        if let Some(l) = slot.lock().unwrap().as_ref() {
+        if let Some(l) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
             if l.files.list.as_ref() == Some(list) {
                 return Ok(l.clone());
             }
@@ -196,7 +206,7 @@ pub(super) fn from_list(
             at: Instant::now(),
         })
     });
-    *slot.lock().unwrap() = loaded.as_ref().ok().cloned();
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = loaded.as_ref().ok().cloned();
     loaded
 }
 
@@ -238,7 +248,7 @@ static RATINGS: Mutex<Option<(Instant, Ratings)>> = Mutex::new(None);
 /// A project's rating as fetched last, without asking the network: None when the ratings
 /// aren't known (not fetched, or the service didn't answer), `Some(None)` when it has none.
 pub fn rating(id: &str) -> Option<Option<Rating>> {
-    let ratings = RATINGS.lock().unwrap();
+    let ratings = RATINGS.lock().unwrap_or_else(|e| e.into_inner());
     let known = ratings.as_ref()?.1.as_ref()?;
     Some(known.get(id).copied())
 }
@@ -254,7 +264,7 @@ pub fn rate_url(id: &str) -> String {
 fn refresh_ratings() {
     if RATINGS
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|(at, _)| at.elapsed() < FRESH)
     {
@@ -281,7 +291,7 @@ fn refresh_ratings() {
         fs::read_to_string(&at).ok()
     };
     let fetched = text.map(|t| Arc::new(parse_ratings(&t)));
-    *RATINGS.lock().unwrap() = Some((Instant::now(), fetched));
+    *RATINGS.lock().unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), fetched));
 }
 
 /// `{"projects": {"<id>": {"average", "count"}}}`, keeping only well-formed entries.
@@ -1025,14 +1035,7 @@ fn install_version(
     home: &Path,
     progress: &dyn Fn(&str, f32),
 ) -> Result<installed::Entry, String> {
-    let entry = install_version_guarded(index, files, p, v, home, &|_| Ok(()), progress)?;
-    // The player asked for this install: the mod starts on. An automatic update installs
-    // through the guarded function alone, so it leaves the player's on/off choice as it was
-    // (#10071).
-    if entry.kind == Kind::Mod {
-        java::set_enabled(home, &p.id, true)?;
-    }
-    Ok(entry)
+    install_version_guarded(index, files, p, v, home, |_| Ok(Some(true)), progress)
 }
 
 /// An installed entry with nothing behind it that loads.
@@ -1079,9 +1082,9 @@ fn stale_entry(home: &Path, old: &installed::Entry, native: bool, relative: &str
     outdated.then_some(Stale::Outdated)
 }
 
-/// Removes `old`'s retired native file, only when it is a plain file (never a link) right in
+/// Allows retiring `old`'s native file, only when it is a plain file (never a link) right in
 /// the instance's `horizon-native-mods/`, and no other entry of the browser's list names it.
-fn remove_retired<'a>(
+fn check_retired<'a>(
     home: &Path,
     old: &installed::Entry,
     mut others: impl Iterator<Item = &'a installed::Entry>,
@@ -1101,12 +1104,7 @@ fn remove_retired<'a>(
             old.title
         ));
     }
-    fs::remove_file(&path).map_err(|e| {
-        format!(
-            "{}'s old native file {} wasn't removed: {e}. Remove {}, then install it again.",
-            old.title, old.file, old.title
-        )
-    })
+    Ok(())
 }
 
 /// A name beside `file` that nothing has yet, made as an empty file so no later call gets it:
@@ -1134,11 +1132,10 @@ fn reserve_backup(file: &Path, secs: u64) -> Result<PathBuf, String> {
     unreachable!("a free name comes before u32 runs out")
 }
 
-/// Moves `old`'s outdated file at `target` aside, so the new one never overwrites it. Refused
+/// Copies `old`'s outdated file at `target` aside, so the new one never overwrites it. Refused
 /// when the instance's mod folder leads somewhere else (a link or junction) or the path is no
-/// longer a plain file. Whatever file is there at the move is the one kept, even if it changed
-/// since it was inspected: where it is now, beside where it was, under a name the game doesn't
-/// load. It stays there for the player: nothing here says it is of no use (an older launcher
+/// longer a plain file. The copy stays beside it under a name the game doesn't load.
+/// It stays there for the player: nothing here says it is of no use (an older launcher
 /// may not read a newer mod). `None` when it is gone by now.
 fn displace(home: &Path, old: &installed::Entry, target: &Path) -> Result<Option<PathBuf>, String> {
     let folder = target.parent().and_then(|dir| fs::canonicalize(dir).ok());
@@ -1171,7 +1168,7 @@ fn displace(home: &Path, old: &installed::Entry, target: &Path) -> Result<Option
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
     let backup = reserve_backup(target, secs)?;
-    if let Err(e) = fs::rename(target, &backup) {
+    if let Err(e) = fs::copy(target, &backup) {
         let _ = fs::remove_file(&backup);
         return match e.kind() {
             std::io::ErrorKind::NotFound => Ok(None),
@@ -1181,27 +1178,16 @@ fn displace(home: &Path, old: &installed::Entry, target: &Path) -> Result<Option
     Ok(Some(backup))
 }
 
-/// `error`, once the displaced file is back at `target`, over the new one if that is there. A
-/// failure to do that says where the file is.
-fn put_back(error: String, backup: &Path, target: &Path) -> String {
-    match fs::rename(backup, target) {
-        Ok(()) => error,
-        Err(e) => format!(
-            "{error}; your previous file is kept as {}: {e}",
-            backup.display()
-        ),
-    }
-}
-
 /// [`install_version`], with `guard` asked about the downloaded file once it passed the index's
-/// checks and before it replaces anything: its error leaves everything as it was.
+/// checks and before it replaces anything. It can refuse, choose the enabled state
+/// or leave the existing setting alone (automatic updates).
 fn install_version_guarded(
     index: &Index,
     files: &Files,
     p: &index::Project,
     v: &index::Version,
     home: &Path,
-    guard: &dyn Fn(&Path) -> Result<(), String>,
+    guard: impl FnOnce(&Path) -> Result<Option<bool>, String>,
     progress: &dyn Fn(&str, f32),
 ) -> Result<installed::Entry, String> {
     let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
@@ -1222,7 +1208,7 @@ fn install_version_guarded(
         true => format!("{}/{}.hmod", crate::native_mods::INSTALLED, p.id),
         false => relative(project.kind, &p.id, &v.file.name)?,
     };
-    let mut list = installed::Installed::load(home);
+    let mut list = installed::Installed::load(home)?;
     let ours = |e: &installed::Entry| e.source == SourceId::Horizon && e.project == p.id;
     let old = list.entries.iter().find(|e| ours(e)).cloned();
     let stale = old
@@ -1250,7 +1236,11 @@ fn install_version_guarded(
         }
     }
     if stale.is_none() && old.as_ref().is_some_and(|o| o.version == v.version) {
-        return Ok(old.expect("checked"));
+        let old = old.expect("checked");
+        if let (Kind::Mod, Some(on)) = (project.kind, guard(&home.join(&old.file))?) {
+            java::set_enabled(home, &p.id, on)?;
+        }
+        return Ok(old);
     }
     let target = home.join(&relative);
     let taken_by = list.entries.iter().find(|e| !ours(e) && e.file == relative);
@@ -1274,8 +1264,8 @@ fn install_version_guarded(
     }
     let line = format!("{} {}", p.name, v.version);
     let file = &version_of(index, p, v).files[0];
-    let staging = home.join("mod-browser/downloads");
-    let path = fetch(file, &staging, files, &|f| progress(&line, f))?;
+    let staging = installed::staging(home)?;
+    let path = fetch(file, staging.path(), files, &|f| progress(&line, f))?;
     // A shader pack for a line the game serves and this launcher doesn't: the game checks it.
     let served = match p.kind {
         index::Kind::Shader => crate::game_shader_api::served(),
@@ -1291,38 +1281,19 @@ fn install_version_guarded(
             false => Ok(trust),
         }
     });
-    let trust = checked
-        .and_then(|t| guard(&path).map(|()| t))
-        .inspect_err(|_| {
-            let _ = fs::remove_file(&path);
-        })?;
-    // Before the new file goes in: a removal that fails leaves everything as it was, so the
-    // install can be tried again.
+    let trust = checked?;
+    let settings = if let (Kind::Mod, Some(on)) = (project.kind, guard(&path)?) {
+        Some(java::settings(home, &[&p.id], on.then_some(&p.id))?)
+    } else {
+        None
+    };
     if let (Some(Stale::Retired), Some(old)) = (stale, &old) {
-        let others = list.entries.iter().filter(|e| !ours(e));
-        remove_retired(home, old, others).map_err(|e| taken_back(e, &path))?;
-    }
-    if let Some(dir) = target.parent() {
-        fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        check_retired(home, old, list.entries.iter().filter(|e| !ours(e)))?;
     }
     let displaced = match (stale, &old) {
-        (Some(Stale::Outdated), Some(old)) => {
-            displace(home, old, &target).map_err(|e| taken_back(e, &path))?
-        }
+        (Some(Stale::Outdated), Some(old)) => displace(home, old, &target)?,
         _ => None,
     };
-    fs::rename(&path, &target).map_err(|e| {
-        let e = format!("{}: {e}", target.display());
-        let e = displaced.iter().fold(e, |e, d| put_back(e, d, &target));
-        taken_back(e, &path)
-    })?;
-    if let Some(old) = old
-        .as_ref()
-        .filter(|o| stale.is_none() && o.file != relative)
-        .and_then(|o| o.path(home))
-    {
-        let _ = fs::remove_file(old);
-    }
     let entry = installed::Entry {
         source: SourceId::Horizon,
         project: p.id.clone(),
@@ -1341,12 +1312,17 @@ fn install_version_guarded(
     };
     list.entries.retain(|e| !ours(e));
     list.entries.push(entry.clone());
-    // A stale entry stays listed: without the file the new one would be in its way on a retry.
-    // A displaced file comes back instead: the player keeps the old mod with its old entry.
-    list.save(home).map_err(|e| match (&displaced, stale) {
-        (Some(d), _) => put_back(e, d, &target),
-        (None, Some(_)) => taken_back(e, &target),
-        (None, None) => e,
+    list.publish(
+        home,
+        old.as_ref().map(|o| o.file.as_str()),
+        Some((&entry.file, &path)),
+        settings,
+        false,
+    )
+    .inspect_err(|_| {
+        if let Some(backup) = &displaced {
+            let _ = fs::remove_file(backup);
+        }
     })?;
     if let Some(backup) = displaced {
         eprintln!(
@@ -1357,19 +1333,6 @@ fn install_version_guarded(
         );
     }
     Ok(entry)
-}
-
-/// `error`, once the new file at `file` is taken back out: a failure to do that is said too,
-/// never swallowed.
-fn taken_back(error: String, file: &Path) -> String {
-    match fs::remove_file(file) {
-        Ok(()) => error,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => error,
-        Err(e) => format!(
-            "{error}; taking {} back out failed too: {e}",
-            file.display()
-        ),
-    }
 }
 
 /// The mod id of an installed mod (`horizon-mods/<id>`, `horizon-mods/<id>.hmod` or
@@ -1393,7 +1356,7 @@ pub fn turn_off_revoked(index: &Index, home: &Path) -> Vec<String> {
         }
     };
     let mut out = Vec::new();
-    for e in installed::Installed::load(home).entries {
+    for e in installed::Installed::for_display(home).entries {
         let hash = e.checksum.strip_prefix("SHA-256:").unwrap_or_default();
         let Some(r) = (e.source == SourceId::Horizon)
             .then(|| index.revoked(&e.project, hash))
@@ -1441,7 +1404,7 @@ pub fn sync_copy(home: &Path) -> Option<String> {
 /// [`before_play`] with `sync` for [`sync_copy`].
 fn before_play_with(home: &Path, sync: impl FnOnce(&Path) -> Option<String>) {
     let kept = sync(home);
-    let from_registry = installed::Installed::load(home)
+    let from_registry = installed::Installed::for_display(home)
         .entries
         .iter()
         .any(|e| e.source == SourceId::Horizon);

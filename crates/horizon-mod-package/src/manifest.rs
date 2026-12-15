@@ -168,6 +168,12 @@ pub struct DependencyDetails {
     pub version: semver::VersionReq,
     #[serde(default)]
     pub optional: bool,
+    /// Additional Cargo features requested from a native library dependency.
+    #[serde(default)]
+    pub features: Vec<String>,
+    /// Cargo enables default features unless explicitly disabled.
+    #[serde(default, rename = "default-features")]
+    pub default_features: Option<bool>,
     /// The installation on which this dependency declaration applies.
     #[serde(default = "both_sides")]
     pub side: Side,
@@ -189,6 +195,8 @@ impl Dependency {
             Self::Version(version) => DependencyDetails {
                 version: version.clone(),
                 optional: false,
+                features: Vec::new(),
+                default_features: None,
                 side: Side::Both,
                 reason: None,
                 url: None,

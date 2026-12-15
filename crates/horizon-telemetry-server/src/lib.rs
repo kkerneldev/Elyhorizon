@@ -1,7 +1,9 @@
 //! The ingest server for opt-in data collection (docs/telemetry.md).
 //!
 //! - `POST /v1/batch`: a zstd batch from the launcher, checked by `horizon_telemetry::batch`.
-//! - `DELETE /v1/installs/<id>`: everything an install sent goes.
+//! - `DELETE /v1/installs/<id>`: everything an install sent goes, given its delete secret
+//!   (`Authorization: Bearer <secret>`; the server stores only the secret's SHA-256, carried
+//!   by its batches as `delete_hash`).
 //! - `GET /v1/aggregate?days=30`: the anonymous totals the website reads, cached.
 //! - `GET /v1/benchmarks/summary`: players' benchmark results grouped by GPU and CPU, groups of at
 //!   least 3 installs only (`summary`), cached; the website's Benchmarks page reads it.
@@ -317,7 +319,7 @@ pub struct App {
     hub_buckets: Mutex<hub::HashedBuckets>,
     /// The hub's bug reports, per hashed address.
     hub_post_buckets: Mutex<hub::HashedBuckets>,
-    /// Reports queued today, per kind and hashed address: (day, count).
+    /// Reports queued today, per kind and hashed address (its own day, rolled).
     reports_sent: Mutex<intake::ReportsSent>,
     /// `GET /hub/votes`'s answer and when it was made.
     votes_cache: Mutex<Option<(Instant, String)>>,
@@ -693,14 +695,34 @@ async fn forget(State(app): State<Arc<App>>, Path(id): Path<String>, req: Reques
     let Some(install) = store::install_key(&id) else {
         return status(StatusCode::BAD_REQUEST, "not an install ID");
     };
-    let deleted = match blocking(&app, move |app| app.store().delete_install(&install)).await {
+    // Knowing the install ID is not enough: the install proves it is its own with the delete
+    // secret it kept locally (`Authorization: Bearer <secret>`), hashed here and compared
+    // against the hash its batches carried. A missing or wrong one deletes nothing, and a
+    // missing one is never read as the empty secret.
+    let presented = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .filter(|secret| !secret.is_empty());
+    let proof = presented.map(horizon_telemetry::consent::delete_digest);
+    let deleted = match blocking(&app, move |app| {
+        app.store()
+            .delete_install(&install, proof.as_ref().map(|p| &p[..]))
+    })
+    .await
+    {
         Ok(deleted) => deleted,
         Err(response) => return *response,
     };
     match deleted {
+        Ok(store::Deleted::Refused) => status(
+            StatusCode::FORBIDDEN,
+            "a valid delete secret (Authorization: Bearer ...) is required",
+        ),
         // Nothing of that install: the cached totals still hold, so a made-up ID costs no rebuild.
-        Ok(0) => StatusCode::NO_CONTENT.into_response(),
-        Ok(_) => {
+        Ok(store::Deleted::Gone(0)) => StatusCode::NO_CONTENT.into_response(),
+        Ok(store::Deleted::Gone(_)) => {
             app.forget_cached();
             StatusCode::NO_CONTENT.into_response()
         }

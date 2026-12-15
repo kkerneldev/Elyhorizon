@@ -85,7 +85,7 @@ const SHARED: [&str; 9] = [
 ];
 /// What is never copied from an instance's own game folder: logs and the CurseForge app's own
 /// files.
-const SKIPPED: [&str; 6] = [
+const SKIPPED: [&str; 7] = [
     "logs",
     "crash-reports",
     "minecraftinstance.json",
@@ -94,6 +94,7 @@ const SKIPPED: [&str; 6] = [
     "server-terrain",
     // The browser's list of what it installed (and may delete): only this launcher writes it.
     "mod-browser.json",
+    "mod-browser",
 ];
 const CURSEFORGE: &str = "the CurseForge app";
 const MODRINTH_APP: &str = "the Modrinth App";
@@ -588,6 +589,25 @@ pub fn curseforge_folders(os: Os, folders: &Folders) -> Vec<PathBuf> {
 /// logs, and only what an instance holds from a folder shared with the launcher. Nothing in
 /// the other launcher's folder changes.
 pub fn copy_game(found: &Found, to: &Path) -> std::io::Result<()> {
+    // An interrupted browser install may have moved a pack out of its
+    // folder into its journal: copying now would silently omit it, and the
+    // copy could never recover it (the journal is excluded). A journal
+    // whose manifest is already published has committed, so its files are
+    // in place and safe to copy.
+    if found
+        .game
+        .join("mod-browser/pending/mod-browser.json")
+        .try_exists()
+        .unwrap_or(false)
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            crate::i18n::trf(
+                "{path} has an unfinished mod install: open that instance in Horizon once so it recovers, then import it again.",
+                &[("path", &found.game.display().to_string())],
+            ),
+        ));
+    }
     fs::create_dir_all(to)?;
     let Ok(entries) = fs::read_dir(&found.game) else {
         return Ok(());

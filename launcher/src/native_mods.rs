@@ -7,7 +7,7 @@ use crate::instances::{self, Instance};
 use crate::rust_toolchain::{self, Toolchain};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -392,9 +392,9 @@ fn lease(progress: &dyn Fn(Step)) -> Result<Result<crate::native_cache::Cache, S
     }
 }
 
-/// The old-build cleanup after an attempt, inside its lease; what it freed and kept is logged.
+/// Stamps shared build caches after an attempt, inside its lease, without evicting.
 fn clean_up(cache: &crate::native_cache::Cache) {
-    crate::storage::eviction::after_build_logged(cache, append_log, log_warning)
+    crate::storage::eviction::after_build_logged(cache, log_warning)
 }
 
 /// [`logged`] with the `cache` [`lease`] gave, handing the result to `deliver` as soon as it is
@@ -531,8 +531,8 @@ fn installed_incoming() -> PathBuf {
 
 /// Warns in the build log of each native mod in `home` in the format from before the SDK, which
 /// [`stage_installed`] left out of the build.
-fn warn_legacy(home: &Path) {
-    for path in installed_files(home) {
+fn warn_legacy(home: &Path) -> Result<(), String> {
+    for path in installed_files(home)? {
         if crate::native_status::legacy_format(&path) {
             log_warning(&crate::i18n::trf(
                 "{file} is a native mod in the old format and is left out of this build: it needs a version made for the new SDK.",
@@ -540,15 +540,27 @@ fn warn_legacy(home: &Path) {
             ));
         }
     }
+    Ok(())
 }
 
-fn installed_files(home: &Path) -> Vec<PathBuf> {
-    let mut paths: Vec<PathBuf> = fs::read_dir(home.join(INSTALLED))
-        .map(|dir| dir.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
+/// The `.hmod` files installed in `home`. A missing installed-mods folder is the normal
+/// no-mods case and reads as an empty list; any other failure to read it or an entry in it
+/// is an error naming the folder, so a build never stages zero mods for a damaged folder.
+fn installed_files(home: &Path) -> Result<Vec<PathBuf>, String> {
+    let folder = home.join(INSTALLED);
+    let entries = match fs::read_dir(&folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{}: {e}", folder.display())),
+    };
+    let mut paths = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+        paths.push(entry.path());
+    }
     paths.retain(|p| p.extension().is_some_and(|e| e == "hmod"));
     paths.sort();
-    paths
+    Ok(paths)
 }
 
 /// [`installed_mods`] into `out`, which it empties first. A `.hmod` in the format from before the
@@ -557,7 +569,7 @@ fn installed_files(home: &Path) -> Vec<PathBuf> {
 pub(crate) fn stage_installed(home: &Path, out: PathBuf) -> Result<Option<PathBuf>, String> {
     let _ = fs::remove_dir_all(&out);
     let mut count = 0;
-    for path in installed_files(home) {
+    for path in installed_files(home)? {
         let bundle = match horizon_platform::mod_package::index::native::Bundle::read(&path) {
             Ok(bundle) => bundle,
             Err(_) if crate::native_status::legacy_format(&path) => continue,
@@ -1039,7 +1051,8 @@ pub fn version_for(
         hash.update([0]);
     }
     // bundles() reads folders in path order, which with their manifests decides trait dispatch
-    // order: hashed in that order, a different order is another build.
+    // order: hashed in that order, a different order is another build. The Cargo and mod manifests
+    // contain the feature definitions and requests, so changing either also changes the build.
     for b in bundles {
         hash.update(b.manifest.id.as_bytes());
         hash.update([0]);
@@ -1375,10 +1388,8 @@ fn run_checked(
         let mut tail = std::collections::VecDeque::new();
         let mut errors = Vec::new();
         let mut blocked = false;
-        for text in BufReader::new(child.stderr.take().expect("piped"))
-            .lines()
-            .map_while(Result::ok)
-        {
+        let stderr = BufReader::new(child.stderr.take().expect("piped"));
+        let read_result = diagnostics::for_each_lossy_line(stderr, |text| {
             if let Some(kept) = log_text(&text) {
                 let _ = writeln!(log, "{kept}");
             }
@@ -1391,7 +1402,7 @@ fn run_checked(
                 tail.pop_front();
             }
             tail.push_back(text);
-        }
+        });
         let status = child.wait();
         // Before the watcher's join, which can wait out its 100 ms poll.
         let took = started.elapsed();
@@ -1403,6 +1414,7 @@ fn run_checked(
         }
         let status = status.map_err(|e| ran(e.to_string()))?;
         if status.success() {
+            read_result.map_err(|e| ran(e.to_string()))?;
             // Every command of a native build says how long it took, so the log accounts for
             // the whole build and not only the steps that time themselves. The command's stdout
             // went into this log and may not have ended its last line.
@@ -1878,6 +1890,10 @@ struct Built {
 pub enum Failed {
     /// No native-code permission has been recorded for this install.
     NoConsent,
+    /// These native mods (by id) were never consented to as they now stand: a new mod, or
+    /// one whose files changed since the consent. The window asks about them by name; the
+    /// command line's `--trust-native-code` consents to them for the build.
+    Unconsented(Vec<String>),
     /// These mods stopped it (`error` says how), while `compiling` or before: it can run again
     /// without them.
     Mods {
@@ -1910,6 +1926,7 @@ impl std::fmt::Display for Failed {
             Self::NotPrepared(tag) => f.write_str(&backend::prepare_hint(tag)),
             Self::Nothing => f.write_str(tr("There are no mods to build: the folder has none, or every mod was left out.")),
             Self::NoConsent => f.write_str(tr("Native mods run inside your game with your rights; mixins compile code into the game. Allow native mods in Settings, Storage, or pass --trust-native-code.")),
+            Self::Unconsented(mods) => write!(f, "{}", trf("You haven't allowed these native mods yet: {mods}. Native mods run inside your game with your rights. Allow them by building from the launcher window, or pass --trust-native-code.", &[("mods", &mods.join(", "))])),
         }
     }
 }
@@ -1958,10 +1975,68 @@ pub fn require_consent() -> Result<(), Failed> {
     }
 }
 
+thread_local! {
+    /// This process's command line passed `--trust-native-code`: an explicit, per-invocation
+    /// consent to the native mods this build is given, recorded for them as it goes. The
+    /// window never sets it, so a window build always asks per mod first.
+    static CLI_TRUSTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Record that this process's command line explicitly trusted native code
+/// (`--trust-native-code`): the next builds on this thread consent to the native mods they
+/// are given, by id and file digest, instead of refusing the unconsented ones.
+pub fn trust_native_code() {
+    CLI_TRUSTED.with(|trusted| trusted.set(true));
+}
+
+/// The per-mod consent check a build of already-installed native mods (or a server export)
+/// runs on its native bundles (`id`, file digest): a mod never consented to as it now
+/// stands stops it by name, unless this process's command line trusted native code, which
+/// records consent to exactly these mods instead. The one-time migration from the global
+/// permission runs first, so mods turned on before it stay grandfathered.
+fn check_mod_consents(mods: &[(String, Option<String>)]) -> Result<(), Failed> {
+    if mods.is_empty() {
+        return Ok(());
+    }
+    let mut settings = backend::Settings::load();
+    // The migration must be durable before this build relies on it: a failed save would
+    // leave the disk saying it never ran, and the next run would grandfather mods turned
+    // on since. Refuse the build instead.
+    if crate::native_status::migrate_native_consents(&mut settings) {
+        settings.save().map_err(Failed::Other)?;
+    }
+    let consented: Vec<(String, String)> = mods
+        .iter()
+        .filter_map(|(id, digest)| digest.clone().map(|digest| (id.clone(), digest)))
+        .collect();
+    let mut unconsented: Vec<String> = settings.unconsented_native_mods(&consented);
+    // A mod whose files can't be read has no digest to bind a consent to, trusted or not.
+    let unreadable: Vec<String> = mods
+        .iter()
+        .filter(|(_, digest)| digest.is_none())
+        .map(|(id, _)| id.clone())
+        .collect();
+    if unconsented.is_empty() && unreadable.is_empty() {
+        return Ok(());
+    }
+    if unreadable.is_empty() && CLI_TRUSTED.with(std::cell::Cell::get) {
+        return settings
+            .record_native_mod_consents(&consented)
+            .map_err(Failed::Other);
+    }
+    unconsented.extend(unreadable);
+    Err(Failed::Unconsented(unconsented))
+}
+
 /// Isolation and jar-download choices for an explicit build.
 #[derive(Default)]
 struct BuildOptions<'a> {
     allow_jar_downloads: bool,
+    /// Bind consent to each native mod built: refuse (by name) a mod never consented to as
+    /// it now stands. Only builds of mods already installed in an instance, and server
+    /// exports, set it; an explicit folder build is the command line's own choice of folder,
+    /// under the global permission its caller already required.
+    check_consent: bool,
     skip: &'a [LeftOut],
     registry_consent: Option<&'a dyn Fn(&RegistryInventory) -> bool>,
     /// The game folder whose worlds a mod switched off for this build must not be lost from:
@@ -2001,14 +2076,27 @@ fn judge_all(
     base: &sdk_cache::Base,
 ) -> Result<Vec<(String, fit::Verdict)>, sdk_cache::Refusal> {
     let mut surface: Option<std::rc::Rc<mod_surface::Surface>> = None;
+    let mut game_fingerprints: Option<std::rc::Rc<std::collections::BTreeMap<String, String>>> =
+        None;
     let mut verdicts = Vec::new();
     for project in projects {
-        let verdict = fit::judge(project, sdk.commit(), &mut || {
-            if surface.is_none() {
-                surface = Some(std::rc::Rc::new(sdk_cache::surface(sdk, base)?));
-            }
-            Ok(surface.clone().expect("read above"))
-        })?;
+        let verdict = fit::judge_with_game_loader(
+            project,
+            sdk.commit(),
+            &mut || {
+                if surface.is_none() {
+                    surface = Some(std::rc::Rc::new(sdk_cache::surface(sdk, base)?));
+                }
+                Ok(surface.clone().expect("read above"))
+            },
+            &mut || {
+                if game_fingerprints.is_none() {
+                    game_fingerprints =
+                        Some(std::rc::Rc::new(sdk_cache::game_fingerprints(sdk, base)?));
+                }
+                Ok(game_fingerprints.clone().expect("read above"))
+            },
+        )?;
         verdicts.push((project.bundle.manifest.id.clone(), verdict));
     }
     Ok(verdicts)
@@ -2172,19 +2260,34 @@ fn pipeline(
         }
         copy_bundle(b, &incoming.join(&b.manifest.id))?;
     }
-    let digests: std::collections::HashMap<String, Option<String>> = found
+    // The bundles as copied: the build and its key use these, whatever happens to the
+    // folder meanwhile, so consent and the build-record digests are read from the copy too.
+    let copied: Vec<Bundle> = found
+        .iter()
+        .map(|b| Bundle {
+            dir: incoming.join(&b.manifest.id),
+            ..b.clone()
+        })
+        .collect();
+    // Consent binds to each native mod as it now stands, checked on the copy the build uses
+    // before anything is compiled from it (a mod changed since the window asked is asked
+    // about again, by name; a mod changed between the scan and the copy consents to the
+    // bytes copied, never to bytes the check never saw).
+    if options.check_consent {
+        let mods: Vec<(String, Option<String>)> = copied
+            .iter()
+            .filter(|bundle| bundle.manifest.native.is_some())
+            .map(|bundle| (bundle.manifest.id.clone(), source_digest(bundle)))
+            .collect();
+        check_mod_consents(&mods)?;
+    }
+    let digests: std::collections::HashMap<String, Option<String>> = copied
         .iter()
         .map(|b| (b.manifest.id.clone(), source_digest(b)))
         .collect();
     // The cache identifies every requested input, including a mod left out after a failure:
     // replacing its files must retry it rather than reuse a build that excluded the old copy.
-    let requested: Vec<Bundle> = found
-        .into_iter()
-        .map(|b| Bundle {
-            dir: incoming.join(&b.manifest.id),
-            ..b
-        })
-        .collect();
+    let requested = copied;
     let mods: Vec<Bundle> = requested
         .iter()
         .filter(|b| b.manifest.native.is_some())
@@ -2432,7 +2535,7 @@ fn pipeline(
         &requested,
     )?;
     let exists = target.directory(&version).join(".installed").is_file();
-    if let Some(reason) = prebuilt::refusal(&projects) {
+    if let Some(reason) = prebuilt::refusal(&projects, &declared) {
         return Err(reason.to_string().into());
     }
     // The steps around the mods' compile, timed like each command (`run_checked`), so the log
@@ -2674,6 +2777,7 @@ fn isolated(
             Err(Failed::Nothing) if skip.is_empty() => return Err(Failed::Nothing),
             Err(Failed::Nothing) => return Err(said(&skip, last)),
             Err(Failed::NoConsent) => return Err(Failed::NoConsent),
+            Err(Failed::Unconsented(mods)) => return Err(Failed::Unconsented(mods)),
             Err(Failed::Worlds(stake)) => return Err(Failed::Worlds(stake)),
             Err(Failed::NotPrepared(tag)) => return Err(Failed::NotPrepared(tag)),
             Err(Failed::Other(error)) if error == CANCELLED => return Err(Failed::Other(error)),
@@ -2827,7 +2931,7 @@ pub fn build_then<R>(
     let attempt = |cache: Result<&crate::native_cache::Cache, &str>| {
         // After `logged` empties the log: the player reads it to learn why a mod is missing.
         if installed {
-            warn_legacy(&instance.home);
+            warn_legacy(&instance.home)?;
         }
         let lease = cache.map_err(|error| Failed::Other(error.into()))?;
         let folder = stage()?;
@@ -2845,6 +2949,7 @@ pub fn build_then<R>(
                     profile,
                     Target::Client,
                     BuildOptions {
+                        check_consent: installed,
                         skip,
                         registry_consent: Some(&registry_consent),
                         worlds: Some(&instance.home),
@@ -2875,7 +2980,7 @@ pub fn build_then<R>(
                 meta.version = Some(built.version.clone());
             }
         })?;
-        // logged_then() runs central eviction under the retained build lease.
+        // logged_then() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -2958,6 +3063,7 @@ pub fn build_server(
             Target::Server,
             BuildOptions {
                 allow_jar_downloads,
+                check_consent: true,
                 registry_consent: Some(&registry_consent),
                 ..BuildOptions::default()
             },
@@ -2965,7 +3071,7 @@ pub fn build_server(
         )
         .map_err(String::from)?;
         export(&Target::Server.directory(&built.version), &output)?;
-        // logged() runs central eviction under the retained build lease.
+        // logged() stamps shared build caches under the retained build lease.
         if built.plan != Plan::UpToDate {
             progress(Step::Done {
                 secs: built.secs,
@@ -3502,6 +3608,38 @@ mod tests {
     /// A reinstall that can neither move its new folder in nor put the old one back keeps the old
     /// version whole in its staging folder, and the error names it.
     #[test]
+    fn a_reinstall_that_fails_to_publish_restores_the_old_version() {
+        if !in_own_home(
+            "native_mods::tests::a_reinstall_that_fails_to_publish_restores_the_old_version",
+        ) {
+            return;
+        }
+        let tag = "v2026.12.10";
+        install_release(tag, "first").unwrap();
+        on_step(|step| {
+            if step == "publish" {
+                return Err("publish failed".into());
+            }
+            Ok(())
+        });
+        let error = install_release(tag, "second").unwrap_err();
+        on_step(|_| Ok(()));
+        assert!(error.contains("publish failed"), "{error}");
+        assert!(
+            backend::is_installed(tag),
+            "the old version is installed again"
+        );
+        let target = backend::version_dir(tag);
+        for name in FILES {
+            assert_eq!(
+                fs::read_to_string(target.join(name)).unwrap(),
+                "first",
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
     fn a_reinstall_that_cant_put_the_old_version_back_keeps_it() {
         if !in_own_home(
             "native_mods::tests::a_reinstall_that_cant_put_the_old_version_back_keeps_it",
@@ -3804,7 +3942,8 @@ mod tests {
             Some(new)
         );
         backend::need_prepared(native).unwrap();
-        assert!(backend::remove_version(old).unwrap_err().contains(native));
+        let refusal = backend::remove_version(old).unwrap_err();
+        assert!(refusal.contains(native), "{refusal}");
         // (c) Switching the selected version leaves the build and its base as they are.
         let mut settings = backend::Settings::load();
         settings.selected = Some(new.into());
@@ -3952,6 +4091,7 @@ mod tests {
         .unwrap();
         let verdict = fit::Verdict::NoList {
             made_for: pin,
+            why: None,
             age: fit::Age::Newer,
         };
         let stopped = guard_worlds(
@@ -4543,7 +4683,7 @@ mod tests {
             .collect();
         assert_eq!(enabled, ["veinminer"], "the old file asks for no build");
         clear_log().unwrap();
-        warn_legacy(&home);
+        warn_legacy(&home).unwrap();
         let log = fs::read_to_string(log_path()).unwrap();
         assert!(
             log.starts_with("warning: ") && log.contains("fps_counter.hmod"),
@@ -4572,6 +4712,46 @@ mod tests {
         let error = installed_mods(&home).unwrap_err();
         assert!(error.contains("No native mod is turned on"), "{error}");
         assert_eq!(fs::read(&legacy).unwrap(), bytes, "left as it was");
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn a_missing_installed_mods_folder_reads_as_no_mods() {
+        let _guard = scratch_state();
+        let home = dir("no-installed-folder-home");
+        // No `INSTALLED` folder at all: the normal case of a game with no native mods.
+        assert_eq!(installed_files(&home).unwrap(), Vec::<PathBuf>::new());
+        let error = installed_mods(&home).unwrap_err();
+        assert!(
+            error.contains("No native mod is turned on"),
+            "a missing folder is no mods, not a read error: {error}"
+        );
+        let _ = fs::remove_dir_all(home);
+    }
+
+    #[test]
+    fn an_unreadable_installed_mods_folder_stops_the_build_switch() {
+        let _guard = scratch_state();
+        let home = dir("installed-folder-is-a-file-home");
+        // A plain file where the installed-mods folder should be: the folder can't be read.
+        let folder = home.join(INSTALLED);
+        fs::write(&folder, b"not a folder").unwrap();
+        let error = installed_files(&home).unwrap_err();
+        assert!(
+            error.contains(&folder.display().to_string()),
+            "the error names the folder: {error}"
+        );
+        // Staging stops with that error, not with the no-mods message a damaged folder
+        // used to produce by reading as an empty list.
+        let error = installed_mods(&home).unwrap_err();
+        assert!(
+            error.contains(&folder.display().to_string()),
+            "the build stops on the read error: {error}"
+        );
+        assert!(
+            !error.contains("No native mod is turned on"),
+            "not mistaken for no mods: {error}"
+        );
         let _ = fs::remove_dir_all(home);
     }
 
@@ -4772,6 +4952,39 @@ mod tests {
             assert!(!seen.contains(&now), "{file} is in the key");
             seen.push(now);
         }
+    }
+
+    #[test]
+    fn native_library_features_change_the_installed_version() {
+        let scratch = tempfile::tempdir().unwrap();
+        let physics = scratch.path().join("physics");
+        let consumer = scratch.path().join("consumer");
+        write_bundle(&physics, "physics", "");
+        write_bundle(&consumer, "consumer", "");
+        let library_cargo = physics.join("Cargo.toml");
+        let cargo = fs::read_to_string(&library_cargo).unwrap();
+        fs::write(&library_cargo, format!("{cargo}\n[features]\nsimd=[]\n")).unwrap();
+        let manifest = consumer.join(NATIVE_MANIFEST);
+        let base = fs::read_to_string(&manifest).unwrap();
+        let version = |spec| {
+            fs::write(
+                &manifest,
+                format!("{base}\n[dependencies]\nphysics={spec}\n"),
+            )
+            .unwrap();
+            version_for(
+                A,
+                B,
+                Profile::Optimized,
+                Target::Client,
+                None,
+                &bundles(scratch.path()).unwrap(),
+            )
+            .unwrap()
+        };
+        let defaults = version("'*'");
+        assert_ne!(defaults, version("{version='*', features=['simd']}"));
+        assert_ne!(defaults, version("{version='*', default-features=false}"));
     }
 
     #[test]
@@ -5313,6 +5526,43 @@ mod tests {
         assert!(backend::Settings::load().native_mods_allowed_at.is_some());
         require_consent().unwrap();
         original.save().unwrap();
+    }
+
+    /// Per-mod consent: the global permission alone does not consent to a native mod as it
+    /// now stands. A new mod is refused by name; consent recorded for its exact files lets
+    /// it through silently; changed files are refused by name again.
+    #[test]
+    fn per_mod_consent_names_a_new_or_changed_native_mod() {
+        let _guard = scratch_state();
+        let original = backend::Settings::load();
+        let mut cleared = backend::Settings::load();
+        cleared.native_mod_consents.remove("hello");
+        cleared.native_consents_migrated = true;
+        cleared.allow_native_mods().unwrap();
+        let folder = dir("consent-per-mod");
+        write_bundle(&folder, "hello", "fn hook() {}");
+        let bundle = scan_bundles(&folder).unwrap().pop().unwrap();
+        let digest = source_digest(&bundle).expect("the bundle's files read");
+        let mods = vec![(bundle.manifest.id.clone(), Some(digest.clone()))];
+        // Only the legacy global grant stands: `hello` is refused, by name.
+        let refused = |mods: &[(String, Option<String>)]| {
+            let error = check_mod_consents(mods).unwrap_err();
+            assert!(
+                matches!(&error, Failed::Unconsented(ids) if ids == &["hello".to_string()]),
+                "{error:?}"
+            );
+            assert!(error.to_string().contains("hello"), "{error}");
+        };
+        refused(&mods);
+        // Consent to these exact files: the check passes silently.
+        backend::Settings::load()
+            .record_native_mod_consents(&[("hello".into(), digest)])
+            .unwrap();
+        check_mod_consents(&mods).unwrap();
+        // The same mod with changed files is a mod never consented to, again.
+        refused(&[("hello".to_string(), Some("0".repeat(64)))]);
+        original.save().unwrap();
+        let _ = fs::remove_dir_all(&folder);
     }
 
     /// The build log ([`clear_log`], [`append_log`]): fresh for every attempt, and an early

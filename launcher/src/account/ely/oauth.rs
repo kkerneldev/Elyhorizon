@@ -725,11 +725,9 @@ mod tests {
         assert_eq!(loaded.client_id, "registered-app");
         assert_eq!(loaded.redirect.as_str(), "http://127.0.0.1:38467/oauth/ely");
         assert!(Accounts::default().accounts.is_empty());
-        assert!(
-            !serde_json::to_string(&Accounts::default())
-                .unwrap()
-                .contains("stored-secret")
-        );
+        assert!(!serde_json::to_string(&Accounts::default())
+            .unwrap()
+            .contains("stored-secret"));
         let overridden = Config::load_with(
             &store,
             &|key| match key {
@@ -740,19 +738,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(overridden.client_id, "override-app");
-        assert!(
-            configure_with(
-                &store,
-                r#"{"client_id":"app","client_secret":"must-not-be-saved"}"#
-            )
-            .is_err()
-        );
+        assert!(configure_with(
+            &store,
+            r#"{"client_id":"app","client_secret":"must-not-be-saved"}"#
+        )
+        .is_err());
         assert!(configure_with(&MemoryStore::default(), input).is_err());
-        assert!(
-            !configure_with(&store, "invalid JSON with private-data")
-                .unwrap_err()
-                .contains("private-data")
-        );
+        assert!(!configure_with(&store, "invalid JSON with private-data")
+            .unwrap_err()
+            .contains("private-data"));
     }
 
     fn api(responses: Vec<(u16, Value)>) -> (Config, std::thread::JoinHandle<Requests>) {
@@ -953,14 +947,12 @@ mod tests {
                 .unwrap_err()
                 .contains("reflected-secret")
         );
-        assert!(
-            tokens(
-                200,
-                &json!({"access_token":"missing-refresh","expires_in":86400}),
-                None
-            )
-            .is_err()
-        );
+        assert!(tokens(
+            200,
+            &json!({"access_token":"missing-refresh","expires_in":86400}),
+            None
+        )
+        .is_err());
     }
 
     #[test]
@@ -1008,14 +1000,12 @@ mod tests {
             assert!(session.minecraft_expires_at >= before);
             assert!(session.minecraft_expires_at <= now());
         }
-        assert!(
-            tokens(
-                200,
-                &json!({"access_token":"access", "refresh_token":"refresh", "expires_in":-10}),
-                None
-            )
-            .is_err()
-        );
+        assert!(tokens(
+            200,
+            &json!({"access_token":"access", "refresh_token":"refresh", "expires_in":-10}),
+            None
+        )
+        .is_err());
     }
     #[test]
     fn documented_profiles_allow_short_names_and_errors_do_not_echo_private_bodies() {

@@ -295,8 +295,18 @@ fn refusal(address: &str) -> Option<&'static str> {
 }
 
 /// Whether `url` is reached without the proxy: a local address, or a host `NO_PROXY` names. The
-/// launcher asks this of its own requests, so both reach the same hosts directly.
+/// launcher asks this of its own requests, so both reach the same hosts directly. The host is
+/// read with the URL parser the HTTP clients use, not a raw-string split: the two disagree on a
+/// backslash in the authority and on non-canonical loopback spellings (`http://2130706433/`,
+/// `http://0x7f000001/`, `http://localhost./`, an expanded IPv6 loopback all parse to a loopback
+/// host), and classifying by the string while fetching by the parse would send a plain-http
+/// loopback address to the proxy — or read a remote one as local.
 pub fn direct(url: &str) -> bool {
+    if let Ok(parsed) = url::Url::parse(url) {
+        return parsed
+            .host_str()
+            .is_some_and(|host| local(host) || excluded(host, &no_proxy()));
+    }
     host_of(url).is_some_and(|host| local(host) || excluded(host, &no_proxy()))
 }
 
@@ -348,6 +358,9 @@ fn local(host: &str) -> bool {
         || host.ends_with(".localhost")
         || host == "::1"
         || host == "0.0.0.0"
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
         || is_loopback_v4(&host)
 }
 
@@ -387,9 +400,12 @@ fn excluded(host: &str, no_proxy: &str) -> bool {
         })
 }
 
-/// A host without the brackets an IPv6 literal wears, lower case.
+/// A host without the brackets an IPv6 literal wears, a trailing dot, lower case.
 fn bare(host: &str) -> String {
-    host.trim().trim_matches(['[', ']']).to_ascii_lowercase()
+    host.trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase()
 }
 
 /// Said once, however many downloads follow: a wrong address is one thing to report, not one
@@ -450,6 +466,16 @@ mod tests {
         assert!(direct("http://127.0.0.1:8130/api/v1/status"));
         assert!(direct("http://localhost/api/v1/status"));
         assert!(direct("https://[::1]:25565/"));
+        // Non-canonical spellings of the same loopback hosts parse to them, so they are
+        // reached directly too — never sent to a proxy in plain http.
+        assert!(direct("http://localhost./api/v1/status"));
+        assert!(direct("http://2130706433/api/v1/status"));
+        assert!(direct("http://0x7f000001/api/v1/status"));
+        assert!(direct("http://[0:0:0:0:0:0:0:1]:25565/"));
+        // A backslash ends the authority for the clients' parser: this connects to the
+        // first host, not the loopback name after the `\@`.
+        assert!(!direct("http://remote.example\\@127.0.0.1/x.jar"));
+        assert!(!direct("http://remote.example\\@localhost/x.jar"));
     }
 
     #[test]
@@ -483,8 +509,10 @@ mod tests {
         for host in [
             "localhost",
             "LOCALHOST",
+            "localhost.",
             "[::1]",
             "::1",
+            "[0:0:0:0:0:0:0:1]",
             "127.0.0.1",
             "127.1.2.3",
         ] {

@@ -88,9 +88,23 @@ fn profile_pixels(png: &[u8]) -> Option<Vec<[u8; 4]>> {
         .flatten()
 }
 
+/// `url` as an https Minecraft texture address, when it is one: the session server answers with
+/// plain http (`http://textures.minecraft.net/texture/<hash>`), and fetched as-is a network
+/// attacker could substitute the skin (and poison its cache entry). Anything else is None.
+fn https_texture(url: &str) -> Option<String> {
+    let hash = url
+        .strip_prefix("https://textures.minecraft.net/texture/")
+        .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"))?;
+    (!hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| format!("https://textures.minecraft.net/texture/{hash}"))
+}
+
 /// The whole skin PNG `profile_face` kept for `url` in `cache`, if it fetched it.
 pub fn cached_skin(url: &str, cache: &Path) -> Option<Vec<u8>> {
     use sha1::{Digest, Sha1};
+    // Addressed by the https spelling, so a skin kept from an http address (fetched over https,
+    // or poisoned in the clear) is found under the one it was fetched with and no other.
+    let url = https_texture(url).unwrap_or_else(|| url.to_owned());
     std::fs::read(cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())))).ok()
 }
 
@@ -107,7 +121,9 @@ pub fn profile_face(
         use std::io::Read;
         failed.set(true);
         let response = crate::proxy::agent(
-            ureq::AgentBuilder::new().timeout(std::time::Duration::from_secs(10)),
+            ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(10))
+                .https_only(true),
             url,
         )
         .build()
@@ -192,14 +208,12 @@ fn profile_face_with(
         .map(|(url, _)| url.clone())
         .or_else(|| session_skin(&account.uuid, cache, fetch));
     if let Some(url) = &url {
-        // Public Minecraft texture URLs only; never send credentials to a skin host.
-        let texture = url
-            .strip_prefix("https://textures.minecraft.net/texture/")
-            .or_else(|| url.strip_prefix("http://textures.minecraft.net/texture/"));
-        if (account.is_ely() && crate::account::ely::texture_url(url))
-            || texture
-                .is_some_and(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
+        // Public Minecraft texture URLs only, fetched over https whatever scheme the session
+        // server answered with; never send credentials to a skin host.
+        let texture = https_texture(url).or_else(|| {
+            (account.is_ely() && crate::account::ely::texture_url(url)).then(|| url.clone())
+        });
+        if let Some(url) = texture {
             let file = cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())));
             if let Some(face) = std::fs::read(&file)
                 .ok()
@@ -207,7 +221,7 @@ fn profile_face_with(
             {
                 return Some(face);
             }
-            if let Some(png) = fetch(url) {
+            if let Some(png) = fetch(&url) {
                 if let Some(face) = profile_pixels(&png) {
                     if std::fs::create_dir_all(cache).is_ok() {
                         let _ = std::fs::write(file, png);
@@ -364,7 +378,7 @@ mod tests {
             asked.borrow_mut().push(url.to_owned());
             if url.contains("sessionserver.mojang.com") {
                 Some(session.clone().into_bytes())
-            } else if url == "http://textures.minecraft.net/texture/ab12" {
+            } else if url == "https://textures.minecraft.net/texture/ab12" {
                 Some(png.clone())
             } else {
                 None
@@ -384,6 +398,11 @@ mod tests {
             asked.borrow()[0],
             format!("https://sessionserver.mojang.com/session/minecraft/profile/{uuid}")
         );
+        // The session server answered with http; the skin itself is fetched over https.
+        assert_eq!(
+            asked.borrow()[1],
+            "https://textures.minecraft.net/texture/ab12"
+        );
         // Asked once: the URL and the skin are kept.
         asked.borrow_mut().clear();
         assert_eq!(profile_face_with(&account, &dir, &none, &fetch), Some(head));
@@ -391,6 +410,54 @@ mod tests {
         // Offline, with nothing kept: no face, so the launcher draws its user icon.
         let fresh = dir.join("fresh");
         assert!(profile_face_with(&account, &fresh, &none, &|_| None).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// An account whose saved skin address is plain http (the spelling the session server
+    /// answers with): the skin is fetched over https and cached under the https address, so
+    /// either spelling finds it afterwards and no http fetch is ever made.
+    #[test]
+    fn an_http_texture_url_is_fetched_over_https() {
+        let dir = std::env::temp_dir().join(format!(
+            "hz-profile-https-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let mut skin = image::RgbaImage::new(64, 64);
+        skin.put_pixel(8, 8, image::Rgba([45, 67, 89, 255]));
+        let mut png = Vec::new();
+        skin.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let account = crate::account::Account {
+            name: "TestPlayer".into(),
+            uuid: "00000000000000000000000000000000".into(),
+            skin: Some((
+                "http://textures.minecraft.net/texture/abc123".into(),
+                "classic".into(),
+            )),
+            cape: None,
+        };
+        let fetch = |url: &str| {
+            assert_eq!(url, "https://textures.minecraft.net/texture/abc123");
+            Some(png.clone())
+        };
+        let head = profile_face_with(&account, &dir, &dir.join("resources"), &fetch).unwrap();
+        assert_eq!(head[0], [45, 67, 89, 255]);
+        for saved in [
+            "http://textures.minecraft.net/texture/abc123",
+            "https://textures.minecraft.net/texture/abc123",
+        ] {
+            assert_eq!(cached_skin(saved, &dir).as_deref(), Some(png.as_slice()));
+        }
+        // A hash that is not hex, or another host in http clothing, is never fetched.
+        assert_eq!(
+            https_texture("http://textures.minecraft.net/texture/abc/../evil"),
+            None
+        );
+        assert_eq!(https_texture("http://example.com/texture/abc123"), None);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

@@ -49,6 +49,23 @@ fn request_with(
     url: &str,
     range: Option<(u64, &str)>,
 ) -> Result<ureq::Response, Failure> {
+    request_hop(agent, url, range, 5)
+}
+
+fn request_hop(
+    agent: &ureq::Agent,
+    url: &str,
+    range: Option<(u64, &str)>,
+    remaining: usize,
+) -> Result<ureq::Response, Failure> {
+    if !crate::proxy::secure_url(url) {
+        return Err(Failure {
+            status: None,
+            message: trf("{url} must use HTTPS", &[("url", &endpoint(url))]),
+            retry: false,
+            after: None,
+        });
+    }
     let mut request = agent.get(url).set("Accept-Encoding", "identity");
     if url.starts_with("https://api.github.com/") {
         if let Ok(token) = std::env::var("HORIZON_GITHUB_TOKEN") {
@@ -62,7 +79,31 @@ fn request_with(
             .set("Range", &format!("bytes={start}-"))
             .set("If-Range", validator);
     }
-    classify(url, request.call())
+    let response = classify(url, request.call())?;
+    if (300..400).contains(&response.status()) {
+        if remaining > 0 {
+            if let Some(next) = response
+                .header("Location")
+                .and_then(|location| url::Url::parse(url).ok()?.join(location).ok())
+            {
+                let next = next.as_str();
+                return request_hop(&crate::backend::agent(next), next, range, remaining - 1);
+            }
+        }
+        return Err(Failure {
+            status: Some(response.status()),
+            message: trf(
+                "Download server {endpoint} returned HTTP {status}.",
+                &[
+                    ("endpoint", &endpoint(url)),
+                    ("status", &response.status().to_string()),
+                ],
+            ),
+            retry: false,
+            after: None,
+        });
+    }
+    Ok(response)
 }
 
 fn classify(

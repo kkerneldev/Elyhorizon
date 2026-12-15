@@ -9,7 +9,6 @@ pub(super) fn settings_json(s: &backend::Settings) -> serde_json::Value {
         "install_new_versions": s.install_new_versions.unwrap_or(true),
         "prune_old_versions": s.auto_prune(),
         "keep_versions": s.keep_newest(),
-        "opening_animation": !s.skip_opening,
         "game_args": s.game_args,
         "proxy": s.proxy,
         "desktop_entry": s.desktop_entry.unwrap_or(true),

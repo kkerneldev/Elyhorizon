@@ -5,7 +5,7 @@
 //! Microsoft card, with Play as, Refresh and Sign out), the sign-in's code, progress and problems.
 
 use super::*;
-use crate::glass_ui::{self as ui, Tone, white};
+use crate::glass_ui::{self as ui, white, Tone};
 use horizon_theme::glass::{ink, radius};
 
 impl Launcher {

@@ -122,6 +122,8 @@ jobs:
           $folder = 'dist/Elyhorizon'
           New-Item -ItemType Directory -Path $folder -Force | Out-Null
           Copy-Item launcher/target/release/horizon-launcher.exe $folder
+          # The native Horizon wizard is selected by the executable's setup name.
+          Copy-Item launcher/target/release/horizon-launcher.exe "$folder/horizon-launcher-setup.exe"
           Copy-Item "target/$env:GAME_PROFILE/horizon-client.exe" $folder
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, docs/elyby-account.md $folder
           Copy-Item packaging/windows/elyhorizon-readme.txt "$folder/README.txt"
@@ -357,7 +359,7 @@ jobs:
           - arch: x64
             os: macos-15-intel
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     defaults:
       run:
         shell: bash

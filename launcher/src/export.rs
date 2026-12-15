@@ -288,7 +288,7 @@ fn shareable_level(file: &Path) -> Result<Vec<u8>, String> {
 /// The resource packs the browser installed from Modrinth that are still the file it checked:
 /// with `lookup` (the source's file for an entry), what a `.mrpack` can list by download.
 pub fn linkable(home: &Path, lookup: &dyn Fn(&Entry) -> Option<FileRef>) -> Vec<Linked> {
-    Installed::load(home)
+    Installed::for_display(home)
         .entries
         .iter()
         .filter(|e| e.source == SourceId::Modrinth && e.kind == Kind::ResourcePack)

@@ -88,7 +88,8 @@ fn slide(id: &str, on: bool, now: Instant) -> Option<Instant> {
 }
 
 /// A switch's knob at `left` px when off and `left + travel` when on, sliding there when the
-/// switch `id` changed in the last 200 ms.
+/// switch `id` changed in the last 200 ms. `id` must be this switch's own: the slide is tracked
+/// by id alone, so switches sharing an id slide for each other's changes.
 pub fn knob(id: &str, on: bool, knob: Div, left: f32, travel: f32) -> AnyElement {
     let at = move |p: f32| left + travel * if on { p } else { 1. - p };
     match slide(id, on, Instant::now()) {
@@ -165,6 +166,29 @@ mod tests {
         );
         assert_eq!(
             slide("test-a", false, flip + Duration::from_millis(250)),
+            None
+        );
+    }
+
+    #[test]
+    fn switches_in_a_list_slide_apart_from_each_other() {
+        let t0 = Instant::now();
+        // A list drawn top to bottom, on, on and off: nothing has changed, so no knob slides.
+        assert_eq!(slide("test-list-a", true, t0), None);
+        assert_eq!(slide("test-list-b", true, t0), None);
+        assert_eq!(slide("test-list-c", false, t0), None);
+        // The middle switch turns off: only its knob slides, and the switches drawn after it
+        // in the same and later frames stay where they are.
+        let flip = t0 + Duration::from_millis(100);
+        assert_eq!(slide("test-list-a", true, flip), None);
+        assert_eq!(slide("test-list-b", false, flip), Some(flip));
+        assert_eq!(slide("test-list-c", false, flip), None);
+        assert_eq!(
+            slide("test-list-a", true, flip + Duration::from_millis(50)),
+            None
+        );
+        assert_eq!(
+            slide("test-list-c", false, flip + Duration::from_millis(50)),
             None
         );
     }

@@ -157,57 +157,58 @@ fn save_kept(home: &Path, list: &[Kept]) -> Result<(), String> {
         let _ = fs::remove_file(&path);
         return Ok(());
     }
-    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let part = home.join(format!(
-        "mod-browser/.replaced.{}-{id}.part",
-        std::process::id()
-    ));
     let text = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
-    let res = fs::write(&part, text).and_then(|()| fs::rename(&part, &path));
-    if let Err(e) = res {
-        let _ = fs::remove_file(&part);
-        return Err(format!("{}: {e}", path.display()));
-    }
-    Ok(())
+    let mut part = tempfile::Builder::new()
+        .prefix(".replaced.")
+        .suffix(".part")
+        .tempfile_in(path.parent().unwrap_or(home))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    std::io::Write::write_all(&mut part, text.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    part.persist(&path)
+        .map(|_| ())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Whether the browser's list has `kept`'s project at a newer version whose file is in place.
-fn finished(home: &Path, kept: &Kept) -> bool {
-    let list = installed::Installed::load(home);
-    let Some(now) = list.find(SourceId::Horizon, &kept.entry.project) else {
-        return false;
-    };
-    let hash = now.checksum.strip_prefix("SHA-256:").unwrap_or_default();
-    now.version != kept.entry.version
-        && now
-            .path(home)
-            .and_then(|p| index::sha256_file(&p).ok())
-            .is_some_and(|h| h.eq_ignore_ascii_case(hash))
-}
-
-/// Puts `kept` back: its file where it was and its entry in the browser's list.
+/// Older launchers could leave a half-written archive behind with its old entry.
+/// Never resurrect a removed project or overwrite a later manual install.
 fn restore(home: &Path, kept: &Kept) -> Result<(), String> {
-    let (Some(target), copy) = (kept.entry.path(home), home.join(&kept.copy)) else {
-        return Err(format!("{} is outside the game folder", kept.entry.file));
-    };
-    fs::copy(&copy, &target).map_err(|e| format!("{}: {e}", target.display()))?;
-    let mut list = installed::Installed::load(home);
-    let ours =
-        |e: &installed::Entry| e.source == SourceId::Horizon && e.project == kept.entry.project;
-    if let Some(now) = list.entries.iter().find(|e| ours(e)) {
-        if now.file != kept.entry.file {
-            if let Some(path) = now.path(home) {
-                let _ = fs::remove_file(path);
-            }
-        }
+    let list = installed::Installed::load(home)?;
+    if list.find(SourceId::Horizon, &kept.entry.project) != Some(&kept.entry) {
+        return Ok(());
     }
-    list.entries.retain(|e| !ours(e));
-    list.entries.push(kept.entry.clone());
-    list.save(home)
+    let hash = kept
+        .entry
+        .checksum
+        .strip_prefix("SHA-256:")
+        .unwrap_or_default();
+    let matches =
+        |path: &Path| index::sha256_file(path).is_ok_and(|h| h.eq_ignore_ascii_case(hash));
+    if matches(&home.join(&kept.entry.file)) {
+        return Ok(());
+    }
+    let stage = installed::staging(home)?;
+    let copy = stage.path().join("restore");
+    fs::copy(home.join(&kept.copy), &copy).map_err(|e| format!("{}: {e}", copy.display()))?;
+    if !matches(&copy) {
+        return Err(trf(
+            "Could not update {path}: {error}",
+            &[
+                ("path", &kept.entry.file),
+                ("error", &std::io::ErrorKind::InvalidData.to_string()),
+            ],
+        ));
+    }
+    list.publish(
+        home,
+        Some(&kept.entry.file),
+        Some((&kept.entry.file, &copy)),
+        None,
+        false,
+    )
 }
 
 /// At start: each file an earlier launcher replaced is dropped when its update finished, put back
@@ -220,16 +221,18 @@ pub fn recover(home: &Path) {
             return;
         }
     };
+    if let Err(e) = installed::Installed::load(home) {
+        eprintln!("{e}");
+        return;
+    }
     let me = std::process::id();
     let (mut mine, earlier): (Vec<Kept>, Vec<Kept>) =
         kept_list(home).into_iter().partition(|k| k.pid == me);
     for k in earlier {
-        if !finished(home, &k) {
-            if let Err(e) = restore(home, &k) {
-                eprintln!("Couldn't put {} back: {e}", k.entry.title);
-                mine.push(k);
-                continue;
-            }
+        if let Err(e) = restore(home, &k) {
+            eprintln!("Couldn't put {} back: {e}", k.entry.title);
+            mine.push(k);
+            continue;
         }
         let _ = fs::remove_file(home.join(&k.copy));
     }
@@ -304,7 +307,14 @@ pub(super) fn run_with(
         .map(|kept| kept.entry.project)
         .collect();
     let mut report = Report::default();
-    for entry in installed::Installed::load(home).entries {
+    let list = match installed::Installed::load(home) {
+        Ok(list) => list,
+        Err(e) => {
+            report.failed.push(e);
+            return report;
+        }
+    };
+    for entry in list.entries {
         if pending.contains(&entry.project) {
             continue;
         }
@@ -337,7 +347,7 @@ fn update(
     progress: &dyn Fn(&str, f32),
 ) -> Result<Option<String>, String> {
     let _lock = crate::browser::lock_home(home).map_err(|e| e.to_string())?;
-    let list = installed::Installed::load(home);
+    let list = installed::Installed::load(home)?;
     let Some(current) = list.find(entry.source, &entry.project) else {
         return Ok(None);
     };
@@ -388,24 +398,19 @@ fn update(
         Some(_) => Some(keep(home, entry)?),
         None => None,
     };
-    match install_version_guarded(index, files, p, v, home, &guard, progress) {
+    match install_version_guarded(
+        index,
+        files,
+        p,
+        v,
+        home,
+        |path| guard(path).map(|()| None),
+        progress,
+    ) {
         Ok(_) => Ok(None),
         Err(e) => {
             if let Some(kept) = &kept {
-                // Leave the backup and journal intact if restoring it fails.
-                if !finished(home, kept) {
-                    if let Err(restore_error) = restore(home, kept) {
-                        let mut list = kept_list(home);
-                        if let Some(record) = list
-                            .iter_mut()
-                            .find(|k| k.entry.project == kept.entry.project)
-                        {
-                            record.pid = 0;
-                        }
-                        let _ = save_kept(home, &list);
-                        return Err(format!("{e}; restore failed: {restore_error}"));
-                    }
-                }
+                // The shared transaction has already rolled back or retained its journal.
                 let _ = fs::remove_file(home.join(&kept.copy));
                 let mut list = kept_list(home);
                 list.retain(|k| k.entry.project != kept.entry.project);

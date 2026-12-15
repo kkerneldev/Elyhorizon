@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
+mod transaction;
+pub(super) use transaction::{checked, move_new, staging, write_atomic};
+
 pub(crate) const MANIFEST: &str = "mod-browser.json";
 /// The folders the browser installs into: an entry's `file` is always inside one of them.
 const FOLDERS: [&str; 5] = [
@@ -82,7 +85,11 @@ fn readable_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Entry>
     let entries = Vec::<serde_json::Value>::deserialize(d)?;
     Ok(entries
         .into_iter()
-        .filter_map(|e| serde_json::from_value::<Entry>(e).ok())
+        .filter(|e| e.get("kind").and_then(|k| k.as_str()) != Some("shader-pack"))
+        .map(serde_json::from_value::<Entry>)
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(serde::de::Error::custom)?
+        .into_iter()
         .filter(|e| {
             let kept = in_folders(&e.file);
             if !kept {
@@ -96,30 +103,68 @@ fn readable_entries<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<Entry>
         .collect())
 }
 
+/// Launch and instance copy must never consume a half-published install.
+pub(crate) fn recover_pending(home: &Path) -> Result<(), String> {
+    if home
+        .join(transaction::PENDING)
+        .try_exists()
+        .map_err(|e| e.to_string())?
+    {
+        Installed::load(home)?;
+    }
+    Ok(())
+}
+
 impl Installed {
-    pub fn load(home: &Path) -> Self {
-        fs::read_to_string(home.join(MANIFEST))
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
+    pub fn load(home: &Path) -> Result<Self, String> {
+        let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
+        let path = home.join(MANIFEST);
+        let list = match path.symlink_metadata() {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Self::default(),
+            Ok(meta) if meta.is_file() => {
+                let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?
+            }
+            Ok(_) => {
+                return Err(format!(
+                    "{}: {}",
+                    path.display(),
+                    std::io::ErrorKind::InvalidData
+                ))
+            }
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        let mut files = std::collections::HashSet::new();
+        let mut projects = std::collections::HashSet::new();
+        for entry in &list.entries {
+            if !files.insert(&entry.file) || !projects.insert((entry.source, &entry.project)) {
+                return Err(crate::i18n::trf(
+                    "Conflicting entries in {path} for {file}.",
+                    &[("path", &path.display().to_string()), ("file", &entry.file)],
+                ));
+            }
+        }
+        transaction::finish(home)?;
+        Ok(list)
+    }
+
+    /// Read-only views with no error channel. Never use this to decide ownership.
+    pub fn for_display(home: &Path) -> Self {
+        Self::load(home).unwrap_or_else(|e| {
+            eprintln!("{e}");
+            Self::default()
+        })
     }
 
     /// Atomically publishes the list. Mutating callers must hold `lock_home`
     /// from before `load` through this save, not just while writing the file.
     pub fn save(&self, home: &Path) -> Result<(), String> {
         let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
-        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self::load(home)?;
         let path = home.join(MANIFEST);
-        let part = home.join(format!(".{MANIFEST}.{}-{id}.part", std::process::id()));
-        let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::create_dir_all(home).map_err(|e| format!("{}: {e}", home.display()))?;
-        let res = fs::write(&part, text).and_then(|()| fs::rename(&part, &path));
-        if let Err(e) = res {
-            let _ = fs::remove_file(&part);
-            return Err(format!("{}: {e}", path.display()));
-        }
-        Ok(())
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        write_atomic(home, &format!(".{MANIFEST}."), ".part", &path, &bytes)
+            .map_err(|e| format!("{}: {e}", path.display()))
     }
 
     pub fn find(&self, source: SourceId, project: &str) -> Option<&Entry> {
@@ -357,7 +402,7 @@ pub fn update_modrinth_resource_pack(
     }
     let versions = source.versions(&project)?;
     let version = select_version(&project, &versions, true)?;
-    if Installed::load(home)
+    if Installed::load(home)?
         .find(entry.source, &entry.project)
         .is_some_and(|current| current.version == version.id && !file_missing(home, current))
     {
@@ -370,7 +415,7 @@ pub fn update_modrinth_resource_pack(
 
     // The UI can wait for an answer while another launcher changes the pack.
     let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
-    let installed = Installed::load(home);
+    let installed = Installed::load(home)?;
     let still_installed = installed
         .find(entry.source, &entry.project)
         .is_some_and(|current| current.version == entry.version && !file_missing(home, current));
@@ -417,7 +462,7 @@ pub(super) fn put(
     progress: &dyn Fn(&str, f32),
 ) -> Result<Vec<Entry>, String> {
     let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
-    let mut installed = Installed::load(home);
+    let mut installed = Installed::load(home)?;
     let mut done = Vec::new();
     for step in steps {
         let p = &step.project;
@@ -437,7 +482,7 @@ pub(super) fn put(
         let relative = format!("{folder_name}/{name}");
         let owner = installed.entries.iter().find(|e| e.file == relative);
         let ours = owner.is_some_and(|e| e.source == p.source && e.project == p.id);
-        if home.join(&relative).exists() && !ours {
+        if (owner.is_some() || home.join(&relative).exists()) && !ours {
             return Err(match owner {
                 Some(e) => format!(
                     "{relative} belongs to {}, installed from the browser.",
@@ -450,11 +495,26 @@ pub(super) fn put(
             });
         }
         let line = format!("{} {}", p.title, step.version.number);
-        let path = source.fetch(file, &home.join(folder_name), &|f| progress(&line, f))?;
+        let stage = staging(home)?;
+        let path = source.fetch(file, stage.path(), &|f| progress(&line, f))?;
         let (algo, hash) = file.checksum().expect("fetch checks for one");
-        if let Some(old) = &old {
-            if let Some(file) = old.path(home).filter(|_| old.file != relative) {
-                let _ = fs::remove_file(file);
+        let previous = old
+            .as_ref()
+            .map(|o| super::java_instance::actual(home, o))
+            .transpose()?;
+        let mut target = relative.clone();
+        if p.kind == Kind::Mod {
+            let disabled = format!("{relative}.disabled");
+            if home
+                .join(&disabled)
+                .try_exists()
+                .map_err(|e| e.to_string())?
+                && previous.as_ref() != Some(&disabled)
+            {
+                return Err(format!("{disabled}: {}", std::io::ErrorKind::AlreadyExists));
+            }
+            if previous.as_ref().is_some_and(|f| f.ends_with(".disabled")) {
+                target = disabled;
             }
         }
         let entry = Entry {
@@ -479,7 +539,13 @@ pub(super) fn put(
             .entries
             .retain(|e| !(e.source == p.source && e.project == p.id));
         installed.entries.push(entry.clone());
-        installed.save(home)?;
+        installed.publish(
+            home,
+            previous.as_deref(),
+            Some((&target, &path)),
+            None,
+            false,
+        )?;
         done.push(entry);
     }
     Ok(done)
@@ -488,27 +554,24 @@ pub(super) fn put(
 /// Removes what the browser installed for `name` (a project id or slug): its file and its entry.
 pub fn remove(home: &Path, name: &str) -> Result<Entry, String> {
     let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
-    let mut installed = Installed::load(home);
+    let mut installed = Installed::load(home)?;
     let entry = installed
         .lookup(name)
         .cloned()
         .ok_or_else(|| format!("{name} wasn't installed by the browser."))?;
-    if entry.kind == Kind::Mod && entry.source != SourceId::Horizon {
-        super::java::remove(home, &entry)?;
-    } else {
-        match entry.path(home).map_or(Ok(()), fs::remove_file) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("{}: {e}", entry.file)),
-        }
-    }
-    if let Some(id) = super::horizon::mod_id(&entry).filter(|_| entry.source == SourceId::Horizon) {
-        super::java::set_enabled(home, id, false)?;
-    }
+    // A ported mod is a folder in horizon-mods/; everything else listed is a
+    // file. Deriving this from the entry's location, not its source, keeps a
+    // jar-file entry removable, and the type check keeps a folder swapped in
+    // for a file refused by publish's prepare.
+    let directory = entry.file.split('/').next() == Some(super::java::MODS_DIR)
+        && fs::symlink_metadata(home.join(&entry.file)).is_ok_and(|m| m.is_dir());
+    let settings = super::horizon::mod_id(&entry)
+        .map(|id| super::java::settings(home, &[id], None))
+        .transpose()?;
     installed
         .entries
         .retain(|e| !(e.source == entry.source && e.project == entry.project));
-    installed.save(home)?;
+    installed.publish(home, Some(&entry.file), None, settings, directory)?;
     Ok(entry)
 }
 
@@ -529,7 +592,7 @@ pub fn forget_missing(home: &Path, entry: &Entry) -> Result<bool, String> {
         return Ok(false);
     }
     let _lock = super::lock_home(home).map_err(|e| e.to_string())?;
-    let mut installed = Installed::load(home);
+    let mut installed = Installed::load(home)?;
     if !installed.entries.contains(entry) || !file_missing(home, entry) {
         return Ok(false);
     }
@@ -586,14 +649,21 @@ pub fn install_datapack(
     if project.kind != Kind::DataPack && !project.loaders.iter().any(|l| l == "datapack") {
         return Err(format!("{} isn't a data pack.", project.title));
     }
-    let folder = std::env::temp_dir().join(format!(
-        "horizon-launcher-datapack-{}-{}",
-        std::process::id(),
-        project.id
-    ));
+    // A new private folder of its own, removed when dropped: a fixed name in the shared temp
+    // folder could be made beforehand by another user of the computer, who could then swap the
+    // checked file before it is copied into the world.
+    let mut staging = tempfile::Builder::new();
+    staging.prefix("horizon-launcher-datapack-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staging.permissions(std::fs::Permissions::from_mode(0o700));
+    }
+    let staged = staging.tempdir().map_err(|e| e.to_string())?;
+    let folder = staged.path();
     // The registry's are checked against its index (signature, `pack.mcmeta` and `data/`).
     let fetched = match project.source {
-        SourceId::Horizon => super::horizon::fetch_datapack(project, &folder, progress),
+        SourceId::Horizon => super::horizon::fetch_datapack(project, folder, progress),
         _ => {
             let versions = source.versions(project)?;
             let version = pick(Kind::DataPack, &versions, everything).ok_or_else(|| {
@@ -610,11 +680,11 @@ pub fn install_datapack(
             })?;
             let file = version.file().expect("pick keeps versions with a file");
             source
-                .fetch(file, &folder, progress)
+                .fetch(file, folder, progress)
                 .map(|zip| (zip, version.number.clone()))
         }
     };
-    let result = fetched.and_then(|(zip, number)| {
+    fetched.and_then(|(zip, number)| {
         let coverage = crate::datapacks::coverage(&zip)?;
         if coverage.read.is_empty() {
             return Err(crate::i18n::trf(
@@ -628,9 +698,7 @@ pub fn install_datapack(
             number,
             coverage,
         })
-    });
-    let _ = fs::remove_dir_all(&folder);
-    result
+    })
 }
 
 #[cfg(test)]

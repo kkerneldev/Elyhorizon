@@ -184,7 +184,7 @@ fn installed_kind_comes_from_the_archive_not_its_folder() {
             "content-in-native"
         });
         put(&index, &Files::LOCAL, &home).unwrap();
-        let mut list = installed::Installed::load(&home);
+        let mut list = installed::Installed::load(&home).unwrap();
         let old = home.join(&list.entries[0].file);
         let folder = if native {
             "horizon-mods"
@@ -252,7 +252,7 @@ fn removing_native_mod_does_not_remove_a_separate_content_file() {
     let index = sample();
     let home = scratch("native-remove");
     put(&index, &Files::LOCAL, &home).unwrap();
-    let mut list = installed::Installed::load(&home);
+    let mut list = installed::Installed::load(&home).unwrap();
     list.entries[0].file = "horizon-native-mods/coords_hud.hmod".into();
     list.save(&home).unwrap();
     fs::create_dir_all(home.join("horizon-native-mods")).unwrap();
@@ -510,7 +510,10 @@ fn installs_checked_turns_on_and_removes() {
 
     installed::remove(&home, "coords_hud").unwrap();
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
-    assert!(installed::Installed::load(&home).entries.is_empty());
+    assert!(installed::Installed::load(&home)
+        .unwrap()
+        .entries
+        .is_empty());
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -541,7 +544,10 @@ fn executable_content_is_refused_without_installing_or_skipping_code() {
     let e = put(&index, &Files::LOCAL, &home).unwrap_err();
     assert_eq!(e, "mod.wasm needs a [wasm] section");
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
-    assert!(installed::Installed::load(&home).entries.is_empty());
+    assert!(installed::Installed::load(&home)
+        .unwrap()
+        .entries
+        .is_empty());
     fs::remove_dir_all(home).unwrap();
 }
 
@@ -589,6 +595,7 @@ fn versions_of(index: &Index, id: &str) -> Vec<Version> {
 /// A shader pack whose every version is for a shader API the installed game doesn't serve is
 /// marked, and neither picked nor downloaded (#17245).
 #[test]
+#[ignore = "daily"]
 fn shader_packs_for_another_shader_api_are_marked_and_not_installed() {
     with_game(&["0.2"], marked_and_not_installed);
 }
@@ -678,6 +685,7 @@ fn install_passes_over_a_newer_version_this_horizon_cant_load() {
 /// A newer version for a shader API the installed game doesn't serve above one for a line it
 /// does: the one that runs is picked, installed and updated to.
 #[test]
+#[ignore = "daily"]
 fn a_shader_pack_offers_its_newest_version_for_this_shader_api() {
     with_game(&["0.2"], offers_its_newest_version_for_the_games_shader_api);
 }
@@ -785,6 +793,7 @@ fn glow_taken(index: &Index, name: &str) -> Result<String, String> {
 /// #15886), and the Nightly of 2026-11-13, whose `--launch-api` says 0.1. The 0.1 file goes
 /// through the index's checks although this launcher's own checker can't read it.
 #[test]
+#[ignore = "daily"]
 fn shader_packs_are_offered_for_the_shader_api_the_installed_game_serves() {
     let dir = scratch("shader-api-game");
     let only_0_2 = sample();
@@ -1211,7 +1220,7 @@ fn a_stale_native_entry_is_replaced_by_the_mod_the_id_became() {
 
         let done = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap();
         assert_eq!(done[0].file, "horizon-mods/coords_hud.hmod");
-        let list = installed::Installed::load(&home).entries;
+        let list = installed::Installed::load(&home).unwrap().entries;
         assert_eq!(list, done);
         let package = horizon_platform::mod_package::Package::read(&home.join(&list[0].file));
         assert_eq!(package.unwrap().manifest.id, "coords_hud");
@@ -1277,7 +1286,7 @@ fn an_outdated_mod_file_is_replaced_by_the_new_version() {
 
     let done = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap();
     assert_eq!(done[0].file, HUD);
-    assert_eq!(installed::Installed::load(&home).entries, done);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, done);
     let package = horizon_platform::mod_package::Package::read(&old).unwrap();
     assert_eq!(package.manifest.version, done[0].version);
     assert!(java::is_enabled(&home, "coords_hud"));
@@ -1294,7 +1303,7 @@ fn an_outdated_mod_file_is_replaced_by_the_new_version() {
     let e = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap_err();
     assert!(e.contains("Cannot inspect installed"), "{e}");
     assert_eq!(fs::read(&old).unwrap(), b"not an archive");
-    assert_eq!(installed::Installed::load(&home).entries, list);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -1309,7 +1318,7 @@ fn an_unrelated_archive_where_the_mod_goes_is_kept_beside_it() {
     old_entry(&home, HUD, "0.0.1");
 
     let done = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap();
-    assert_eq!(installed::Installed::load(&home).entries, done);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, done);
     assert!(horizon_platform::mod_package::Package::read(&home.join(HUD)).is_ok());
     let kept = backups(&home);
     assert_eq!(kept.len(), 1, "{kept:?}");
@@ -1363,7 +1372,7 @@ fn a_failed_save_puts_the_outdated_file_back() {
     assert!(e.contains("mod-browser.json"), "{e}");
     assert_eq!(fs::read(home.join(HUD)).unwrap(), before);
     assert_eq!(backups(&home), Vec::<PathBuf>::new());
-    assert_eq!(installed::Installed::load(&home).entries, list);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     fs::remove_dir_all(&home).unwrap();
 }
 
@@ -1401,7 +1410,7 @@ fn an_outdated_file_behind_a_linked_mod_folder_is_left_alone() {
     assert!(e.contains("leads outside the game folder"), "{e}");
     assert_eq!(fs::read(outside.join("coords_hud.hmod")).unwrap(), before);
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
-    assert_eq!(installed::Installed::load(&home).entries, list);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     let downloads = home.join("mod-browser/downloads");
     assert_eq!(fs::read_dir(downloads).map_or(0, |d| d.count()), 0);
     // The link itself goes, never what it points at.
@@ -1473,7 +1482,7 @@ fn an_old_native_file_that_cannot_be_read_is_left_alone() {
     }
     assert!(e.contains("Cannot inspect installed"), "{e}");
     assert_eq!(fs::read(&old).unwrap(), before);
-    assert_eq!(installed::Installed::load(&home).entries, list);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     fs::remove_dir_all(&home).unwrap();
 }
@@ -1508,7 +1517,7 @@ fn a_linked_old_native_file_is_left_alone() {
         .unwrap()
         .file_type()
         .is_symlink());
-    assert_eq!(installed::Installed::load(&home).entries, list);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     let downloads = home.join("mod-browser/downloads");
     assert_eq!(fs::read_dir(downloads).map_or(0, |d| d.count()), 0);
@@ -1530,7 +1539,7 @@ fn an_old_native_path_that_is_not_a_file_is_left_alone() {
     let e = install_from(&index, &Files::LOCAL, &p, &home, &|_, _| {}).unwrap_err();
     assert!(e.contains("Cannot inspect installed"), "{e}");
     assert_eq!(fs::read(old.join("horizon-native.json")).unwrap(), b"{}");
-    assert_eq!(installed::Installed::load(&home).entries, list);
+    assert_eq!(installed::Installed::load(&home).unwrap().entries, list);
     assert!(!home.join("horizon-mods/coords_hud.hmod").exists());
     fs::remove_dir_all(&home).unwrap();
 }
@@ -2004,6 +2013,50 @@ fn a_warm_index_follows_the_store_at_the_next_operation() {
     assert!(operation(&two).is_err());
     assert!(slot.lock().unwrap().is_none());
     assert!(index::record::read(home, None).is_err());
+}
+
+/// Poisons `lock` with a scoped thread that panics holding it, as a panicking launcher thread would.
+fn poison_lock<T: Send>(lock: &std::sync::Mutex<T>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                panic!("deliberately poisoned lock");
+            });
+            let _ = thread.join();
+        });
+    }));
+    assert!(lock.lock().is_err(), "the lock is poisoned");
+}
+
+#[test]
+fn a_poisoned_index_slot_recovers_for_the_next_operation() {
+    let slot = Mutex::new(None);
+    let text = String::from("{\"schema\": 1, \"projects\": []}");
+    let first = from_list(&slot, Ok(verified_list(1, &text)), |_| Ok(text.clone())).unwrap();
+    assert!(Arc::ptr_eq(
+        &first.index,
+        &known_index_in(&slot).expect("the index just loaded")
+    ));
+    assert!(!listed_image_in(&slot, "https://example.invalid/icon.png"));
+    poison_lock(&slot);
+    // Still pinned by the same list: the kept index is read back through the recovered lock,
+    // by the readers that never ask the network as well as by the next operation.
+    assert!(Arc::ptr_eq(
+        &first.index,
+        &known_index_in(&slot).expect("the kept index survives the poison")
+    ));
+    let again = from_list(&slot, Ok(verified_list(1, &text)), |_| {
+        panic!("must not refetch")
+    })
+    .unwrap();
+    assert!(Arc::ptr_eq(&first.index, &again.index));
+    // A new list refetches and replaces the slot through the recovered lock too.
+    let next = from_list(&slot, Ok(verified_list(2, &text)), |_| Ok(text.clone())).unwrap();
+    assert!(!Arc::ptr_eq(&first.index, &next.index));
+    // And a failed operation empties it instead of crashing.
+    assert!(from_list(&slot, Err("no list".into()), |_| unreachable!()).is_err());
+    assert!(slot.lock().unwrap_or_else(|e| e.into_inner()).is_none());
 }
 
 /// `before_play`'s copy: every game folder the launcher starts gets the verified pin and index, from the launcher's

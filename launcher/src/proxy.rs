@@ -37,6 +37,55 @@ pub fn for_url(url: &str) -> Option<ureq::Proxy> {
     spec_for(url).and_then(|spec| horizon_port_pack::net::parse(&spec))
 }
 
+/// Whether `url` is on this computer: `localhost` (or a name under it), a loopback IP, as the
+/// test fixtures serve plain http on the loopback. A DNS name that merely looks like one is not.
+/// The host is read with the HTTP clients' own URL parser (reqwest's `Url`, the same WHATWG
+/// parser ureq uses), not a raw-string split: the two disagree on a backslash in the authority
+/// (`http://evil.example\@localhost/x` connects to `evil.example`), and classifying by the
+/// string while fetching by the parse would let such an address pass as loopback.
+pub(crate) fn loopback(url: &str) -> bool {
+    let Some(host) = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| parsed.host_str().map(str::to_owned))
+    else {
+        return false;
+    };
+    let host = host
+        .trim()
+        .trim_matches(['[', ']'])
+        .trim_end_matches('.')
+        .to_ascii_lowercase();
+    host == "localhost"
+        || host.ends_with(".localhost")
+        || host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+/// Whether a fetch may start at `url`: https anywhere, or http on the loopback only. A profile
+/// or manifest naming an http repository must not be able to make the launcher fetch its jars
+/// (and the `.sha1` files that vouch for them) in the clear.
+pub(crate) fn secure_url(url: &str) -> bool {
+    match horizon_port_pack::net::scheme_of(url) {
+        Some(scheme) if scheme.eq_ignore_ascii_case("https") => true,
+        Some(scheme) if scheme.eq_ignore_ascii_case("http") => loopback(url),
+        _ => false,
+    }
+}
+
+/// `location` against `current`, as the clients resolve a redirect: the absolute address the
+/// next hop would reach, for [`secure_url`] to judge before it is asked for. A loopback-initial
+/// ureq agent cannot follow redirects itself (`https_only` is off for its own plain-http hop, so
+/// ureq would follow a `302` to a plain-http remote address unchecked); its callers follow
+/// hop by hop through this instead.
+pub(crate) fn redirect_target(current: &str, location: &str) -> Option<String> {
+    reqwest::Url::parse(current)
+        .ok()?
+        .join(location)
+        .ok()
+        .map(|joined| joined.to_string())
+}
+
 /// `builder`, reaching `url` through the proxy when one is set. For the parts that ask for a few
 /// addresses; the ones that fetch file after file keep their agent instead (`keep`).
 pub fn agent(builder: ureq::AgentBuilder, url: &str) -> ureq::AgentBuilder {
@@ -128,6 +177,55 @@ mod tests {
     fn a_local_address_takes_no_proxy() {
         assert_eq!(spec_for("http://127.0.0.1:8130/api/v1/status"), None);
         assert_eq!(spec_for("http://localhost/api/v1/status"), None);
+        // The spellings `secure_url` allows as loopback are the ones reached directly:
+        // a plain-http loopback address must never travel to a proxy in the clear.
+        for url in [
+            "http://localhost./api/v1/status",
+            "http://2130706433/api/v1/status",
+            "http://0x7f000001/api/v1/status",
+            "http://[0:0:0:0:0:0:0:1]:9000/x",
+        ] {
+            assert!(secure_url(url), "{url}");
+            assert_eq!(spec_for(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_fetch_must_be_https_except_on_the_loopback() {
+        for url in [
+            "https://repo1.maven.org/maven2/org/x.jar",
+            "https://127.0.0.1:8443/x.jar",
+            "http://127.0.0.1:8130/api/v1/status",
+            "http://127.34.0.9/x.jar",
+            "http://localhost:8000/sdk.tar.gz",
+            "http://sub.localhost/x",
+            "http://[::1]:9000/x",
+            "https://user@maven.example/x",
+        ] {
+            assert!(secure_url(url), "{url}");
+        }
+        for url in [
+            "http://repo1.maven.org/maven2/org/x.jar",
+            "http://maven.fabricmc.net/org/x.jar.sha1",
+            "http://127.example.com/x",
+            "http://127.0.0.1.evil.example/x",
+            "http://example.localhost.evil.example/x",
+            "http://[::ffff:127.0.0.1]/x",
+            "http://0.0.0.0/x",
+            "ftp://maven.example/x",
+            "file:///tmp/x.jar",
+            "data/a.jar",
+            "http://user@evil.example/x",
+            // A backslash ends the authority for the clients' parser, so these
+            // connect to the first host, not the loopback name after the `\@`.
+            "http://remote.example\\@localhost/org/lib/1.0/lib-1.0.jar",
+            "http://evil.example\\@127.0.0.1/x.jar",
+        ] {
+            assert!(!secure_url(url), "{url}");
+        }
+        assert!(!loopback("http://remote.example\\@localhost/x.jar"));
+        assert!(loopback("http://user@[::1]:9000/x"));
+        assert!(!loopback("https://example.com/x"));
     }
 
     /// An address the launcher knows nothing about is one nothing is written for either.

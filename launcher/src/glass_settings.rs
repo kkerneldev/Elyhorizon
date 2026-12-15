@@ -29,11 +29,7 @@ const SECTIONS: [(&str, &str); 10] = [
 /// What the search finds in each section, in [`SECTIONS`]' order: its rows' names and words a
 /// player may look for them by. English; a query matches them and their translation.
 const INDEX: [&[&str]; 10] = [
-    &[
-        "Language",
-        "While playing",
-        "Show the Horizon logo at startup",
-    ],
+    &["Language", "While playing"],
     &[
         "Theme",
         "Accent",
@@ -108,7 +104,6 @@ fn search(query: &str) -> Vec<(usize, Option<&'static str>)> {
 pub(super) struct Built {
     pub install: Stateful<Div>,
     pub prune: Stateful<Div>,
-    pub opening: Stateful<Div>,
     pub menu_entry: Stateful<Div>,
     pub horizon: String,
     pub horizon_action: Option<AnyElement>,
@@ -165,7 +160,7 @@ fn tile(lead: AnyElement, title: String, note: String, action: AnyElement) -> Di
                 .child(title),
         )
         .child(
-            ui::text(13., FontWeight::NORMAL, 0.6)
+            ui::tabular(ui::text(13., FontWeight::NORMAL, 0.6))
                 .mt(px(2.))
                 .truncate()
                 .child(note),
@@ -656,14 +651,7 @@ impl Launcher {
             .child(self.reset_look_row(cx));
         let launcher = section(0)
             .child(self.language_row(cx))
-            .child(self.while_playing_row(n, cx))
-            .child(index_row(
-                0,
-                tr("Show the Horizon logo at startup"),
-                note("Shown for a moment while the version list loads."),
-                Some(b.opening.into_any_element()),
-                &t,
-            ));
+            .child(self.while_playing_row(n, cx));
         let network = section(5).child(self.proxy_row(n, cx));
         let game = section(4)
             .child(self.game_architecture_row(n, cx))

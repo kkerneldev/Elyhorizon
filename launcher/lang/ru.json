@@ -1,4 +1,10 @@
 {
+  "Elyhorizon": "Elyhorizon",
+  "Installs Elyhorizon for this account. No administrator needed.": "Установка Elyhorizon для текущего пользователя. Права администратора не нужны.",
+  "Removes Elyhorizon from this computer. Your worlds and the game's folder stay.": "Удаление Elyhorizon с компьютера. Миры и папка игры сохранятся.",
+  "Elyhorizon is installed.": "Elyhorizon установлен.",
+  "Elyhorizon was removed.": "Elyhorizon удалён.",
+  "Launch Elyhorizon": "Запустить Elyhorizon",
   "\"I'm playing\" ping": "Пинг «Я играю»",
   ", {count} listed by their Modrinth download": ", {count} указано по ссылке на скачивание с Modrinth",
   ".mrpack (Modrinth), .zip (CurseForge), or a Prism, MultiMC or CurseForge instance. Horizon ports what it can on this computer, from your own downloads, and plays the pack as its own profile. Nothing is uploaded or shared.": ".mrpack (Modrinth), .zip (CurseForge), или экземпляр Prism, MultiMC или CurseForge. Horizon портирует то, что может, на этом компьютере, из ваших загрузок, и запускает набор как свой профиль. Ничего не загружается и не передаётся.",

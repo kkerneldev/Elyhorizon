@@ -227,12 +227,67 @@ fn the_preview_is_what_would_be_sent_and_deletion_names_the_install() {
     assert_eq!(preview["items"].as_array().unwrap().len(), 1);
     assert_eq!(preview["items"][0]["data"]["text"], "The sky is green");
     assert!(seen.lock().unwrap().is_empty(), "previewing sends nothing");
-    upload::delete_remote(&url, &consent.install_id).unwrap();
-    assert!(upload::delete_remote(&url, "").is_err());
+    assert!(
+        !preview.to_string().contains(&consent.delete_secret),
+        "the preview never shows the delete secret"
+    );
+    upload::delete_remote(&url, &consent.install_id, &consent.delete_secret).unwrap();
+    assert!(upload::delete_remote(&url, "", &consent.delete_secret).is_err());
+    assert!(upload::delete_remote(&url, &consent.install_id, "").is_err());
+    assert!(
+        seen.lock().unwrap().len() == 1,
+        "only the proved deletion left"
+    );
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
     assert_eq!(
         seen[0].0,
         format!("DELETE /v1/installs/{}", consent.install_id)
     );
+}
+
+#[test]
+#[ignore = "daily"]
+fn an_upgraded_install_mints_persists_and_reuses_its_delete_secret() {
+    let (url, seen) = mock_server(204);
+    let home = home("legacy-secret");
+    // Saved before delete secrets existed: current version, ID and choices, but no secret,
+    // and the player never re-answers it.
+    let mut consent = answer(&home, Choices::ALL);
+    consent.delete_secret.clear();
+    consent.save(&home).unwrap();
+    let id = consent.install_id.clone();
+    assert!(outbox::push(&home, &crash()).unwrap());
+    assert_eq!(
+        upload::flush(&home, &url),
+        Flush::Sent {
+            items: 1,
+            batches: 1
+        }
+    );
+    let saved = Consent::load(&home);
+    assert!(horizon_telemetry::consent::is_delete_secret(
+        &saved.delete_secret
+    ));
+    assert_eq!(saved.install_id, id, "the existing ID is kept");
+    {
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        let sent = batch::decode(&seen[0].1).unwrap();
+        assert_eq!(
+            sent.delete_hash,
+            horizon_telemetry::consent::delete_hash_hex(&saved.delete_secret),
+            "the first upgraded batch registers the persisted secret's hash"
+        );
+    }
+    // The next upload reuses that secret instead of minting another the server would refuse.
+    assert!(outbox::push(&home, &crash()).unwrap());
+    assert_eq!(
+        upload::flush(&home, &url),
+        Flush::Sent {
+            items: 1,
+            batches: 1
+        }
+    );
+    assert_eq!(Consent::load(&home).delete_secret, saved.delete_secret);
 }

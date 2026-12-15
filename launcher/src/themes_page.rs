@@ -563,7 +563,7 @@ impl Launcher {
             .when(unused.is_some(), |d| d.opacity(0.4))
             .child(track)
             .child(
-                ui::text(13., FontWeight::NORMAL, 0.6)
+                ui::tabular(ui::text(13., FontWeight::NORMAL, 0.6))
                     .w(px(48.))
                     .text_right()
                     .child(shown),
@@ -670,7 +670,7 @@ impl Launcher {
     }
 
     /// Reset the look: the theme, accent, glass, blur and Home's background go back
-    /// to how Horizon ships. Language, while playing and the opening are not the look and stay.
+    /// to how Horizon ships. Language and while playing are not the look and stay.
     pub(super) fn reset_look_row(&mut self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         ui::setting_row(
@@ -993,7 +993,6 @@ mod tests {
             theme_accents: [("sunrise".to_string(), Accent::TEAL)].into(),
             reduce_motion: Some(true),
             language: Some(i18n::Language::French),
-            skip_opening: true,
             game_args: "-Xmx4G".into(),
             while_playing: backend::WhilePlaying::Hide,
             ..Default::default()
@@ -1006,7 +1005,6 @@ mod tests {
             (None, None, None, None)
         );
         assert_eq!(s.language, Some(i18n::Language::French));
-        assert!(s.skip_opening);
         assert_eq!(s.game_args, "-Xmx4G");
         assert_eq!(s.while_playing, backend::WhilePlaying::Hide);
         // Motion is accessibility, not the look: a reset never turns it back on.

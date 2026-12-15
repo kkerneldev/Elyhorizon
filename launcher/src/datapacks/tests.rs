@@ -103,6 +103,48 @@ fn lists_adds_and_removes_as_the_game_reads_them() {
 }
 
 #[test]
+fn a_pack_disabled_in_level_dat_lists_as_off_and_forget_clears_it() {
+    use horizon_platform::world::nbt::{Limits, NamedTag, Tag};
+    let root = scratch("level-dat");
+    let world = root.join("saves/My World");
+    fs::create_dir_all(world.join("datapacks/folder pack")).unwrap();
+    fs::write(
+        world.join("datapacks/folder pack/pack.mcmeta"),
+        r#"{"pack":{"description":"Mine"}}"#,
+    )
+    .unwrap();
+    // No `datapacks.json`: the selection is level.dat's `DataPacks`, as a world
+    // the migrated game (or vanilla) saved it.
+    let ids = |ids: &[&str]| Tag::List(ids.iter().map(|id| Tag::String((*id).into())).collect());
+    let root_tag = Tag::compound([(
+        "Data",
+        Tag::compound([(
+            "DataPacks",
+            Tag::compound([
+                ("Enabled", ids(&["vanilla"])),
+                ("Disabled", ids(&["file/folder pack"])),
+            ]),
+        )]),
+    )]);
+    let bytes = nbt::write_named(
+        &NamedTag {
+            name: "".into(),
+            tag: root_tag,
+        },
+        Limits::default(),
+    )
+    .unwrap();
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&bytes).unwrap();
+    fs::write(world.join("level.dat"), gz.finish().unwrap()).unwrap();
+    assert!(!list(&world)[0].enabled);
+    forget(&world, "folder pack").unwrap();
+    assert!(list(&world)[0].enabled);
+    assert!(!world.join("datapacks.json").exists());
+    fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
 fn coverage_says_what_runs() {
     let root = scratch("coverage");
     let file = root.join("p.zip");

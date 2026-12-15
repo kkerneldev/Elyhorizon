@@ -1076,6 +1076,7 @@
   "The console shows up here once the server starts.": "La console s'affiche ici dès que le serveur démarre.",
   "The developer checkout has dirty tracked inputs. Commit your changes first, then rebuild the game and retry.": "The developer checkout has dirty tracked inputs. Commit your changes first, then rebuild the game and retry.",
   "The developer checkout has no HEAD commit.": "The developer checkout has no HEAD commit.",
+  "The export includes your saved Multiplayer server list and its addresses.": "L’exportation inclut votre liste de serveurs multijoueur enregistrés ainsi que leurs adresses.",
   "The first one becomes an operator. Add more later on the Players tab.": "Le premier devient opérateur. Ajoutez-en d'autres ensuite dans l'onglet Joueurs.",
   "The founder set": "Le set fondateur",
   "The founder set can't be claimed from your country.": "Le set fondateur ne peut pas être réclamé depuis votre pays.",

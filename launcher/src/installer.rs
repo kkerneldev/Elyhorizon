@@ -18,19 +18,19 @@ use crate::shortcut;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use winreg::RegKey;
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+use winreg::RegKey;
 
-pub const APP_NAME: &str = "Horizon Launcher";
+pub const APP_NAME: &str = "Elyhorizon";
 const BINARY: &str = "horizon-launcher.exe";
-const PUBLISHER: &str = "Horizon";
+const PUBLISHER: &str = "Elyhorizon";
 const ABOUT_URL: &str = horizon_addresses::LAUNCHER_ABOUT;
-const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\HorizonLauncher";
-const OWN_KEY: &str = r"Software\Horizon\Launcher";
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Elyhorizon";
+const OWN_KEY: &str = r"Software\Elyhorizon\Launcher";
 const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";
 
 pub use crate::setup_args::Mode;
-use crate::setup_args::{Invocation, classify};
+use crate::setup_args::{classify, Invocation};
 
 /// The parts of the work, for the progress line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -307,7 +307,7 @@ fn wide(path: &Path) -> Vec<u16> {
 }
 
 fn hide(path: &Path) {
-    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_HIDDEN, SetFileAttributesW};
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_HIDDEN};
     let path = wide(path);
     // SAFETY: `path` is a NUL-terminated UTF-16 string that outlives the call.
     unsafe { SetFileAttributesW(path.as_ptr(), FILE_ATTRIBUTE_HIDDEN) };
@@ -315,7 +315,7 @@ fn hide(path: &Path) {
 
 /// Best effort: without administrator rights Windows refuses, and [`clean_aside`] does it later.
 fn delete_at_restart(path: &Path) {
-    use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_DELAY_UNTIL_REBOOT, MoveFileExW};
+    use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_DELAY_UNTIL_REBOOT};
     let path = wide(path);
     // SAFETY: as in `hide`; a null new name means "delete".
     unsafe { MoveFileExW(path.as_ptr(), std::ptr::null(), MOVEFILE_DELAY_UNTIL_REBOOT) };
@@ -336,6 +336,15 @@ pub fn install(options: &Options, progress: impl Fn(Step, f32)) -> Result<PathBu
     // and the registry, but does not copy the file onto itself.
     if !same_path(&source, &exe) {
         place(&source, &exe).map_err(|e| format!("{}: {e}", exe.display()))?;
+    }
+    // The portable bundle carries the matching client beside the native setup.
+    if let Some(parent) = source.parent() {
+        let client = parent.join("horizon-client.exe");
+        let installed_client = dir.join("horizon-client.exe");
+        if client.is_file() && !same_path(&client, &installed_client) {
+            place(&client, &installed_client)
+                .map_err(|e| format!("{}: {e}", installed_client.display()))?;
+        }
     }
     progress(Step::Shortcuts, 0.6);
     if let Some(link) = start_menu_link() {
@@ -451,6 +460,36 @@ fn builds_are_launchers(builds: &Path, data: &Path, location: Option<&Roots>) ->
     location.is_none() || builds.starts_with(data) || named(builds, "build")
 }
 
+/// Deletes the data folder and the build folder that goes with it, when the launcher made them.
+/// `builds` is asked first: a profile whose name isn't ASCII keeps its build folder in
+/// %ProgramData% under a random name that only `data` remembers (`backend::build_dir`), so once
+/// `data` is gone the name is gone with it.
+fn remove_data_and_builds(
+    data: &Path,
+    location: Option<&Roots>,
+    builds: impl FnOnce() -> PathBuf,
+    left: &mut Vec<String>,
+) {
+    // Only a folder the launcher made: `HORIZON_LAUNCHER_HOME` may point anywhere.
+    if !made_by_launcher(data, location) {
+        left.push(format!(
+            "{} (not the launcher's own folder)",
+            data.display()
+        ));
+        return;
+    }
+    let builds = builds();
+    remove_all(data, left);
+    if builds_are_launchers(&builds, data, location) {
+        remove_all(&builds, left);
+    } else {
+        left.push(format!(
+            "{} (not the launcher's own folder)",
+            builds.display()
+        ));
+    }
+}
+
 /// Takes the install away. Returns what could not be removed (a file in use, say).
 pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<String>, String> {
     let dir = registered()
@@ -490,13 +529,13 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
         }
     }
     // `Software\Horizon` goes only when nothing else (the game) keeps anything in it.
-    if let Ok(parent) = hkcu.open_subkey_with_flags(r"Software\Horizon", KEY_READ) {
+    if let Ok(parent) = hkcu.open_subkey_with_flags(r"Software\Elyhorizon", KEY_READ) {
         let empty = parent
             .query_info()
             .is_ok_and(|info| info.sub_keys == 0 && info.values == 0);
         drop(parent);
         if empty {
-            let _ = hkcu.delete_subkey(r"Software\Horizon");
+            let _ = hkcu.delete_subkey(r"Software\Elyhorizon");
         }
     }
 
@@ -510,7 +549,11 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
     // Only what setup and self-updates put there: the launcher and what they moved aside.
     for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().to_lowercase();
-        if name == BINARY || name.starts_with("horizon-launcher.exe.") {
+        if name == BINARY
+            || name.starts_with("horizon-launcher.exe.")
+            || name == "horizon-client.exe"
+            || name.starts_with("horizon-client.exe.")
+        {
             remove_file(&entry.path(), &mut left);
         }
     }
@@ -527,26 +570,7 @@ pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<
         progress(Step::Data, 0.8);
         let data = backend::data_dir();
         let location = moved_location();
-        // Only a folder the launcher made: `HORIZON_LAUNCHER_HOME` may point anywhere.
-        if made_by_launcher(&data, location.as_ref()) {
-            remove_all(&data, &mut left);
-            // A profile whose name isn't ASCII keeps the build folder in %ProgramData%
-            // (`backend::build_dir`); it is the launcher's too. Already gone with `data` otherwise.
-            let builds = backend::build_dir();
-            if builds_are_launchers(&builds, &data, location.as_ref()) {
-                remove_all(&builds, &mut left);
-            } else {
-                left.push(format!(
-                    "{} (not the launcher's own folder)",
-                    builds.display()
-                ));
-            }
-        } else {
-            left.push(format!(
-                "{} (not the launcher's own folder)",
-                data.display()
-            ));
-        }
+        remove_data_and_builds(&data, location.as_ref(), backend::build_dir, &mut left);
     }
     progress(Step::Data, 1.0);
     Ok(left)
@@ -626,11 +650,11 @@ mod tests {
     fn the_install_folder_is_always_ours() {
         assert_eq!(
             folder_for(Path::new(r"C:\Games")),
-            PathBuf::from(r"C:\Games\Horizon Launcher")
+            PathBuf::from(r"C:\Games\Elyhorizon")
         );
         assert_eq!(
-            folder_for(Path::new(r"C:\Games\horizon launcher")),
-            PathBuf::from(r"C:\Games\horizon launcher")
+            folder_for(Path::new(r"C:\Games\elyhorizon")),
+            PathBuf::from(r"C:\Games\elyhorizon")
         );
     }
 
@@ -684,14 +708,41 @@ mod tests {
         ));
     }
 
+    /// The private build folder of a profile whose name isn't ASCII is named only in
+    /// `<data>/build-folder.txt`: uninstalling removes that folder as well, not a new one made
+    /// after the data folder is gone.
+    #[test]
+    fn uninstall_removes_the_private_build_folder_named_in_the_data_folder() {
+        let root = std::env::temp_dir().join(format!("horizon-uninstall-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let data = root.join("horizon-launcher");
+        let public = root.join("ProgramData");
+        let name = "horizon-launcher-0123456789abcdef0123456789abcdef";
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(public.join(name).join("toolchain")).unwrap();
+        fs::write(data.join("build-folder.txt"), name).unwrap();
+        let find = || {
+            let remembered = fs::read_to_string(data.join("build-folder.txt"))
+                .unwrap_or_else(|_| "horizon-launcher-made-after-the-data-is-gone".into());
+            public.join(remembered.trim())
+        };
+        let mut left = Vec::new();
+        remove_data_and_builds(&data, None, find, &mut left);
+        assert!(left.is_empty(), "{left:?}");
+        assert!(!data.exists());
+        assert!(!public.join(name).exists(), "the build folder stayed");
+        assert_eq!(fs::read_dir(&public).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&root);
+    }
+
     /// What the shell itself reads as the shortcut's target: the field Explorer starts from.
     fn target_of(link: &Path) -> String {
+        use windows::core::{Interface, HSTRING};
         use windows::Win32::System::Com::{
-            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
-            IPersistFile, STGM_READ,
+            CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
+            COINIT_APARTMENTTHREADED, STGM_READ,
         };
         use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
-        use windows::core::{HSTRING, Interface};
         // SAFETY: COM calls on interfaces made and dropped here, on this test's own thread.
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);

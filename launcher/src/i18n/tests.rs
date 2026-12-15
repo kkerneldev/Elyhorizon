@@ -252,3 +252,131 @@ fn polish_entries_are_valid_and_keep_placeholders() {
         assert_eq!(holes(en), holes(said), "Polish: {en:?}");
     }
 }
+
+#[test]
+fn chinese_translations_are_complete() {
+    // Issue #21716: the Chinese launcher showed half-sentences and English
+    // fallbacks throughout Settings. Unlike the other tables, which stay
+    // sparse by design, the Chinese table must cover every string the
+    // launcher asks for directly, with a real translation. The strings
+    // below are the same in every language: numbers with units, brand and
+    // edition names, key names and pure placeholder formats.
+    const INVARIANT: &[&str] = &[
+        "10 GB",
+        "100 GB",
+        "25 GB",
+        "50 GB",
+        "Ctrl K",
+        "Esc",
+        "Horizon",
+        "Elyhorizon",
+        "Iris",
+        "Java Edition",
+        "MangoHud",
+        "Minecraft {version}",
+        "Nightly",
+        "OptiFine",
+        "Rust Edition",
+        "Rust {rust}",
+        "WebAssembly",
+        "{count} MB",
+        "{tps} TPS",
+        "{value}%",
+    ];
+    let (asked, _) = strings();
+    let table: HashMap<String, String> = serde_json::from_str(Language::Chinese.source()).unwrap();
+    let incomplete: Vec<&String> = asked
+        .iter()
+        .filter(|en| match table.get(*en) {
+            None => true,
+            Some(said) => {
+                said.trim().is_empty() || (said == *en && !INVARIANT.contains(&en.as_str()))
+            }
+        })
+        .collect();
+    assert!(
+        incomplete.is_empty(),
+        "zh.json is missing {} launcher strings (add them in launcher/lang/zh.json): {incomplete:#?}",
+        incomplete.len()
+    );
+    for (en, said) in &table {
+        assert_eq!(holes(en), holes(said), "Chinese: {en:?}");
+    }
+}
+
+#[test]
+fn chinese_settings_shell_strings_are_translated() {
+    // Strings that reach `tr` indirectly through constants (the Settings
+    // sections list, the effects list, the theme cards and the settings
+    // search index) are not in the direct scan above. The screenshots in
+    // issue #21716 show exactly these in English, so pin them here.
+    let indirect = [
+        "General",
+        "Accounts",
+        "Data & privacy",
+        "Search settings",
+        "Each theme remembers the accent you pick under it.",
+        "Glow",
+        "Gradients",
+        "Shine on hover",
+        "A soft light in the accent under Play, chosen tabs and lifted cards.",
+        "Two-tone fills on Play and the chosen tab. Off, they are one flat colour.",
+        "A pass of light across Play when the pointer arrives.",
+        "Smoother on older computers: a simpler sky and blur, and resizing the window stays smooth.",
+        "Theme, accent colour, glass, blur and Home's background go back to how Horizon ships.",
+        "Accent",
+        "Effects",
+        "Telemetry",
+        "Credits",
+        "Disk space",
+        "Cache",
+        "Skin",
+        "The pixel sunset",
+        "A warm dawn",
+        "Neon on pure black",
+        "Light through deep water",
+        "Falling leaves at dusk",
+        "Petals on a pink evening",
+        "Northern lights",
+        "Blocky hills under square clouds",
+        "Snow on the spruce woods",
+        "Polar night and frost",
+        "The launcher's first sky",
+    ];
+    for en in indirect {
+        let said = tr_in(Language::Chinese, en);
+        assert_ne!(said, en, "zh.json still shows English for {en:?}");
+        assert!(!said.trim().is_empty(), "zh.json entry for {en:?} is empty");
+        assert_eq!(holes(en), holes(said), "Chinese: {en:?}");
+    }
+}
+
+#[test]
+fn the_english_source_catalog_covers_every_string_the_code_asks_for() {
+    // `lang/en.json` is the source file Crowdin translates the launcher from
+    // (docs/translations.md): the identity catalog of every string the code can
+    // ask for, direct `tr` calls plus catalog keys that appear as literals.
+    let (mut want, all) = strings();
+    for language in Language::ALL
+        .into_iter()
+        .filter(|language| *language != Language::English)
+    {
+        let table: HashMap<String, String> = serde_json::from_str(language.source()).unwrap();
+        want.extend(table.keys().filter(|key| all.contains(*key)).cloned());
+    }
+    let source =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("lang/en.json"))
+            .expect("lang/en.json: the English source catalog");
+    let en: HashMap<String, String> = serde_json::from_str(&source).unwrap();
+    for (key, said) in &en {
+        assert_eq!(key, said, "en.json is the identity catalog: {key:?}");
+    }
+    let have: BTreeSet<String> = en.into_keys().collect();
+    assert_eq!(
+        have,
+        want,
+        "lang/en.json must hold exactly the strings the code asks for; missing: {:?}; stale: {:?}",
+        want.difference(&have).collect::<Vec<_>>(),
+        have.difference(&want).collect::<Vec<_>>()
+    );
+}

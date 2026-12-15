@@ -216,6 +216,9 @@ impl Launcher {
                     "Settings, packs and Horizon mods go in; logs, screenshots, backups and \
                          your account never do. Worlds go without their per-player files.",
                 )))
+                .child(text(theme::CAPTION).text_color(t.muted).child(tr(
+                    "The export includes your saved Multiplayer server list and its addresses.",
+                )))
                 .child(
                     div()
                         .flex()

@@ -296,6 +296,36 @@ fn copies_an_instance_but_only_what_a_shared_folder_holds_for_one() {
 }
 
 #[test]
+fn a_source_with_an_unfinished_install_is_refused() {
+    let root = scratch("copy-pending");
+    let game = root.join("game");
+    write(&game.join("saves/World/level.dat"), "level");
+    write(&game.join("mod-browser/pending/mod-browser.json"), "{}");
+    let found = Found {
+        launcher: OFFICIAL,
+        name: "x".into(),
+        minecraft: Some("1.21.1".into()),
+        loader: None,
+        game: game.clone(),
+        shared: false,
+    };
+    let to = root.join("to");
+    let e = copy_game(&found, &to).unwrap_err();
+    assert!(e.to_string().contains("unfinished mod install"), "{e}");
+    assert!(!to.exists(), "nothing was copied");
+    // The source is intact, so recovering it and importing again works.
+    assert!(game.join("mod-browser/pending/mod-browser.json").is_file());
+    // A committed leftover (manifest already published, journal only) has
+    // its files in place and copies normally.
+    fs::remove_file(game.join("mod-browser/pending/mod-browser.json")).unwrap();
+    write(&game.join("mod-browser/pending/moves.json"), "[]");
+    copy_game(&found, &to).unwrap();
+    assert!(to.join("saves/World/level.dat").is_file());
+    assert!(!to.join("mod-browser").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn curseforge_and_modrinth_app_instances_are_their_game_folders() {
     let root = scratch("apps");
     let curseforge = root.join("Documents/curseforge/minecraft");

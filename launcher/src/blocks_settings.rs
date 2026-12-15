@@ -21,13 +21,6 @@ impl Launcher {
                 cx.notify();
             },
         ));
-        let opening = switch("opening", !self.settings.skip_opening, &t).on_click(cx.listener(
-            |this, _: &ClickEvent, _, cx| {
-                this.settings.skip_opening = !this.settings.skip_opening;
-                this.save_settings();
-                cx.notify();
-            },
-        ));
         // Linux: the launcher's entry in the applications menu (`horizon_launcher::desktop`).
         let menu_entry = switch("desktop-entry", self.settings.desktop_entry(), &t).on_click(
             cx.listener(|this, _: &ClickEvent, _, cx| {
@@ -184,7 +177,6 @@ impl Launcher {
                 glass_settings::Built {
                     install: toggle,
                     prune,
-                    opening,
                     menu_entry,
                     horizon,
                     horizon_action,
@@ -218,7 +210,11 @@ impl Launcher {
                     .child(index_row(
                         n + 1,
                         tr("Launcher"),
-                        Some(plain(&launcher)),
+                        Some(
+                            crate::glass_ui::tabular(div())
+                                .child(launcher)
+                                .into_any_element(),
+                        ),
                         launcher_action,
                         &t,
                     ))
@@ -251,13 +247,6 @@ impl Launcher {
                     .child(self.home_background_row(cx))
                     .child(self.language_row(cx))
                     .child(self.while_playing_row(n + 3, cx))
-                    .child(index_row(
-                        n + 3,
-                        tr("Show the Horizon logo at startup"),
-                        Some(plain("Shown for a moment while the version list loads.")),
-                        Some(opening.into_any_element()),
-                        &t,
-                    ))
                     .child(group("Network", "globe"))
                     .child(self.proxy_row(n + 4, cx))
                     .child(group("Game", "gamepad"))
@@ -306,12 +295,33 @@ impl Launcher {
 
     pub(crate) fn request_native_build_consent(&mut self) {
         self.native_consent_build = None;
-        self.pending_consent = Some(PendingConsent::Build(
-            native_status::enabled(&self.mods.home())
+        let home = self.mods.home();
+        // A mod that cannot be read has no digest to consent to: asking would loop (allow
+        // records nothing for it, the next ask names it again), so report it instead, as a
+        // build that reached staging always did.
+        let unreadable = native_status::unreadable_enabled(&home);
+        if !unreadable.is_empty() {
+            self.native_error = Some(
+                trf(
+                    "These native mods can't be read, so they can't be allowed: {mods}. \
+                     Remove or reinstall them, then build again.",
+                    &[("mods", &unreadable.join(", "))],
+                )
+                .to_string(),
+            );
+            return;
+        }
+        // Name the mods never consented to as they now stand; a build refused for having
+        // no permission at all has every enabled mod in that set. None left (a stale call)
+        // names them all, as before.
+        let mut ids = native_status::unconsented_enabled(&self.settings, &home);
+        if ids.is_empty() {
+            ids = native_status::enabled(&home)
                 .into_iter()
                 .map(|(id, _, _)| id)
-                .collect(),
-        ));
+                .collect();
+        }
+        self.pending_consent = Some(PendingConsent::Build(ids, home));
     }
 
     /// Cancel and Escape share the transition; neither can execute a pending action.
@@ -339,7 +349,7 @@ impl Launcher {
             .as_ref()
             .map(PendingConsent::name)
             .filter(|name| !name.is_empty());
-        let build = matches!(self.pending_consent, Some(PendingConsent::Build(_)));
+        let build = matches!(self.pending_consent, Some(PendingConsent::Build(..)));
         let bytes = horizon_launcher::rust_toolchain::host().map(|host| host.download_bytes());
         let size = bytes
             .map(storage::format_bytes)
@@ -373,7 +383,7 @@ impl Launcher {
                         match native_consent::resolve(&mut this.pending_consent, true, true, &mut this.settings, &this.mods.home()) {
                             Err(error) => this.consent_error = Some(error),
                             Ok(Some(action)) => { this.consent_error = None; this.storage_revoke_error = None; match action {
-                                PendingConsent::Build(_) => {
+                                PendingConsent::Build(..) => {
                                     let (base, back_up) = this.native_consent_build.take().unwrap_or_default();
                                     this.build_native_on(base, back_up)
                                 }
@@ -637,20 +647,11 @@ impl Launcher {
             let plays = selected.as_ref() == Some(&a.uuid);
             let uuid = a.uuid.clone();
             let mut actions = div().flex().gap(px(4.));
-            if plays {
-                actions = actions.child(
-                    button(format!("offline-{i}"), "Play offline", Kind::Ghost, &t).on_click(
-                        cx.listener(|this, _: &ClickEvent, _, cx| {
-                            let mut accounts = Accounts::load();
-                            accounts.selected = None;
-                            if accounts.save().is_ok() {
-                                this.accounts = accounts;
-                            }
-                            cx.notify();
-                        }),
-                    ),
-                );
-            } else {
+            // No "Play offline" button: clearing the selection means the first
+            // account (see `launch_for_game`), so it played online as that
+            // account — and the launcher does not offer offline play on its own
+            // (docs/microsoft-account.md). The playing row needs no action here.
+            if !plays {
                 let uuid = uuid.clone();
                 actions = actions.child(
                     button(format!("select-{i}"), "Play as", Kind::Secondary, &t).on_click(

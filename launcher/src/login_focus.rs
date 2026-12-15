@@ -16,8 +16,8 @@ impl Launcher {
 fn restore(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FLASHW_TIMERNOFG, FLASHW_TRAY, FLASHWINFO, FlashWindowEx, IsIconic, SW_RESTORE,
-        SetForegroundWindow, ShowWindowAsync,
+        FlashWindowEx, IsIconic, SetForegroundWindow, ShowWindowAsync, FLASHWINFO,
+        FLASHW_TIMERNOFG, FLASHW_TRAY, SW_RESTORE,
     };
     let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;

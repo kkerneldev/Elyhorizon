@@ -300,12 +300,29 @@ impl Launcher {
                 Msg::DiskUse(disk) => self.disk = disk,
                 Msg::Storage(result) => self.storage_arrived(result),
                 Msg::Imported(result) => {
+                    let dropped_route = self.active_build_import_route.take();
+                    let dropped = dropped_route.is_some_and(|route| route.dropped);
                     self.importing_build = false;
                     self.installed = backend::installed();
                     match result {
                         // Import already used the build for the selected instance on disk.
-                        Ok(_) => self.reload_instances(),
+                        Ok(tag) => {
+                            self.reload_instances();
+                            if dropped {
+                                self.importing.note = Some(Ok(trf(
+                                    "Imported build {version}.",
+                                    &[("version", &tag)],
+                                )));
+                            }
+                        }
+                        Err(e) if dropped => self.importing.note = Some(Err(e)),
                         Err(e) => self.import_error = Some(e),
+                    }
+                    if let Some(route) = dropped_route.filter(|route| route.dropped) {
+                        self.build_import_origin = Some(route.origin);
+                        self.build_import_dropped = true;
+                    } else {
+                        self.clear_build_import_notice();
                     }
                 }
                 Msg::Pruned(gone) => {
@@ -354,10 +371,61 @@ impl Launcher {
                     self.reload_instances();
                     // A build attempt ended: an open panel reads the log it left.
                     self.native_log.stale = true;
-                    // No permission: the question is the answer, not the refusal's words.
-                    let no_consent = matches!(result, Err(native_mods::Failed::NoConsent));
-                    if no_consent {
-                        self.request_native_build_consent();
+                    // No permission: the question is the answer, not the refusal's words —
+                    // but only for the build's own instance, still selected, and only for
+                    // mods that can be read. Another instance selected meanwhile keeps the
+                    // refusal's words (its own build asks when it is asked), and a mod that
+                    // cannot be read is reported for repair instead of asked about: no
+                    // consent can be recorded for it, so asking would loop.
+                    let failed_home = self.native_for.as_ref().and_then(|id| {
+                        instances::list()
+                            .into_iter()
+                            .find(|i| &i.id == id)
+                            .map(|i| i.home)
+                    });
+                    let still_selected = self.native_for.is_some()
+                        && self
+                            .selected_instance()
+                            .is_some_and(|i| Some(&i.id) == self.native_for.as_ref());
+                    let mut no_consent = false;
+                    if still_selected {
+                        if let Some(home) = &failed_home {
+                            let unreadable = native_status::unreadable_enabled(home);
+                            let refused: Option<Vec<String>> = match &result {
+                                Err(native_mods::Failed::NoConsent) => Some(
+                                    native_status::enabled(home)
+                                        .into_iter()
+                                        .map(|(id, _, _)| id)
+                                        .collect(),
+                                ),
+                                Err(native_mods::Failed::Unconsented(ids)) => Some(ids.clone()),
+                                _ => None,
+                            };
+                            if let Some(refused) = refused {
+                                let named: Vec<String> = refused
+                                    .iter()
+                                    .filter(|id| !unreadable.contains(id))
+                                    .cloned()
+                                    .collect();
+                                if !named.is_empty() {
+                                    self.native_consent_build = None;
+                                    self.pending_consent =
+                                        Some(PendingConsent::Build(named, home.clone()));
+                                    no_consent = true;
+                                } else if !unreadable.is_empty() {
+                                    let error = trf(
+                                        "These native mods can't be read, so they can't be \
+                                         allowed: {mods}. Remove or reinstall them, then \
+                                         build again.",
+                                        &[("mods", &unreadable.join(", "))],
+                                    )
+                                    .to_string();
+                                    self.native_log_preflight(&error);
+                                    self.native_error = Some(error);
+                                    no_consent = true;
+                                }
+                            }
+                        }
                     }
                     if let (Err(e), false) = (result, cancelled || no_consent) {
                         if let native_mods::Failed::Worlds(stake) = &e {
@@ -377,7 +445,11 @@ impl Launcher {
                             .selected_instance()
                             .is_some_and(|i| Some(&i.id) == wanted.as_ref() && i.version == built);
                     if play_now {
-                        self.play();
+                        if self.pending_build_import.is_some() {
+                            self.deferred_play_after_build = wanted.zip(built);
+                        } else {
+                            self.play();
+                        }
                     }
                 }
                 Msg::LauncherProgress(p) => {
@@ -480,11 +552,19 @@ impl Launcher {
                         Job::Client => {
                             // The exit thread reaped the game; its child keeps the status.
                             let client = self.client.take();
+                            let stop_pressed = std::mem::take(&mut self.client_stop_pressed);
                             let leases_refused = client
                                 .as_ref()
                                 .is_some_and(|client| client.leases_refused.load(Ordering::SeqCst));
                             let native_crash = client
-                                .and_then(|client| client.child.lock().ok()?.try_wait().ok()?)
+                                .and_then(|client| {
+                                    client
+                                        .child
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .try_wait()
+                                        .ok()?
+                                })
                                 .is_some_and(backend::native_crash_exit);
                             // Any session file the game didn't read (it crashed first).
                             account::discard_unread_sessions();
@@ -560,12 +640,21 @@ impl Launcher {
                                         })
                                     })
                                     .unwrap_or_default();
+                                let has_report = report.is_some();
                                 self.crash = Some(Crash {
                                     report,
                                     summary,
                                     copied: false,
                                     leases_refused,
                                 });
+                                if console_page::should_open_logs_on_exit(
+                                    false,
+                                    error.is_some(),
+                                    has_report,
+                                    stop_pressed,
+                                ) {
+                                    self.open_logs_after_crash();
+                                }
                             }
                         }
                         Job::Server => {}
@@ -580,6 +669,9 @@ impl Launcher {
         changed |= self.github_tick();
         changed |= self.native_log_read(cx);
         changed |= self.toast_tick();
+        changed |= self.console.tick_copy(Instant::now());
+        changed |= home::getting_ready_live() && !motion::still();
+        changed |= specimen::wanted() && !motion::still();
         if let Some(sign_in) = &self.sign_in {
             if let Some(state) = sign_in_change(&mut self.sign_in_state, sign_in.state()) {
                 if let SignInState::Browser(ref url) = state {
