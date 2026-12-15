@@ -33,9 +33,11 @@ flatpak install --user --noninteractive flathub \
 # Flatpak rewrites XDG_DATA_HOME inside the sandbox. Point the nested builder at
 # the host's user installation explicitly, including isolated CI installations.
 flatpak_user_dir=${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}
-flatpak run --filesystem="$work" --filesystem="$flatpak_user_dir" \
+# Builder queries SDK metadata and runs build commands through the host's
+# org.freedesktop.Flatpak service. Headless CI needs a session bus for that.
+dbus-run-session -- flatpak run --filesystem="$work" --filesystem="$flatpak_user_dir" \
   --env=FLATPAK_USER_DIR="$flatpak_user_dir" --cwd="$work" org.flatpak.Builder \
-  --user --disable-rofiles-fuse \
+  --user --verbose --disable-rofiles-fuse \
   --arch=x86_64 --default-branch=stable --repo=repo build "$app.yml"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
   repo "$out/Elyhorizon-$version-linux-x86_64.flatpak" "$app" stable
