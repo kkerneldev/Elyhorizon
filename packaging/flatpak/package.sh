@@ -25,8 +25,11 @@ flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/fl
 # Ubuntu 22.04's builder invokes appstream-compose, removed from SDK 25.08.
 # Use the maintained builder, which supports the SDK's appstreamcli instead.
 flatpak install --user --noninteractive flathub org.flatpak.Builder
+# Install dependencies on the host; the builder sandbox cannot autolaunch D-Bus.
+flatpak install --user --noninteractive flathub \
+  org.freedesktop.Sdk/x86_64/25.08 org.freedesktop.Platform/x86_64/25.08
 flatpak run --filesystem="$work" --cwd="$work" org.flatpak.Builder \
-  --user --install-deps-from=flathub --disable-rofiles-fuse \
+  --user --disable-rofiles-fuse \
   --arch=x86_64 --default-branch=stable --repo=repo build "$app.yml"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
   repo "$out/Elyhorizon-$version-linux-x86_64.flatpak" "$app" stable
