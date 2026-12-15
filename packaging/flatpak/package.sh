@@ -21,6 +21,8 @@ cp "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$root/docs/elyby-account.md" 
 cp "$here/$app.yml" "$work/"
 
 cd "$work"
+# Keep the user installation visible to the builder's private /tmp namespace.
+export FLATPAK_USER_DIR=${FLATPAK_USER_DIR:-$HOME/.local/share/flatpak}
 flatpak remote-add --user --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
 # Ubuntu 22.04's builder invokes appstream-compose, removed from SDK 25.08.
 # Use the maintained builder, which supports the SDK's appstreamcli instead.
@@ -28,7 +30,11 @@ flatpak install --user --noninteractive flathub org.flatpak.Builder
 # Install dependencies on the host; the builder sandbox cannot autolaunch D-Bus.
 flatpak install --user --noninteractive flathub \
   org.freedesktop.Sdk/x86_64/25.08 org.freedesktop.Platform/x86_64/25.08
-flatpak run --filesystem="$work" --cwd="$work" org.flatpak.Builder \
+# Flatpak rewrites XDG_DATA_HOME inside the sandbox. Point the nested builder at
+# the host's user installation explicitly, including isolated CI installations.
+flatpak_user_dir=${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}
+flatpak run --filesystem="$work" --filesystem="$flatpak_user_dir" \
+  --env=FLATPAK_USER_DIR="$flatpak_user_dir" --cwd="$work" org.flatpak.Builder \
   --user --disable-rofiles-fuse \
   --arch=x86_64 --default-branch=stable --repo=repo build "$app.yml"
 flatpak build-bundle --arch=x86_64 --runtime-repo=https://dl.flathub.org/repo/flathub.flatpakrepo \
