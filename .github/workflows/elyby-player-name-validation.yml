@@ -1,0 +1,40 @@
+name: Ely.by player-name validation
+
+on:
+  push:
+    branches:
+      - fix/elyby-player-name-native-launches
+    paths:
+      - "launcher/src/account.rs"
+      - "launcher/src/account/tests.rs"
+      - ".github/workflows/elyby-player-name-validation.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  launcher:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Install Linux libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev libfontconfig-dev libvulkan-dev libasound2-dev libudev-dev
+
+      - name: Check formatting, lint and launcher tests
+        working-directory: launcher
+        run: |
+          cargo +stable fmt --check
+          cargo +stable clippy --all-targets --locked -- -D warnings
+          cargo +stable test --locked --lib --bins --tests

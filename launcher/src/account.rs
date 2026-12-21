@@ -2959,8 +2959,27 @@ fn launch_as(
     pass
 }
 
+/// Use the selected Ely.by profile's name as the native client's offline-name fallback.
+/// Older native/imported clients can read HORIZON_PLAYER_NAME even when they cannot parse
+/// the Ely.by session file. The account is the one carried by this launch, not accounts.json's
+/// potentially different global selection.
+fn add_ely_player_name_env(
+    env: &mut Vec<(&'static str, String)>,
+    account: Option<&Account>,
+) {
+    if let Some(account) = account.filter(|account| account.is_ely()) {
+        env.push(("HORIZON_PLAYER_NAME", account.name.clone()));
+    }
+}
+
 /// The game's session files for a launch that passed the gate.
 fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>) -> GameSession {
+    // Older native/imported clients may not understand Ely.by session files yet, but
+    // they already support HORIZON_PLAYER_NAME for the local player identity.
+    // Derive it from this launch's actual account (not the globally selected account),
+    // so `play --account` and account switching stay correct.
+    let mut env = env;
+    add_ely_player_name_env(&mut env, pass.session.as_ref().map(|(account, _)| account));
     let mut out = GameSession {
         env,
         offline: pass.offline,

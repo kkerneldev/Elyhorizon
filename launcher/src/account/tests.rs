@@ -7,6 +7,55 @@ use std::sync::Arc;
 
 const UUID: &str = "069a79f444e94726a5befca90e38aaf5";
 
+#[test]
+fn ely_player_name_env_uses_the_account_for_this_launch() {
+    let ely = Account {
+        uuid: format!("ely:{UUID}"),
+        name: "ZedCarioca".into(),
+        skin: None,
+        cape: None,
+    };
+    let mut env = Vec::new();
+    add_ely_player_name_env(&mut env, Some(&ely));
+    assert_eq!(env, vec![("HORIZON_PLAYER_NAME", "ZedCarioca".to_owned())]);
+}
+
+#[test]
+fn ely_player_name_env_does_not_override_microsoft_or_offline_launches() {
+    let microsoft = Account {
+        uuid: UUID.into(),
+        name: "MicrosoftPlayer".into(),
+        skin: None,
+        cape: None,
+    };
+    let mut env = vec![("EXISTING_LAUNCH_SETTING", "keep".to_owned())];
+    add_ely_player_name_env(&mut env, Some(&microsoft));
+    add_ely_player_name_env(&mut env, None);
+    assert_eq!(env, vec![("EXISTING_LAUNCH_SETTING", "keep".to_owned())]);
+}
+
+#[test]
+fn ely_player_name_env_tracks_account_switching() {
+    let first = Account {
+        uuid: format!("ely:{UUID}"),
+        name: "FirstElyName".into(),
+        skin: None,
+        cape: None,
+    };
+    let second = Account {
+        uuid: format!("ely:{UUID}"),
+        name: "SecondElyName".into(),
+        skin: None,
+        cape: None,
+    };
+    let mut env = Vec::new();
+    add_ely_player_name_env(&mut env, Some(&first));
+    assert_eq!(env.last().unwrap().1, "FirstElyName");
+    env.clear();
+    add_ely_player_name_env(&mut env, Some(&second));
+    assert_eq!(env.last().unwrap().1, "SecondElyName");
+}
+
 /// What the mock answers and what it was asked.
 #[derive(Default)]
 struct Mock {
