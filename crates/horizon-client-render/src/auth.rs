@@ -592,9 +592,14 @@ pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
                 session.uuid
             ))
             .call()
-            .and_then(|r| r.into_string())
         {
-            Ok(body) => body,
+            Ok(response) => match response.into_string() {
+                Ok(body) => body,
+                Err(e) => {
+                    log::warn!("Ely.by profile response is not valid UTF-8: {e}");
+                    return None;
+                }
+            },
             Err(e) => {
                 log::warn!("Ely.by profile request failed: {e}");
                 return None;
