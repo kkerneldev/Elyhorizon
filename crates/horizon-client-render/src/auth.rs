@@ -586,22 +586,44 @@ const MINECRAFT_PROFILE: &str = "https://api.minecraftservices.com/minecraft/pro
 /// one without the equipped cape; the client asks the profile endpoint once.
 pub fn own_textures(session: &AuthSession) -> Option<crate::skins::Textures> {
     if session.ely {
-        let body = agent()
+        let body = match agent()
             .get(&format!(
                 "https://authserver.ely.by/session/profile/{:032x}",
                 session.uuid
             ))
             .call()
-            .ok()?
-            .into_string()
-            .ok()?;
-        let profile: serde_json::Value = serde_json::from_str(&body).ok()?;
-        let properties = profile.get("properties")?.as_array()?;
-        let value = properties
+        {
+            Ok(response) => match response.into_string() {
+                Ok(body) => body,
+                Err(e) => {
+                    log::warn!("Ely.by profile response is not valid UTF-8: {e}");
+                    return None;
+                }
+            },
+            Err(e) => {
+                log::warn!("Ely.by profile request failed: {e}");
+                return None;
+            }
+        };
+        let profile: serde_json::Value = match serde_json::from_str(&body) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("Ely.by profile response is not valid JSON: {e}");
+                return None;
+            }
+        };
+        let Some(properties) = profile.get("properties").and_then(|p| p.as_array()) else {
+            log::warn!("Ely.by profile response has no 'properties' array");
+            return None;
+        };
+        let Some(value) = properties
             .iter()
-            .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("textures"))?
-            .get("value")?
-            .as_str()?;
+            .find(|p| p.get("name").and_then(|n| n.as_str()) == Some("textures"))
+            .and_then(|p| p.get("value").and_then(|v| v.as_str()))
+        else {
+            log::warn!("Ely.by profile response has no 'textures' property");
+            return None;
+        };
         return Some(crate::skins::unpack(
             value,
             crate::skins::Signature::Unsigned,
