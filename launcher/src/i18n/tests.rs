@@ -270,6 +270,7 @@ fn chinese_translations_are_complete() {
         "Esc",
         "Horizon",
         "Elyhorizon",
+        "ELYHorizon",
         "Iris",
         "Java Edition",
         "MangoHud",

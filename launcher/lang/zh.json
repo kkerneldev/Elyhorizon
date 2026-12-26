@@ -22,6 +22,7 @@
   "Ely.by token exchange returned HTTP {status}. Try again later.": "Ely.by 令牌交换返回了 HTTP {status}。请稍后重试。",
   "ELYHorizon": "ELYHorizon",
   "ELYHorizon is installed.": "ELYHorizon 已安装。",
+  "ELYHorizon is not installed for this account.": "当前用户尚未安装 ELYHorizon。",
   "ELYHorizon was removed.": "ELYHorizon 已卸载。",
   "GitHub rate limit at {endpoint}. Try again later.": "{endpoint} 的 GitHub 请求已达到速率限制。请稍后重试。",
   "Installs ELYHorizon for this account. No administrator needed.": "为当前用户安装 ELYHorizon。无需管理员权限。",
