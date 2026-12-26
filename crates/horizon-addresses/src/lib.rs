@@ -90,6 +90,7 @@ pub const SHOP: &str = "https://playhorizon.dev/shop";
 
 /// The official launcher installer's product home.
 pub const LAUNCHER_ABOUT: &str = "https://playhorizon.dev";
+pub const ELYHORIZON_ABOUT: &str = "https://github.com/kkerneldev/Elyhorizon";
 
 /// Cargo's canonical source identity for the crates.io registry.
 pub const CARGO_CRATES_IO_SOURCE: &str = "registry+https://github.com/rust-lang/crates.io-index";

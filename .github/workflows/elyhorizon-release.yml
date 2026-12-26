@@ -123,7 +123,7 @@ jobs:
           New-Item -ItemType Directory -Path $folder -Force | Out-Null
           Copy-Item launcher/target/release/horizon-launcher.exe $folder
           # The native Horizon wizard is selected by the executable's setup name.
-          Copy-Item launcher/target/release/horizon-launcher.exe "$folder/horizon-launcher-setup.exe"
+          Copy-Item launcher/target/release/horizon-launcher.exe "$folder/ELYHorizon-setup.exe"
           Copy-Item "target/$env:GAME_PROFILE/horizon-client.exe" $folder
           Copy-Item LICENSE, THIRD_PARTY_NOTICES.md, docs/elyby-account.md $folder
           Copy-Item packaging/windows/elyhorizon-readme.txt "$folder/README.txt"
@@ -474,6 +474,10 @@ jobs:
       VERSION: ${{ needs.build.outputs.version }}
       COMMIT: ${{ needs.build.outputs.commit }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.build.outputs.commit }}
+          persist-credentials: false
       - uses: actions/download-artifact@v4
         with:
           pattern: elyhorizon-*
@@ -525,8 +529,11 @@ jobs:
           Browser sign-in uses public Desktop OAuth with S256 PKCE; no client secret is included or required.
           SHA256SUMS contains the archive checksum. Minecraft game files are downloaded or prepared at runtime.
           NOTES
-          options=(--latest=false)
-          if [[ "$VERSION" == *-* ]]; then options+=(--prerelease); fi
+          if [[ -f "docs/releases/elyhorizon-$VERSION.md" ]]; then
+            cp "docs/releases/elyhorizon-$VERSION.md" notes.md
+          fi
+          options=(--latest)
+          if [[ "$VERSION" == *-* ]]; then options=(--latest=false --prerelease); fi
           gh release create "$TAG" dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.AppImage dist/*.flatpak dist/*.dmg dist/SHA256SUMS --verify-tag \
-            --title "Elyhorizon $VERSION" --notes-file notes.md --draft "${options[@]}"
+            --title "ELYHorizon $VERSION" --notes-file notes.md --draft "${options[@]}"
           gh release edit "$TAG" --draft=false "${options[@]}"

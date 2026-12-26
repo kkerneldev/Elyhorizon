@@ -25,6 +25,13 @@ fn redirect_in(cmd: Command, root: &Path) -> Command {
     if value(&cmd, SOURCE).is_none() || value(&cmd, SLOT).is_some() {
         return cmd;
     }
+    // A bundled fork client already has a stable installed path. Staging SOURCE's
+    // client instead would replace it with upstream and lose its account provider.
+    if Path::new(cmd.get_program())
+        != Path::new(value(&cmd, SOURCE).expect("checked above")).join(crate::backend::CLIENT)
+    {
+        return cmd;
+    }
     let home = value(&cmd, "HORIZON_HOME")
         .map(Path::new)
         .or(cmd.get_current_dir())
@@ -299,6 +306,38 @@ mod tests {
             missing.is_empty(),
             "units the game cannot lease: {missing:?}"
         );
+    }
+
+    #[test]
+    fn bundled_client_is_not_replaced_by_the_versions_client() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("version");
+        let bundle = root.path().join("bundle");
+        fs::create_dir_all(&source).unwrap();
+        fs::create_dir_all(&bundle).unwrap();
+        fs::write(
+            source.join(crate::backend::CLIENT),
+            "not the bundled client",
+        )
+        .unwrap();
+        let client = bundle.join(crate::backend::CLIENT);
+        fs::copy(
+            Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32/cmd.exe"),
+            &client,
+        )
+        .unwrap();
+        let mut cmd = Command::new(&client);
+        cmd.current_dir(root.path())
+            .args(["/D", "/C", "echo %HORIZON_PLAYER_NAME%"])
+            .env("HORIZON_PLAYER_NAME", "ElyPlayer");
+        crate::run_leases::mark(&mut cmd, &source);
+        let slots = root.path().join("run");
+        let mut cmd = redirect_in(cmd, &slots);
+        let _guard = prepare_in(&cmd, &slots).unwrap();
+        crate::process::hide_console(&mut cmd);
+        let output = cmd.output().unwrap();
+        assert!(output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ElyPlayer");
     }
 
     #[test]

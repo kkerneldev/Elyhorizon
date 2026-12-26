@@ -21,10 +21,10 @@ use std::path::{Path, PathBuf};
 use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
 use winreg::RegKey;
 
-pub const APP_NAME: &str = "Elyhorizon";
+pub const APP_NAME: &str = "ELYHorizon";
 const BINARY: &str = "horizon-launcher.exe";
-const PUBLISHER: &str = "Elyhorizon";
-const ABOUT_URL: &str = horizon_addresses::LAUNCHER_ABOUT;
+const PUBLISHER: &str = "ELYHorizon";
+const ABOUT_URL: &str = horizon_addresses::ELYHORIZON_ABOUT;
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Elyhorizon";
 const OWN_KEY: &str = r"Software\Elyhorizon\Launcher";
 const ASIDE_PREFIX: &str = "horizon-launcher-uninstall-";
@@ -89,7 +89,10 @@ pub fn is_setup_exe() -> bool {
     backend::exe_path()
         .file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|s| s.to_ascii_lowercase().starts_with("horizon-launcher-setup"))
+        .is_some_and(|s| {
+            let name = s.to_ascii_lowercase();
+            name.starts_with("elyhorizon-setup") || name.starts_with("horizon-launcher-setup")
+        })
 }
 
 /// The window to open instead of the launcher: the wizard for the setup exe started without
@@ -493,7 +496,9 @@ fn remove_data_and_builds(
 /// Takes the install away. Returns what could not be removed (a file in use, say).
 pub fn uninstall(remove_data: bool, progress: impl Fn(Step, f32)) -> Result<Vec<String>, String> {
     let dir = registered()
-        .ok_or("Horizon Launcher is not installed for this account.")?
+        .ok_or(crate::i18n::tr(
+            "ELYHorizon is not installed for this account.",
+        ))?
         .dir;
     close_running_launchers(&progress);
     clean_aside(&dir);

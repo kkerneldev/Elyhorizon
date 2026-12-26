@@ -289,7 +289,7 @@ impl Setup {
                 body = body
                     .child(
                         text(night::UI, c(n.ink_soft)).child(
-                            tr("Installs Elyhorizon for this account. No administrator needed.")
+                            tr("Installs ELYHorizon for this account. No administrator needed.")
                                 .to_string(),
                         ),
                     )
@@ -344,7 +344,7 @@ impl Setup {
             Stage::Welcome => {
                 body = body
                     .child(text(night::UI, c(n.ink_soft)).child(
-                        tr("Removes Elyhorizon from this computer. Your worlds and the game's folder stay.")
+                        tr("Removes ELYHorizon from this computer. Your worlds and the game's folder stay.")
                             .to_string(),
                     ))
                     .child(self.toggle(
@@ -383,8 +383,8 @@ impl Setup {
             }
             Stage::Done { left } => {
                 let said = match self.mode {
-                    Mode::Install => tr("Elyhorizon is installed.").to_string(),
-                    Mode::Uninstall => tr("Elyhorizon was removed.").to_string(),
+                    Mode::Install => tr("ELYHorizon is installed.").to_string(),
+                    Mode::Uninstall => tr("ELYHorizon was removed.").to_string(),
                 };
                 body = body.child(text(night::TITLE, c(n.ink)).child(said));
                 if !left.is_empty() {
@@ -405,7 +405,7 @@ impl Setup {
                 if self.mode == Mode::Install {
                     body = body.child(
                         div().flex().items_center().justify_end().child(
-                            crate::button("launch", tr("Launch Elyhorizon"), Kind::Primary, &t)
+                            crate::button("launch", tr("Launch ELYHorizon"), Kind::Primary, &t)
                                 .on_click(
                                     cx.listener(|this, _: &ClickEvent, _, cx| this.launch(cx)),
                                 ),
@@ -433,7 +433,7 @@ impl Setup {
             .flex()
             .flex_col()
             .gap(px(18.))
-            .child(text(night::DISPLAY, c(n.ink)).child(tr("Elyhorizon")))
+            .child(text(night::DISPLAY, c(n.ink)).child(tr("ELYHorizon")))
             .child(body)
     }
 }
