@@ -47,6 +47,12 @@ pub const ELY_TEXTURE_URIS: [&str; 8] = [
     "http://textures.minecraft.net/texture/{textureId}",
 ];
 
+fn is_ely_texture_url(url: &str) -> bool {
+    ELY_TEXTURE_URIS[..6]
+        .iter()
+        .any(|prefix| url.starts_with(prefix))
+}
+
 /// `MinecraftServicesDiscoveryService`'s valid texture URIs: the discovery
 /// document's `profiles` / `getTexture` `validUris`, which
 /// `MinecraftServicesSessionService.isAllowedTextureDomain` checks texture URLs
@@ -1060,7 +1066,11 @@ pub fn lookup(
             Download::Ready => {}
         }
     }
-    if state != Download::Ready || require_secure && !textures.signed {
+    if state != Download::Ready
+        || require_secure
+            && !textures.signed
+            && !textures.skin.as_deref().is_some_and(is_ely_texture_url)
+    {
         return None;
     }
     skin
@@ -1592,6 +1602,7 @@ mod tests {
         let value = encoded("https://ely.by/storage/skins/test.png");
         let textures = super::unpack(&value, super::Signature::Unsigned, &super::ELY_TEXTURE_URIS);
         assert!(textures.slim && textures.skin.is_some() && textures.cape.is_some());
+        assert!(super::lookup(&textures, true, |_, _| super::Download::Ready).is_some());
         assert!(
             super::unpack(&value, super::Signature::Unsigned, &super::TEXTURE_URIS)
                 .skin

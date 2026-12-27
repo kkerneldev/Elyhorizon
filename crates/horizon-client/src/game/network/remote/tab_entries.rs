@@ -30,14 +30,14 @@ impl Remote {
         // The textures live rendering draws on them (`update_remote_skins`): the server's, with
         // the account's own filling the skin or cape the server names none of. The launcher's
         // offline skin and cape are images with no URL to keep.
-        let account = match &self.own_profile {
-            OwnProfile::Done(Some(t)) => Some(t),
-            _ => None,
+        let (account, prefer_account_skin) = match &self.own_profile {
+            OwnProfile::Done { ely, textures } => (textures.as_ref(), *ely),
+            _ => (None, false),
         };
         let textures = match (self.skin_textures.get(&self.profile), account) {
             (Some(server), Some(account)) => {
                 let mut textures = server.clone();
-                super::skins::fill_from_account(&mut textures, account);
+                super::skins::fill_from_account(&mut textures, account, prefer_account_skin);
                 Some(textures)
             }
             (Some(textures), None) | (None, Some(textures)) => Some(textures.clone()),

@@ -130,24 +130,28 @@ impl Game<'_> {
         match &mut r.own_profile {
             OwnProfile::Idle => {
                 let Some(auth) = auth else {
-                    r.own_profile = OwnProfile::Done(None);
+                    r.own_profile = OwnProfile::Done {
+                        ely: false,
+                        textures: None,
+                    };
                     return;
                 };
+                let ely = auth.is_ely();
                 let (send, recv) = std::sync::mpsc::channel();
                 std::thread::Builder::new()
                     .name("Own profile".into())
                     .spawn(move || {
-                        let _ = send.send(horizon_client::auth::own_textures(auth.as_ref()));
+                        let _ = send.send((ely, horizon_client::auth::own_textures(auth.as_ref())));
                     })
                     .ok();
                 r.own_profile = OwnProfile::Fetching(recv);
             }
             OwnProfile::Fetching(recv) => {
-                if let Ok(own) = recv.try_recv() {
-                    r.own_profile = OwnProfile::Done(own);
+                if let Ok((ely, textures)) = recv.try_recv() {
+                    r.own_profile = OwnProfile::Done { ely, textures };
                 }
             }
-            OwnProfile::Done(_) => {}
+            OwnProfile::Done { .. } => {}
         }
     }
     /// `PlayerInfo.getSkin` for every player entity, including NPCs that are
@@ -205,16 +209,16 @@ impl Game<'_> {
             &r.skin_textures,
             &mut r.level_player_textures,
         );
-        let own = match &r.own_profile {
-            OwnProfile::Done(Some(t)) => Some(t.clone()),
-            _ => None,
+        let (own, own_is_ely) = match &r.own_profile {
+            OwnProfile::Done { ely, textures } => (textures.clone(), *ely),
+            _ => (None, false),
         };
-        // Minecraft.profileFuture: the signed-in account's active skin and cape
-        // from `/minecraft/profile` when the server sent none (single player) or
-        // only a skin without the equipped cape.
+        // Minecraft.profileFuture: the signed-in account's active skin and cape. Ely.by's
+        // active profile is authoritative for the local player, even if the integrated server
+        // retained an older texture property.
         if let Some(own) = own.filter(|_| !replay) {
             if let Some((_, t)) = entries.iter_mut().find(|(u, _)| *u == local) {
-                fill_from_account(t, &own);
+                fill_from_account(t, &own, own_is_ely);
             } else if own.skin.is_some() || own.cape.is_some() {
                 entries.retain(|(u, _)| *u != local);
                 entries.push((local, own));
@@ -508,14 +512,14 @@ impl Game<'_> {
     }
 }
 
-/// `Minecraft.profileFuture`: where the server's textures for the local player name no skin
-/// (single player sends none) or no cape, the signed-in account's own fill them in, the skin
-/// with its model. What live rendering draws, and so what a recording keeps of the player.
+/// Fill missing server textures from the account; Ely.by's current local skin can replace a stale
+/// property. What live rendering draws, and so what a recording keeps of the player.
 pub(super) fn fill_from_account(
     textures: &mut horizon_client::skins::Textures,
     account: &horizon_client::skins::Textures,
+    prefer_account_skin: bool,
 ) {
-    if textures.skin.is_none() {
+    if (prefer_account_skin && account.skin.is_some()) || textures.skin.is_none() {
         textures.skin = account.skin.clone();
         if account.skin.is_some() {
             textures.slim = account.slim;
@@ -545,7 +549,7 @@ mod tests {
             slim: true,
             ..Textures::default()
         };
-        fill_from_account(&mut textures, &account);
+        fill_from_account(&mut textures, &account, false);
         assert_eq!(textures.skin.as_deref(), Some("server-skin"));
         assert!(textures.slim);
         assert_eq!(textures.cape.as_deref(), Some("account-cape"));
@@ -556,9 +560,26 @@ mod tests {
             cape: Some("server-cape".into()),
             ..Textures::default()
         };
-        fill_from_account(&mut textures, &account);
+        fill_from_account(&mut textures, &account, false);
         assert_eq!(textures.skin.as_deref(), Some("account-skin"));
         assert!(!textures.slim);
         assert_eq!(textures.cape.as_deref(), Some("server-cape"));
+    }
+
+    #[test]
+    fn the_ely_account_skin_replaces_a_stale_local_profile_skin() {
+        let account = Textures {
+            skin: Some("current-ely-skin".into()),
+            slim: true,
+            ..Textures::default()
+        };
+        let mut textures = Textures {
+            skin: Some("stale-local-skin".into()),
+            slim: false,
+            ..Textures::default()
+        };
+        fill_from_account(&mut textures, &account, true);
+        assert_eq!(textures.skin.as_deref(), Some("current-ely-skin"));
+        assert!(textures.slim);
     }
 }

@@ -479,8 +479,11 @@ pub(super) enum ServicesKeys {
 /// The signed-in account's `/minecraft/profile` fetch after joining.
 enum OwnProfile {
     Idle,
-    Fetching(std::sync::mpsc::Receiver<Option<horizon_client::skins::Textures>>),
-    Done(Option<horizon_client::skins::Textures>),
+    Fetching(std::sync::mpsc::Receiver<(bool, Option<horizon_client::skins::Textures>)>),
+    Done {
+        ely: bool,
+        textures: Option<horizon_client::skins::Textures>,
+    },
 }
 
 pub(super) struct Remote {

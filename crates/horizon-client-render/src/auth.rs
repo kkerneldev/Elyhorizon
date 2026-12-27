@@ -760,6 +760,14 @@ mod tests {
             endpoint(&doc, "session", "verify").as_deref(),
             Some("https://authserver.ely.by/session/hasJoined")
         );
+        assert_eq!(
+            endpoint(&doc, "profiles", "getByName").as_deref(),
+            Some("https://authserver.ely.by/api/users/profiles/minecraft/{name}")
+        );
+        assert_eq!(
+            endpoint(&doc, "session", "getProfileById").as_deref(),
+            Some("https://authserver.ely.by/session/profile/{profileId}")
+        );
         assert!(endpoint(&doc, "player", "getCertificates").is_none());
     }
 
