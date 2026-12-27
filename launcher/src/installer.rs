@@ -655,7 +655,7 @@ mod tests {
     fn the_install_folder_is_always_ours() {
         assert_eq!(
             folder_for(Path::new(r"C:\Games")),
-            PathBuf::from(r"C:\Games\Elyhorizon")
+            PathBuf::from(r"C:\Games\ELYHorizon")
         );
         assert_eq!(
             folder_for(Path::new(r"C:\Games\elyhorizon")),
