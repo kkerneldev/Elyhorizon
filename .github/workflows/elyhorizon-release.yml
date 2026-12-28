@@ -15,7 +15,7 @@ on:
         type: boolean
         default: true
       windows_only:
-        description: Build only the Windows test artifact (requires publish=false)
+        description: Build and package Windows only, without tests (requires publish=false)
         type: boolean
         default: false
 
@@ -89,6 +89,7 @@ jobs:
         with:
           python-version: '3.13'
       - name: Test offline release validators
+        if: '!inputs.windows_only || inputs.publish'
         run: python -m unittest tests.test_ely_oauth_release tests.test_launcher_package
       - name: Require a valid public Ely.by Desktop registration
         run: python tools/check_ely_oauth.py
@@ -105,8 +106,10 @@ jobs:
       - name: Check public files
         run: python tools/check_public_tree.py
       - name: Test launcher
+        if: '!inputs.windows_only || inputs.publish'
         run: cargo test --manifest-path launcher/Cargo.toml --release --locked --lib --bins
       - name: Test game authentication
+        if: '!inputs.windows_only || inputs.publish'
         # The renderer test binary exceeds hosted Windows memory with release LTO.
         # Keep release optimization for shipped binaries, not the test harness.
         run: cargo test --profile fast --locked -p horizon-client-render --no-default-features --lib auth::tests
@@ -115,6 +118,7 @@ jobs:
       - name: Build matching Horizon client
         run: cargo build --profile $env:GAME_PROFILE --locked -p horizon-game --bin horizon-client
       - name: Check Windows runtime dependencies
+        if: '!inputs.windows_only || inputs.publish'
         run: |
           python tools/check_imports.py launcher/target/release/horizon-launcher.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -146,6 +150,7 @@ jobs:
           & $compiler "/DAppVersion=$env:VERSION" "/DNumericVersion=$numeric" "/DPayloadDir=$payload" "/DBuildOutputDir=$output" packaging/windows/elyhorizon.iss
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Verify installer and uninstaller
+        if: '!inputs.windows_only || inputs.publish'
         env:
           VERSION: ${{ steps.version.outputs.version }}
         run: |
