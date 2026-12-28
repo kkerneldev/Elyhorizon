@@ -2983,6 +2983,11 @@ fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>
         ..GameSession::default()
     };
     if let Some((account, secrets)) = pass.session {
+        if account.is_ely() {
+            if let Some(api) = crate::wardrobe::Service::ely_api() {
+                out.env.push(("HORIZON_COSMETICS_API", api));
+            }
+        }
         if let Some((path, model)) =
             crate::heads::ely_skin(&account, &crate::backend::data_dir().join("profile-heads"))
         {

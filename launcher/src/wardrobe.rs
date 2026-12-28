@@ -441,6 +441,25 @@ pub struct Service {
 }
 
 impl Service {
+    /// The Ely.by service is enabled by default. `0` keeps the public-only preview.
+    pub fn ely_api() -> Option<String> {
+        if std::env::var("HORIZON_COSMETICS_ELY").as_deref() == Ok("0") {
+            return None;
+        }
+        let api = std::env::var("HORIZON_COSMETICS_API")
+            .unwrap_or_else(|_| horizon_addresses::ELY_COSMETICS_API.to_owned());
+        url::Url::parse(&api)
+            .is_ok_and(|url| url.scheme() == "https")
+            .then_some(api)
+    }
+
+    pub fn for_account(uuid: &str) -> Self {
+        if let Some(api) = uuid.starts_with("ely:").then(Self::ely_api).flatten() {
+            return Self::at(&api);
+        }
+        Self::live()
+    }
+
     /// The service the game asks too (`HORIZON_COSMETICS_API` overrides it).
     pub fn live() -> Self {
         Self::at(

@@ -199,23 +199,22 @@ impl BodyMotion for Played {
 }
 
 impl Launcher {
+    fn shop_browse_only(&self) -> bool {
+        self.accounts.selected().is_some_and(account::Account::is_ely)
+    }
+
     pub(crate) fn shop_page(&mut self, cx: &mut Context<Self>) -> Div {
         let page = div().flex().flex_col().gap(px(28.));
+        let browse_only = self.shop_browse_only();
         let title = ui::page_head(
             tr("Shop"),
-            tr("Try cosmetics on here. You pay on playhorizon.dev."),
+            if browse_only {
+                tr("Browse and try on cosmetics. Purchases are unavailable for Ely.by accounts.")
+            } else {
+                tr("Try cosmetics on here. You pay on playhorizon.dev.")
+            },
         )
         .mb(px(0.));
-        if self
-            .accounts
-            .selected()
-            .is_some_and(account::Account::is_ely)
-        {
-            return page.child(ui::page_head(
-                tr("Shop"),
-                tr("With Ely.by, you can try on cosmetics in the Wardrobe."),
-            ));
-        }
         if self.wardrobe.is_none() && self.wardrobe_account().is_none() {
             return page.child(title).child(self.wardrobe_sign_in(cx));
         }
@@ -225,18 +224,31 @@ impl Launcher {
         if std::mem::take(&mut self.shop.find_soon) {
             self.shop_find(cx);
         }
-        let viewer = self.shop_dress(cx);
         let Some(w) = self.wardrobe.as_ref() else {
             return page.child(title);
         };
-        let (me, c) = match (&w.saved.me, &w.saved.catalogue, &w.status) {
-            (_, _, Status::Offline | Status::Failed(_)) => {
-                return page.child(title).child(self.shop_failed(cx))
-            }
-            (Some(me), Some(c), _) => (me.clone(), c.clone()),
-            // The first answer is on its way.
+        if matches!(w.status, Status::Offline | Status::Failed(_))
+            && (!browse_only || w.saved.catalogue.is_none())
+        {
+            return page.child(title).child(self.shop_failed(cx));
+        }
+        let Some(c) = w.saved.catalogue.clone() else {
+            return page.child(title);
+        };
+        let me = match (w.saved.me.as_ref(), self.accounts.selected()) {
+            (Some(me), _) => me.clone(),
+            (None, Some(account)) if browse_only => Me {
+                uuid: account.profile_uuid().into(),
+                name: account.name.clone(),
+                owned: Vec::new(),
+                equipped: w.preview.clone().unwrap_or_default(),
+                visible: true,
+                claim: c.claim.clone(),
+                purchases: Vec::new(),
+            },
             _ => return page.child(title),
         };
+        let viewer = self.shop_dress(&me, &c, cx);
         let offered = rules::currencies(&c);
         if !(self.shop.currency.as_ref()).is_some_and(|x| offered.contains(x)) {
             let locale = sys_locale::get_locale();
@@ -249,7 +261,7 @@ impl Launcher {
             .justify_between()
             .gap(px(24.))
             .child(title)
-            .child(self.shop_currencies(&c, &currency, cx));
+            .when(!browse_only, |d| d.child(self.shop_currencies(&c, &currency, cx)));
         let body = match self.shop.selected.clone() {
             Some(id) => self.shop_open(&id, &me, &c, &currency, viewer, cx),
             None => self.shop_front(&me, &c, &currency, cx),
@@ -400,9 +412,13 @@ impl Launcher {
     /// The player in 3D wearing what is tried on, handed to the view when that changed (after
     /// this frame, as the Wardrobe does: the page never reads the view while it renders). An
     /// emote tried on plays, again each time it ends.
-    fn shop_dress(&mut self, cx: &mut Context<Self>) -> Option<gpui::Entity<Viewer>> {
+    fn shop_dress(
+        &mut self,
+        me: &Me,
+        c: &Catalogue,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Entity<Viewer>> {
         let w = self.wardrobe.as_ref()?;
-        let (me, c) = (w.saved.me.as_ref()?, w.saved.catalogue.as_ref()?);
         let worn = self.shop_tried(me, c);
         let (skin, slim) = w.skin.clone().unwrap_or_else(|| (stand_in_skin(), false));
         let emote = worn.get("emote").cloned();
@@ -645,6 +661,7 @@ impl Launcher {
         cx: &mut Context<Self>,
     ) -> Div {
         let lang = game_language();
+        let browse_only = self.shop_browse_only();
         let owned: HashSet<String> = me.owned.iter().cloned().collect();
         let hero_id = hero(c).map(|s| s.id.clone());
         let mut out = div().flex().flex_col().gap(px(32.));
@@ -653,7 +670,7 @@ impl Launcher {
         }
         // The looks: every other set on sale.
         let looks: Vec<String> = (c.sets.iter())
-            .filter(|s| !s.prices.is_empty() && Some(&s.id) != hero_id.as_ref())
+            .filter(|s| (browse_only || !s.prices.is_empty()) && Some(&s.id) != hero_id.as_ref())
             .map(|s| s.id.clone())
             .collect();
         let tiles = (looks.iter())
@@ -677,7 +694,7 @@ impl Launcher {
         groups.push((None, None));
         for (group, name) in groups {
             let entries: Vec<(String, String)> = (c.items.iter())
-                .filter(|e| !e.prices.is_empty() && Some(e.id.as_str()) != badge)
+                .filter(|e| (browse_only || !e.prices.is_empty()) && Some(e.id.as_str()) != badge)
                 .filter(|e| match (group, e.collection.as_deref()) {
                     (Some(g), Some(of)) => g == of,
                     (None, of) => of.is_none_or(|of| !known.contains(of)),
@@ -716,7 +733,9 @@ impl Launcher {
             let price = self.shop_price(&s.item, c, &owned, currency);
             last.push(self.shop_tile(&s.item, TILE, TILE_PICTURE, "name_tag", c, me, price, cx));
         }
-        let any_sold = hero_id.is_some() || c.items.iter().any(|e| !e.prices.is_empty());
+        let any_sold = hero_id.is_some()
+            || !looks.is_empty()
+            || c.items.iter().any(|e| browse_only || !e.prices.is_empty());
         if !any_sold && last.is_empty() {
             return out.child(
                 ui::text(14., FontWeight::NORMAL, ink::BODY)
@@ -748,7 +767,8 @@ impl Launcher {
         let opened = id.to_owned();
         // What the account owns already has nothing to buy: "Owned" alone.
         let buy = (!rules::owns(id, c, owned)).then(|| {
-            button("shop-hero-buy", "Buy", Kind::Primary, &t).on_click(cx.listener(
+            let label = if self.shop_browse_only() { "Preview" } else { "Buy" };
+            button("shop-hero-buy", label, Kind::Primary, &t).on_click(cx.listener(
                 move |this, _: &ClickEvent, _, cx| {
                     this.shop.selected = Some(open.clone());
                     this.shop.said = None;
@@ -907,10 +927,12 @@ impl Launcher {
                     .line_height(px(21.))
                     .child(l)
             }));
-        about_it = match id {
-            FOUNDER_SET => about_it.children(self.shop_founder(me, cx)),
-            _ => about_it.child(self.shop_buy(id, me, c, currency, cx)),
-        };
+        if !self.shop_browse_only() {
+            about_it = match id {
+                FOUNDER_SET => about_it.children(self.shop_founder(me, cx)),
+                _ => about_it.child(self.shop_buy(id, me, c, currency, cx)),
+            };
+        }
         // A look's or the pack's items.
         let pieces = unpack(id, c, me);
         if pieces.len() > 1 {

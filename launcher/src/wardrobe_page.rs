@@ -438,12 +438,7 @@ impl Launcher {
         }
         let resources = self.game_resources();
         let keep = self.wardrobe.take().filter(|w| w.uuid == account.uuid);
-        let preview = account.is_ely()
-            && (std::env::var("HORIZON_COSMETICS_ELY").as_deref() != Ok("1")
-                || !std::env::var("HORIZON_COSMETICS_API")
-                    .ok()
-                    .and_then(|url| url::Url::parse(&url).ok())
-                    .is_some_and(|url| url.scheme() == "https"));
+        let preview = account.is_ely() && Service::ely_api().is_none();
         let saved = if preview {
             Saved {
                 catalogue: keep.as_ref().and_then(|w| w.saved.catalogue.clone()),
@@ -480,7 +475,7 @@ impl Launcher {
         });
         let uuid = account.uuid.clone();
         let task = cx.background_executor().spawn(async move {
-            let service = Service::live();
+            let service = Service::for_account(&account.uuid);
             let mut trip = Trip {
                 saved,
                 items: HashMap::new(),
@@ -606,7 +601,7 @@ impl Launcher {
             Err(Error::Offline) => Status::Offline,
             Err(Error::Account(e)) => Status::Account(tr(&e).into()),
             Err(e) => {
-                let host = Service::live().host().to_owned();
+                let host = Service::for_account(&w.uuid).host().to_owned();
                 let code = match e {
                     Error::Service(c) => c.to_string(),
                     other => format!("{other:?}"),
@@ -701,7 +696,7 @@ impl Launcher {
         let (uuid, mut saved) = (w.uuid.clone(), w.saved.clone());
         let wait_for = uuid.clone();
         let task = cx.background_executor().spawn(async move {
-            let result = Service::live().sync(&session, &mut saved);
+            let result = Service::for_account(&uuid).sync(&session, &mut saved);
             if let Err(e) = saved.save(&dir(), &uuid) {
                 eprintln!("Horizon: the outfit is not saved: {e}");
             }

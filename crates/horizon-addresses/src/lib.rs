@@ -60,6 +60,8 @@ pub const MODPACK_DOWNLOAD_HOSTS: &[&str] = &[
 /// The cosmetics service: cosmetics, emotes, "Show me as a Horizon player"
 /// (`HORIZON_COSMETICS_API` overrides it).
 pub const COSMETICS_API: &str = "https://cosmetics.playhorizon.dev";
+/// ELYHorizon wardrobe sync for Ely.by accounts.
+pub const ELY_COSMETICS_API: &str = "https://elyhoricosm.lcereborn.xyz";
 
 /// The telemetry ingest server (`crates/horizon-telemetry-server`): opt-in telemetry, the
 /// "I'm playing" ping, benchmark uploads (`HORIZON_TELEMETRY_URL` overrides it).

@@ -53,8 +53,9 @@ type session struct {
 }
 
 type outfit struct {
-	Item   string `json:"item,omitempty"`
-	Hidden bool   `json:"hidden,omitempty"`
+	Items  map[string]string `json:"items,omitempty"`
+	Item   string            `json:"item,omitempty"`
+	Hidden bool              `json:"hidden,omitempty"`
 }
 
 type worn struct {
@@ -68,10 +69,22 @@ type service struct {
 	upstream, ely, stateFile string
 	trial                    item
 	slot                     string
+	items                    map[string]item
+	slots                    map[string]string
+	owned                    []string
 	mu                       sync.Mutex
 	challenges               map[string]time.Time
 	sessions                 map[string]session
 	outfits                  map[string]outfit
+}
+
+func validSlot(slot string) bool {
+	switch slot {
+	case "head", "back", "torso", "shoulder", "companion", "trail", "aura", "name_tag", "emote":
+		return true
+	default:
+		return false
+	}
 }
 
 func main() {
@@ -120,17 +133,40 @@ func (s *service) load(trial string) error {
 			Slot string `json:"slot"`
 		} `json:"items"`
 	}
+	s.items = make(map[string]item)
+	s.slots = make(map[string]string)
 	if err := s.fetch(context.Background(), http.MethodGet, s.upstream+"/v1/catalogue", nil, &catalogue); err != nil {
 		return err
 	}
 	for _, entry := range catalogue.Items {
+		if !plain.MatchString(entry.ID) || !plain.MatchString(entry.Hash) {
+			continue
+		}
+		s.items[entry.ID] = entry.item
+		s.slots[entry.ID] = entry.Slot
+		s.owned = append(s.owned, entry.ID)
 		if entry.ID == trial && plain.MatchString(entry.Hash) {
 			switch entry.Slot {
-			case "head", "back", "torso", "shoulder", "companion", "trail", "aura", "name_tag":
+			case "head", "back", "torso", "shoulder", "companion", "trail", "aura", "name_tag", "emote":
 				s.trial, s.slot = entry.item, entry.Slot
-				return nil
 			}
 		}
+	}
+	if s.trial.ID != "" {
+		for id, saved := range s.outfits {
+			if saved.Item == "" {
+				continue
+			}
+			if saved.Items == nil {
+				saved.Items = make(map[string]string)
+			}
+			if saved.Items[s.slot] == "" && saved.Item == s.trial.ID {
+				saved.Items[s.slot] = saved.Item
+			}
+			saved.Item = ""
+			s.outfits[id] = saved
+		}
+		return nil
 	}
 	return fmt.Errorf("trial item %q is missing or cannot be equipped", trial)
 }
@@ -335,11 +371,19 @@ func (s *service) account(w http.ResponseWriter, r *http.Request) {
 		if !read(w, r, &equip) {
 			return
 		}
-		if equip.Slot != s.slot {
+		if json.Unmarshal(equip.Item, &nextItem) != nil {
+			fail(w, http.StatusBadRequest, "invalid_item")
+			return
+		}
+		if string(equip.Item) != "null" && s.slots[nextItem] != equip.Slot {
+			fail(w, http.StatusForbidden, "not_owned")
+			return
+		}
+		if !validSlot(equip.Slot) {
 			fail(w, http.StatusBadRequest, "wrong_slot")
 			return
 		}
-		if json.Unmarshal(equip.Item, &nextItem) != nil || (string(equip.Item) != "null" && nextItem != s.trial.ID) {
+		if string(equip.Item) != "null" && s.items[nextItem].ID == "" {
 			fail(w, http.StatusForbidden, "not_owned")
 			return
 		}
@@ -359,7 +403,14 @@ func (s *service) account(w http.ResponseWriter, r *http.Request) {
 		if visibility.Visible != nil {
 			next.Hidden = !*visibility.Visible
 		} else {
-			next.Item = nextItem
+			if next.Items == nil {
+				next.Items = make(map[string]string)
+			}
+			if string(equip.Item) == "null" {
+				delete(next.Items, equip.Slot)
+			} else {
+				next.Items[equip.Slot] = nextItem
+			}
 		}
 		if err := s.save(player.ID, next); err != nil {
 			log.Printf("save outfits: %v", err)
@@ -367,11 +418,16 @@ func (s *service) account(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	equipped := map[string]string{}
+	equipped := make(map[string]string, len(next.Items)+1)
+	for slot, id := range next.Items {
+		if s.slots[id] == slot {
+			equipped[slot] = id
+		}
+	}
 	if next.Item == s.trial.ID {
 		equipped[s.slot] = next.Item
 	}
-	reply(w, http.StatusOK, map[string]any{"uuid": player.ID, "name": player.Name, "owned": []string{s.trial.ID},
+	reply(w, http.StatusOK, map[string]any{"uuid": player.ID, "name": player.Name, "owned": s.owned,
 		"equipped": equipped, "visible": !next.Hidden, "claim": map[string]any{"state": "closed", "items": []string{}}})
 }
 
@@ -446,10 +502,23 @@ func (s *service) getWorn(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	for _, id := range in.Players {
 		if outfit, ok := s.outfits[id]; ok {
-			if outfit.Hidden || outfit.Item != s.trial.ID {
+			if outfit.Hidden {
 				delete(answer.Players, id)
 			} else {
-				answer.Players[id] = []item{s.trial}
+				wornItems := make([]item, 0, len(outfit.Items)+1)
+				for slot, itemID := range outfit.Items {
+					if slot != "emote" && s.slots[itemID] == slot {
+						wornItems = append(wornItems, s.items[itemID])
+					}
+				}
+				if outfit.Item == s.trial.ID {
+					wornItems = append(wornItems, s.trial)
+				}
+				if len(wornItems) > 0 {
+					answer.Players[id] = wornItems
+				} else {
+					delete(answer.Players, id)
+				}
 			}
 		}
 	}

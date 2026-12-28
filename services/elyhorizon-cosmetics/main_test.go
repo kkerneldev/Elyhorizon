@@ -29,7 +29,7 @@ func TestElyOutfit(t *testing.T) {
 			}
 			fmt.Fprintf(w, `{"id":%q,"name":"Player"}`, player)
 		case "/v1/catalogue":
-			fmt.Fprint(w, `{"items":[{"id":"trial_hat","hash":"a1","slot":"head"}]}`)
+			fmt.Fprint(w, `{"items":[{"id":"trial_hat","hash":"a1","slot":"head"},{"id":"trial_cape","hash":"c3","slot":"back"},{"id":"trial_emote","hash":"e4","slot":"emote"}]}`)
 		case "/v1/worn":
 			fmt.Fprintf(w, `{"ttl":300,"players":{%q:[{"id":"other_hat","hash":"b2"}]},"horizon":[%q]}`, other, other)
 		default:
@@ -83,9 +83,18 @@ func TestElyOutfit(t *testing.T) {
 	if signed.UUID != player || signed.Session == "" {
 		t.Fatalf("invalid login: %s", auth.Body)
 	}
+	me := call(s, "GET", "/v1/me", "", signed.Session, 200)
+	var account struct {
+		Owned []string `json:"owned"`
+	}
+	if err := json.Unmarshal(me.Body.Bytes(), &account); err != nil || len(account.Owned) != 3 {
+		t.Fatalf("catalogue items not granted: %s", me.Body)
+	}
 	call(s, "POST", "/v1/auth/finish", finish, "", 401)
 	call(s, "PUT", "/v1/equipped", `{"slot":"head","item":"other_hat"}`, signed.Session, 403)
 	call(s, "PUT", "/v1/equipped", equip, signed.Session, 200)
+	call(s, "PUT", "/v1/equipped", `{"slot":"back","item":"trial_cape"}`, signed.Session, 200)
+	call(s, "PUT", "/v1/equipped", `{"slot":"emote","item":"trial_emote"}`, signed.Session, 200)
 	players := fmt.Sprintf(`{"players":[%q,%q]}`, player, other)
 	check := func(s *service, visible bool) {
 		t.Helper()
@@ -96,7 +105,11 @@ func TestElyOutfit(t *testing.T) {
 		}
 		local, exists := answer.Players[player]
 		remote := answer.Players[other]
-		if exists != visible || (visible && (len(local) != 1 || local[0].ID != "trial_hat" || local[0].Hash != "a1")) ||
+		found := map[string]string{}
+		for _, item := range local {
+			found[item.ID] = item.Hash
+		}
+		if exists != visible || (visible && (len(local) != 2 || found["trial_hat"] != "a1" || found["trial_cape"] != "c3" || found["trial_emote"] != "")) ||
 			len(remote) != 1 || remote[0].ID != "other_hat" || len(answer.Horizon) != 1 || answer.Horizon[0] != other {
 			t.Fatalf("unexpected public outfit: %s", response.Body)
 		}
