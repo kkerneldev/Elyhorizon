@@ -206,6 +206,16 @@ impl Launcher {
             tr("Try cosmetics on here. You pay on playhorizon.dev."),
         )
         .mb(px(0.));
+        if self
+            .accounts
+            .selected()
+            .is_some_and(account::Account::is_ely)
+        {
+            return page.child(ui::page_head(
+                tr("Shop"),
+                tr("With Ely.by, you can try on cosmetics in the Wardrobe."),
+            ));
+        }
         if self.wardrobe.is_none() && self.wardrobe_account().is_none() {
             return page.child(title).child(self.wardrobe_sign_in(cx));
         }

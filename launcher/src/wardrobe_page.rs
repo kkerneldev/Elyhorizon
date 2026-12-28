@@ -21,7 +21,7 @@ use horizon_cosmetics::{Item, Slot, Texture};
 use horizon_launcher::wardrobe::{Catalogue, Change, ClaimState, Error, Saved, Service, Session};
 use horizon_theme::glass::{fill, ink, radius};
 use servers_page::Field;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 mod marks;
@@ -61,9 +61,11 @@ enum Status {
 }
 
 pub(super) struct Wardrobe {
-    /// The Microsoft account it is for.
+    /// The account it is for.
     uuid: String,
     saved: Saved,
+    /// Ely.by try-ons are kept in the viewer only.
+    preview: Option<BTreeMap<String, String>>,
     items: HashMap<String, Arc<Item>>,
     session: Option<Arc<Session>>,
     /// The skin and whether its arms are slim.
@@ -80,6 +82,14 @@ pub(super) struct Wardrobe {
     /// The pointer turns the view (pressed in it, not let go yet).
     dragging: bool,
     toast: Option<(String, Instant)>,
+}
+
+impl Wardrobe {
+    fn equipped(&self) -> Option<&BTreeMap<String, String>> {
+        self.preview
+            .as_ref()
+            .or_else(|| self.saved.me.as_ref().map(|me| &me.equipped))
+    }
 }
 
 /// What a background trip to the service brings back.
@@ -114,7 +124,8 @@ fn skin(account: &account::Account, resources: &std::path::Path) -> Option<(Arc<
         Some((skin_texture(&png)?, model == "slim"))
     });
     own.or_else(|| {
-        let (file, slim) = horizon_launcher::heads::default_skin_file(resources, &account.uuid)?;
+        let (file, slim) =
+            horizon_launcher::heads::default_skin_file(resources, account.profile_uuid())?;
         Some((skin_texture(&std::fs::read(file).ok()?)?, slim))
     })
 }
@@ -298,7 +309,7 @@ fn skin_texture(png: &[u8]) -> Option<Arc<Texture>> {
 
 /// What the view shows: each slot's item, the hovered card's choice in its own slot.
 fn worn_ids(
-    equipped: &std::collections::BTreeMap<String, String>,
+    equipped: &BTreeMap<String, String>,
     hover: Option<&(&'static str, Option<String>)>,
 ) -> Vec<String> {
     let mut worn = equipped.clone();
@@ -336,6 +347,9 @@ fn refresh(service: &Service, account: &account::Account, trip: &mut Trip) -> Re
     };
     trip.items = fetch_items(service, &catalogue);
     trip.saved.catalogue = Some(catalogue);
+    if account.is_ely() {
+        return Ok(());
+    }
     service.sync_with_session(
         &account.name,
         &account.uuid,
@@ -419,15 +433,29 @@ impl Launcher {
         }
         let resources = self.game_resources();
         let keep = self.wardrobe.take().filter(|w| w.uuid == account.uuid);
-        let saved = Saved::load(&dir(), &account.uuid);
+        let preview = account.is_ely();
+        let saved = if preview {
+            Saved {
+                catalogue: keep.as_ref().and_then(|w| w.saved.catalogue.clone()),
+                ..Saved::default()
+            }
+        } else {
+            Saved::load(&dir(), &account.uuid)
+        };
         let slot = keep.as_ref().map_or("head", |w| w.slot);
         // A session still live from the last visit is reused by the refresh.
         let session = keep.as_ref().and_then(|w| w.session.clone());
         // The view keeps its camera from the last visit.
         let viewer = keep.as_ref().and_then(|w| w.viewer.clone());
+        let preview_items = preview.then(|| {
+            keep.as_ref()
+                .and_then(|w| w.preview.clone())
+                .unwrap_or_default()
+        });
         self.wardrobe = Some(Wardrobe {
             uuid: account.uuid.clone(),
             saved: saved.clone(),
+            preview: preview_items,
             items: keep.map(|w| w.items).unwrap_or_default(),
             session: session.clone(),
             skin: skin(&account, &resources),
@@ -440,6 +468,7 @@ impl Launcher {
             dragging: false,
             toast: None,
         });
+        let uuid = account.uuid.clone();
         let task = cx.background_executor().spawn(async move {
             let service = Service::live();
             let mut trip = Trip {
@@ -449,7 +478,15 @@ impl Launcher {
                 result: Ok(()),
             };
             trip.result = refresh(&service, &account, &mut trip);
-            if let Err(e) = trip.saved.save(&dir(), &account.uuid) {
+            if preview {
+                if account.skin.is_some() {
+                    horizon_launcher::heads::profile_face(
+                        &account,
+                        &backend::data_dir().join("profile-heads"),
+                        &resources,
+                    );
+                }
+            } else if let Err(e) = trip.saved.save(&dir(), &account.uuid) {
                 eprintln!("Horizon: the outfit is not saved: {e}");
             }
             // The account's own skin may have reached the profile heads' cache meanwhile (its
@@ -459,10 +496,11 @@ impl Launcher {
         cx.spawn(async move |this, cx| {
             let (trip, skin) = task.await;
             let _ = this.update(cx, |this, cx| {
-                if let Some(w) = this.wardrobe.as_mut() {
-                    if !same_skin(&w.skin, &skin) {
-                        w.skin = skin;
-                    }
+                let Some(w) = this.wardrobe.as_mut().filter(|w| w.uuid == uuid) else {
+                    return;
+                };
+                if !same_skin(&w.skin, &skin) {
+                    w.skin = skin;
                 }
                 this.wardrobe_back(trip, None);
                 cx.notify();
@@ -476,6 +514,13 @@ impl Launcher {
     /// answer, or the selected account's own (a preview for it, a claim), from this visit or kept
     /// on disk.
     pub(super) fn wardrobe_shown(&self) -> bool {
+        if self
+            .accounts
+            .selected()
+            .is_some_and(account::Account::is_ely)
+        {
+            return true;
+        }
         let own = (self.wardrobe.as_ref())
             .and_then(|w| w.saved.me.as_ref())
             .map(|m| &m.claim)
@@ -542,7 +587,7 @@ impl Launcher {
         }
         w.session = trip.session;
         w.saved = trip.saved;
-        if trip.result.is_ok() {
+        if trip.result.is_ok() && w.preview.is_none() {
             tell_the_game(&w.uuid, &w.saved);
         }
         w.status = match trip.result {
@@ -578,6 +623,19 @@ impl Launcher {
         let Some(w) = self.wardrobe.as_mut() else {
             return;
         };
+        if let Some(preview) = &mut w.preview {
+            if let Change::Equip { slot, item } = change {
+                match item {
+                    Some(id) => {
+                        preview.insert(slot, id);
+                    }
+                    None => {
+                        preview.remove(&slot);
+                    }
+                }
+            }
+            return;
+        }
         let done: String = match &change {
             Change::Equip { item: Some(id), .. } => {
                 let name = (w.saved.catalogue.iter())
@@ -854,6 +912,7 @@ impl Launcher {
         self.wardrobe = Some(Wardrobe {
             uuid: account.uuid.clone(),
             saved,
+            preview: None,
             items: items
                 .into_iter()
                 .map(|i| (i.id.clone(), Arc::new(i)))
@@ -887,7 +946,7 @@ impl Launcher {
     /// that changed: after this frame, so that the page never reads the view while it renders.
     fn wardrobe_dress(&mut self, cx: &mut Context<Self>) -> Option<gpui::Entity<Viewer>> {
         let w = self.wardrobe.as_mut()?;
-        let me = w.saved.me.as_ref()?;
+        let ids = worn_ids(w.equipped()?, w.hover.as_ref());
         let viewer = w
             .viewer
             .get_or_insert_with(|| cx.new(|_| Viewer::new()))
@@ -896,7 +955,7 @@ impl Launcher {
         let outfit = Outfit {
             skin,
             slim,
-            items: worn_ids(&me.equipped, w.hover.as_ref())
+            items: ids
                 .iter()
                 .filter_map(|id| w.items.get(id))
                 .filter(|i| i.slot != Slot::NameTag)
@@ -926,6 +985,7 @@ impl Launcher {
         if !signed_out && (reload || self.wardrobe.is_none()) {
             self.open_wardrobe(cx);
         }
+        let preview = self.wardrobe.as_ref().is_some_and(|w| w.preview.is_some());
         // An account that owns nothing finds the link in the empty state instead of the header.
         let owns_nothing = self
             .wardrobe
@@ -935,8 +995,12 @@ impl Launcher {
             .is_some_and(|me| me.owned.is_empty());
         let header = page_header(
             "Wardrobe",
-            "What you wear in every Horizon world and server. Changes reach other players the next \
-             time they see you.",
+            if preview {
+                "Try on cosmetics with your Ely.by skin. Changes only affect this preview."
+            } else {
+                "What you wear in every Horizon world and server. Changes reach other players the next \
+                 time they see you."
+            },
             &t,
         );
         // The button sits beside the title, level with it.
@@ -946,7 +1010,7 @@ impl Launcher {
             .justify_between()
             .gap(px(24.))
             .child(header.flex_1().min_w_0())
-            .when(!owns_nothing, |d| {
+            .when(!owns_nothing && !preview, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -964,7 +1028,16 @@ impl Launcher {
         }
         let viewer = self.wardrobe_dress(cx);
         let search = self
-            .field(Field::WardrobeSearch, tr("Search your cosmetics"), 280., cx)
+            .field(
+                Field::WardrobeSearch,
+                tr(if preview {
+                    "Search cosmetics"
+                } else {
+                    "Search your cosmetics"
+                }),
+                280.,
+                cx,
+            )
             .w_full();
         let query = self
             .servers
@@ -976,7 +1049,10 @@ impl Launcher {
             return page;
         };
         let page = page.children(self.wardrobe_banner(w, cx));
-        let Some(me) = w.saved.me.clone() else {
+        let Some(equipped) = w
+            .equipped()
+            .filter(|_| !preview || w.saved.catalogue.is_some())
+        else {
             // Nothing kept yet: the first answer is on its way.
             let skeleton = |h: f32| {
                 div()
@@ -1000,6 +1076,15 @@ impl Launcher {
                     .child(div().flex_1().child(skeleton(viewer::H + 80.))),
             );
         };
+        let me = w.saved.me.as_ref();
+        let name = me
+            .map(|me| me.name.as_str())
+            .or_else(|| {
+                self.accounts
+                    .selected()
+                    .map(|account| account.name.as_str())
+            })
+            .unwrap_or_default();
         let lang = game_language();
         let entries = w
             .saved
@@ -1013,6 +1098,13 @@ impl Launcher {
                 .find(|e| e.id == id)
                 .map_or(id.to_owned(), |e| e.name(lang).to_owned())
         };
+        let show_item = |id: &str| {
+            if preview {
+                w.items.contains_key(id)
+            } else {
+                me.is_some_and(|me| me.owned.iter().any(|owned| owned == id))
+            }
+        };
         // The slots, one row each.
         let mut slots = glass::plate(radius::PANEL)
             .flex()
@@ -1022,11 +1114,10 @@ impl Launcher {
             .w(px(240.))
             .flex_none();
         for (i, (slot, label)) in SLOTS.into_iter().enumerate() {
-            let owns = entries
-                .iter()
-                .any(|e| e.slot == slot && me.owned.contains(&e.id));
-            let under = match me.equipped.get(slot) {
+            let owns = entries.iter().any(|e| e.slot == slot && show_item(&e.id));
+            let under = match equipped.get(slot) {
                 Some(id) => name_of(id),
+                None if preview => tr("Nothing").into(),
                 None if owns => tr("Nothing equipped").into(),
                 None => tr("None owned yet").into(),
             };
@@ -1053,7 +1144,7 @@ impl Launcher {
             );
         }
         // The player, with the name tag style over the head.
-        let tag_id = me.equipped.get("name_tag");
+        let tag_id = equipped.get("name_tag");
         let tag = tag_id
             .and_then(|id| w.items.get(id))
             .filter(|i| i.tag.is_some());
@@ -1094,7 +1185,7 @@ impl Launcher {
                     .font_family(theme::MONO)
                     .text_size(px(13.))
                     .text_color(gpui::white())
-                    .child(me.name.clone()),
+                    .child(name.to_owned()),
             )
             .children(mark.map(|m| gpui::img(m).size(px(16.))))
             .when_some(line, |d, c| d.border_b_2().border_color(c));
@@ -1170,8 +1261,7 @@ impl Launcher {
         // What the account owns for the chosen slot, "Nothing" first.
         let slot = w.slot;
         let label = SLOTS.iter().find(|(s, _)| *s == slot).map_or("", |s| s.1);
-        let founder = &me.claim.items;
-        let wearing = me.equipped.get(slot).cloned();
+        let wearing = equipped.get(slot).cloned();
         let mut cards = div().flex().flex_wrap().gap(px(8.));
         let card = |id: SharedString, title: String, under: String, on: bool| {
             let look = ui::look();
@@ -1225,7 +1315,7 @@ impl Launcher {
         cards = cards.children(nothing);
         let slot_label = |s: &str| SLOTS.iter().find(|(id, _)| *id == s).map(|x| (x.0, x.1));
         let mut found = 0;
-        for e in entries.iter().filter(|e| me.owned.contains(&e.id)) {
+        for e in entries.iter().filter(|e| show_item(&e.id)) {
             let Some((slot, slot_name)) = slot_label(&e.slot) else {
                 continue;
             };
@@ -1239,12 +1329,14 @@ impl Launcher {
                 continue;
             }
             found += 1;
-            let wearing = me.equipped.get(slot).cloned();
+            let wearing = equipped.get(slot).cloned();
             let on = wearing.as_deref() == Some(e.id.as_str());
-            let under = match (on, founder.contains(&e.id)) {
+            let under = match (on, me.is_some_and(|me| me.claim.items.contains(&e.id))) {
+                (true, _) if preview => tr("Preview").to_string(),
                 (true, _) => tr("Equipped").to_string(),
                 // While searching, each card says which slot it goes in.
                 (false, _) if searching => tr(slot_name).to_string(),
+                (false, _) if preview => tr("Try on").to_string(),
                 (false, true) => tr("Founder set").to_string(),
                 (false, false) => tr("Yours").to_string(),
             };
@@ -1285,9 +1377,13 @@ impl Launcher {
                 }),
             )
             .when(searching && found == 0, |d| {
-                d.child(ui::text(13., FontWeight::NORMAL, ink::NOTE).child(tr(
-                    "Nothing you own matches. Try another word, or look in the shop.",
-                )))
+                d.child(
+                    ui::text(13., FontWeight::NORMAL, ink::NOTE).child(tr(if preview {
+                        "No matching cosmetics."
+                    } else {
+                        "Nothing you own matches. Try another word, or look in the shop."
+                    })),
+                )
             })
             .child(cards);
         let page = page
@@ -1299,8 +1395,10 @@ impl Launcher {
                     .child(player)
                     .child(owned),
             )
-            .child(self.wardrobe_switches(me.visible, !me.owned.is_empty(), cx))
-            .children(self.purchase_history(w.saved.catalogue.as_ref(), &me));
+            .when_some(me, |d, me| {
+                d.child(self.wardrobe_switches(me.visible, !me.owned.is_empty(), cx))
+                    .children(self.purchase_history(w.saved.catalogue.as_ref(), me))
+            });
         let toast = w
             .toast
             .as_ref()
@@ -1410,6 +1508,12 @@ impl Launcher {
                 )
         };
         match &w.status {
+            Status::Offline | Status::Failed(_) if w.preview.is_some() => {
+                return Some(
+                    row(tr("Couldn't load the cosmetics catalogue.").into())
+                        .child(self.wardrobe_retry(cx)),
+                );
+            }
             Status::Offline => {
                 let waiting = w.saved.pending.len();
                 let mut said = tr(
@@ -1573,6 +1677,50 @@ impl Launcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ely_wardrobe_loads_without_a_cosmetics_session() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let service = Service::at(&format!("http://{}", listener.local_addr().unwrap()));
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut headers = BufReader::new(&stream).lines();
+            assert_eq!(
+                headers.next().unwrap().unwrap(),
+                "GET /v1/catalogue HTTP/1.1"
+            );
+            for header in headers {
+                if header.unwrap().is_empty() {
+                    break;
+                }
+            }
+            let body = r#"{"items":[],"claim":{"state":"closed","items":[]}}"#;
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+        });
+        let account = account::Account {
+            uuid: "ely:00000000000000000000000000000001".into(),
+            name: "Player".into(),
+            skin: None,
+            cape: None,
+        };
+        let mut trip = Trip {
+            saved: Saved::default(),
+            items: HashMap::new(),
+            session: None,
+            result: Ok(()),
+        };
+        refresh(&service, &account, &mut trip).unwrap();
+        server.join().unwrap();
+        assert_eq!(
+            trip.saved.catalogue.unwrap().claim.state,
+            ClaimState::Closed
+        );
+        assert!(trip.saved.me.is_none());
+        assert!(trip.session.is_none());
+    }
 
     #[test]
     fn the_stand_in_wears_the_websites_face_and_no_outer_layers() {
