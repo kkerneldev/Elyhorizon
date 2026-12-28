@@ -335,7 +335,12 @@ fn fetch_items(service: &Service, catalogue: &Catalogue) -> HashMap<String, Arc<
 
 /// The catalogue (the kept one's items if the service isn't reached), a session proved with
 /// Mojang, what waits sent, then the account's own answer with anything still waiting on top.
-fn refresh(service: &Service, account: &account::Account, trip: &mut Trip) -> Result<(), Error> {
+fn refresh(
+    service: &Service,
+    account: &account::Account,
+    trip: &mut Trip,
+    preview: bool,
+) -> Result<(), Error> {
     let catalogue = match service.catalogue() {
         Ok(c) => c,
         Err(e) => {
@@ -347,12 +352,12 @@ fn refresh(service: &Service, account: &account::Account, trip: &mut Trip) -> Re
     };
     trip.items = fetch_items(service, &catalogue);
     trip.saved.catalogue = Some(catalogue);
-    if account.is_ely() {
+    if preview {
         return Ok(());
     }
     service.sync_with_session(
         &account.name,
-        &account.uuid,
+        account.profile_uuid(),
         &mut trip.session,
         &mut trip.saved,
         |id| account::session::join_server(&account.uuid, id),
@@ -433,7 +438,12 @@ impl Launcher {
         }
         let resources = self.game_resources();
         let keep = self.wardrobe.take().filter(|w| w.uuid == account.uuid);
-        let preview = account.is_ely();
+        let preview = account.is_ely()
+            && (std::env::var("HORIZON_COSMETICS_ELY").as_deref() != Ok("1")
+                || !std::env::var("HORIZON_COSMETICS_API")
+                    .ok()
+                    .and_then(|url| url::Url::parse(&url).ok())
+                    .is_some_and(|url| url.scheme() == "https"));
         let saved = if preview {
             Saved {
                 catalogue: keep.as_ref().and_then(|w| w.saved.catalogue.clone()),
@@ -477,17 +487,18 @@ impl Launcher {
                 session,
                 result: Ok(()),
             };
-            trip.result = refresh(&service, &account, &mut trip);
-            if preview {
-                if account.skin.is_some() {
-                    horizon_launcher::heads::profile_face(
-                        &account,
-                        &backend::data_dir().join("profile-heads"),
-                        &resources,
-                    );
+            trip.result = refresh(&service, &account, &mut trip, preview);
+            if account.is_ely() && account.skin.is_some() {
+                horizon_launcher::heads::profile_face(
+                    &account,
+                    &backend::data_dir().join("profile-heads"),
+                    &resources,
+                );
+            }
+            if !preview {
+                if let Err(e) = trip.saved.save(&dir(), &account.uuid) {
+                    eprintln!("Horizon: the outfit is not saved: {e}");
                 }
-            } else if let Err(e) = trip.saved.save(&dir(), &account.uuid) {
-                eprintln!("Horizon: the outfit is not saved: {e}");
             }
             // The account's own skin may have reached the profile heads' cache meanwhile (its
             // first download runs at start, beside this).
@@ -588,7 +599,7 @@ impl Launcher {
         w.session = trip.session;
         w.saved = trip.saved;
         if trip.result.is_ok() && w.preview.is_none() {
-            tell_the_game(&w.uuid, &w.saved);
+            tell_the_game(w.uuid.strip_prefix("ely:").unwrap_or(&w.uuid), &w.saved);
         }
         w.status = match trip.result {
             Ok(()) => Status::Ready,
@@ -634,6 +645,9 @@ impl Launcher {
                     }
                 }
             }
+            return;
+        }
+        if w.busy && w.uuid.starts_with("ely:") {
             return;
         }
         let done: String = match &change {
@@ -685,6 +699,7 @@ impl Launcher {
         }
         w.busy = true;
         let (uuid, mut saved) = (w.uuid.clone(), w.saved.clone());
+        let wait_for = uuid.clone();
         let task = cx.background_executor().spawn(async move {
             let result = Service::live().sync(&session, &mut saved);
             if let Err(e) = saved.save(&dir(), &uuid) {
@@ -693,11 +708,11 @@ impl Launcher {
             Trip {
                 saved,
                 items: HashMap::new(),
-                session: None,
+                session: (result != Err(Error::SignedOut)).then_some(session),
                 result,
             }
         });
-        self.wardrobe_wait(task, done, cx);
+        self.wardrobe_wait(task, wait_for, done, cx);
     }
 
     /// "Claim for free" (only where `Claim::here`: the service says Paddle doesn't sell where the
@@ -756,10 +771,19 @@ impl Launcher {
         .detach();
     }
 
-    fn wardrobe_wait(&mut self, task: gpui::Task<Trip>, done: String, cx: &mut Context<Self>) {
+    fn wardrobe_wait(
+        &mut self,
+        task: gpui::Task<Trip>,
+        uuid: String,
+        done: String,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             let trip = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.wardrobe.as_ref().is_none_or(|w| w.uuid != uuid) {
+                    return;
+                }
                 this.wardrobe_back(trip, Some(done));
                 cx.notify();
             });
@@ -986,6 +1010,10 @@ impl Launcher {
             self.open_wardrobe(cx);
         }
         let preview = self.wardrobe.as_ref().is_some_and(|w| w.preview.is_some());
+        let ely = self
+            .accounts
+            .selected()
+            .is_some_and(account::Account::is_ely);
         // An account that owns nothing finds the link in the empty state instead of the header.
         let owns_nothing = self
             .wardrobe
@@ -1010,7 +1038,7 @@ impl Launcher {
             .justify_between()
             .gap(px(24.))
             .child(header.flex_1().min_w_0())
-            .when(!owns_nothing && !preview, |d| {
+            .when(!owns_nothing && !ely, |d| {
                 d.child(
                     div()
                         .flex_none()
@@ -1712,7 +1740,7 @@ mod tests {
             session: None,
             result: Ok(()),
         };
-        refresh(&service, &account, &mut trip).unwrap();
+        refresh(&service, &account, &mut trip, true).unwrap();
         server.join().unwrap();
         assert_eq!(
             trip.saved.catalogue.unwrap().claim.state,

@@ -362,9 +362,9 @@ pub(super) fn renew_for_game_with(
 pub const SESSION_SERVER: &str = "https://sessionserver.mojang.com";
 
 /// Prove to a service that `who` owns their Minecraft account the way a client proves it to an
-/// online-mode server: tell Mojang's session server that this account joins `server_id`, a
-/// one-time value the service chose. The service then asks Mojang (`hasJoined`) and never sees
-/// the account's token, which only goes to Mojang.
+/// online-mode server: tell the account provider that this account joins `server_id`, a
+/// one-time value the service chose. The service then asks the provider (`hasJoined`) and never
+/// sees the account's token.
 pub fn join_server(who: &str, server_id: &str) -> Result<(), String> {
     let account = Accounts::load()
         .find(who)
@@ -400,17 +400,27 @@ pub(super) fn join_server_with(
     };
     let body = json!({
         "accessToken": secrets.minecraft_token,
-        "selectedProfile": account.uuid,
+        "selectedProfile": account.profile_uuid(),
         "serverId": server_id,
     });
-    let url = format!("{session}/session/minecraft/join");
-    match send(
-        request_to("POST", &url),
-        Some(Body::Json(body)),
-        "Mojang's session server",
-    )? {
+    let (url, provider, rejected, unavailable) = if account.is_ely() {
+        (
+            format!("{}/session/join", ely::AUTH_SERVER),
+            "Ely.by's session server",
+            "Ely.by could not confirm your account. Sign in again and retry.",
+            "Ely.by's session server is not answering. Try again later.",
+        )
+    } else {
+        (
+            format!("{session}/session/minecraft/join"),
+            "Mojang's session server",
+            "Mojang could not confirm your account. Sign in again and retry.",
+            "Mojang's session server is not answering. Try again later.",
+        )
+    };
+    match send(request_to("POST", &url), Some(Body::Json(body)), provider)? {
         (200..=299, _) => Ok(()),
-        (403, _) => Err("Mojang could not confirm your account. Sign in again and retry.".into()),
-        _ => Err("Mojang's session server is not answering. Try again later.".into()),
+        (401 | 403, _) => Err(rejected.into()),
+        _ => Err(unavailable.into()),
     }
 }

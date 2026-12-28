@@ -359,9 +359,12 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// `<dir>/<uuid>.json`.
+    /// Per-account state; the Ely.by prefix cannot contain a colon on Windows.
     pub fn path(dir: &Path, uuid: &str) -> PathBuf {
-        dir.join(format!("{uuid}.json"))
+        match uuid.strip_prefix("ely:") {
+            Some(profile) => dir.join(format!("ely-{profile}.json")),
+            None => dir.join(format!("{uuid}.json")),
+        }
     }
 
     pub fn load(dir: &Path, uuid: &str) -> Self {
@@ -536,7 +539,7 @@ impl Service {
         let finish: Finish = match self.call("POST", "/v1/auth/finish", None, Some(body)) {
             Err(Error::SignedOut) => {
                 return Err(Error::Account(
-                    tr("Mojang could not confirm your account. Sign in again and retry.").into(),
+                    tr("The cosmetics service could not confirm your account. Sign in again and retry.").into(),
                 ))
             }
             other => parse(other?)?,
@@ -615,6 +618,9 @@ impl Service {
                 Some(current) => current,
                 None => {
                     let signed = std::sync::Arc::new(self.sign_in(name, &join)?);
+                    if !signed.for_account(uuid) {
+                        return Err(Error::SignedOut);
+                    }
                     *session = Some(signed.clone());
                     signed
                 }
