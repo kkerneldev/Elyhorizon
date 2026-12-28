@@ -101,11 +101,82 @@ fn https_texture(url: &str) -> Option<String> {
 
 /// The whole skin PNG `profile_face` kept for `url` in `cache`, if it fetched it.
 pub fn cached_skin(url: &str, cache: &Path) -> Option<Vec<u8>> {
+    std::fs::read(texture_path(cache, &texture_address(url)?)).ok()
+}
+
+fn texture_address(url: &str) -> Option<String> {
+    https_texture(url).or_else(|| {
+        crate::account::ely::texture_url(url).then(|| match url.strip_prefix("http://") {
+            Some(rest) => format!("https://{rest}"),
+            None => url.to_owned(),
+        })
+    })
+}
+
+fn texture_path(cache: &Path, url: &str) -> std::path::PathBuf {
     use sha1::{Digest, Sha1};
-    // Addressed by the https spelling, so a skin kept from an http address (fetched over https,
-    // or poisoned in the clear) is found under the one it was fetched with and no other.
-    let url = https_texture(url).unwrap_or_else(|| url.to_owned());
-    std::fs::read(cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())))).ok()
+    cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())))
+}
+
+fn download_profile_bytes(url: &str) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let response = crate::proxy::agent(
+        ureq::AgentBuilder::new()
+            .timeout(std::time::Duration::from_secs(10))
+            .https_only(true),
+        url,
+    )
+    .build()
+    .get(url)
+    .call()
+    .ok()?;
+    let mut bytes = Vec::new();
+    response
+        .into_reader()
+        .take(1024 * 1024)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(bytes)
+}
+
+fn keep_skin(cache: &Path, file: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    std::fs::create_dir_all(cache)?;
+    let mut temp = tempfile::NamedTempFile::new_in(cache)?;
+    temp.write_all(bytes)?;
+    temp.persist(file)?;
+    Ok(())
+}
+
+/// Full Ely.by skin for Horizon builds that don't resolve Ely.by profiles themselves.
+pub(crate) fn ely_skin(
+    account: &crate::account::Account,
+    cache: &Path,
+) -> Option<(String, String)> {
+    let (_, model) = account.skin.as_ref()?;
+    let file = ely_skin_with(account, cache, &download_profile_bytes)?;
+    Some((file.into_os_string().into_string().ok()?, model.clone()))
+}
+
+fn ely_skin_with(
+    account: &crate::account::Account,
+    cache: &Path,
+    fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
+) -> Option<std::path::PathBuf> {
+    if !account.is_ely() {
+        return None;
+    }
+    let url = texture_address(&account.skin.as_ref()?.0)?;
+    let file = texture_path(cache, &url);
+    if !std::fs::read(&file)
+        .ok()
+        .is_some_and(|png| profile_pixels(&png).is_some())
+    {
+        let png = fetch(&url)?;
+        profile_pixels(&png)?;
+        keep_skin(cache, &file, &png).ok()?;
+    }
+    Some(file)
 }
 
 /// A signed-in profile's public skin, cached independently of its authentication tokens.
@@ -118,26 +189,9 @@ pub fn profile_face(
 ) -> (Option<Vec<[u8; 4]>>, bool) {
     let failed = std::cell::Cell::new(false);
     let face = profile_face_with(account, cache, resources, &|url| {
-        use std::io::Read;
-        failed.set(true);
-        let response = crate::proxy::agent(
-            ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(10))
-                .https_only(true),
-            url,
-        )
-        .build()
-        .get(url)
-        .call()
-        .ok()?;
-        let mut bytes = Vec::new();
-        response
-            .into_reader()
-            .take(1024 * 1024)
-            .read_to_end(&mut bytes)
-            .ok()?;
-        failed.set(false);
-        Some(bytes)
+        let bytes = download_profile_bytes(url);
+        failed.set(bytes.is_none());
+        bytes
     });
     (face, failed.get())
 }
@@ -199,7 +253,6 @@ fn profile_face_with(
     resources: &Path,
     fetch: &dyn Fn(&str) -> Option<Vec<u8>>,
 ) -> Option<Vec<[u8; 4]>> {
-    use sha1::{Digest, Sha1};
     // An account saved without its skin (signed in before skins were kept, or its profile
     // answered without one) asks Mojang's session server, which needs no token.
     let url = account
@@ -210,11 +263,13 @@ fn profile_face_with(
     if let Some(url) = &url {
         // Public Minecraft texture URLs only, fetched over https whatever scheme the session
         // server answered with; never send credentials to a skin host.
-        let texture = https_texture(url).or_else(|| {
-            (account.is_ely() && crate::account::ely::texture_url(url)).then(|| url.clone())
-        });
+        let texture = if account.is_ely() {
+            texture_address(url)
+        } else {
+            https_texture(url)
+        };
         if let Some(url) = texture {
-            let file = cache.join(format!("{:x}.png", Sha1::digest(url.as_bytes())));
+            let file = texture_path(cache, &url);
             if let Some(face) = std::fs::read(&file)
                 .ok()
                 .and_then(|png| profile_pixels(&png))
@@ -223,9 +278,7 @@ fn profile_face_with(
             }
             if let Some(png) = fetch(&url) {
                 if let Some(face) = profile_pixels(&png) {
-                    if std::fs::create_dir_all(cache).is_ok() {
-                        let _ = std::fs::write(file, png);
-                    }
+                    let _ = keep_skin(cache, &file, &png);
                     return Some(face);
                 }
             }
@@ -459,6 +512,35 @@ mod tests {
         );
         assert_eq!(https_texture("http://example.com/texture/abc123"), None);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn ely_launch_keeps_the_complete_skin_from_https() {
+        let cache = tempfile::tempdir().unwrap();
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([14, 31, 72, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        let skin = png.into_inner();
+        let mut account = crate::account::Account {
+            name: "TestPlayer".into(),
+            uuid: "ely:00000000000000000000000000000000".into(),
+            skin: Some(("http://ely.by/storage/skins/test.png".into(), "slim".into())),
+            cape: None,
+        };
+        let path = ely_skin_with(&account, cache.path(), &|url| {
+            assert_eq!(url, "https://ely.by/storage/skins/test.png");
+            Some(skin.clone())
+        })
+        .unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), skin);
+        assert_eq!(
+            ely_skin_with(&account, cache.path(), &|_| panic!("cache miss")),
+            Some(path)
+        );
+        account.skin.as_mut().unwrap().0 =
+            "https://ely.by.evil.example/storage/skins/test.png".into();
+        assert!(ely_skin_with(&account, cache.path(), &|_| panic!("untrusted URL")).is_none());
     }
 
     #[test]

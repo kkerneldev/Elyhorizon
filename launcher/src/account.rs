@@ -2963,10 +2963,7 @@ fn launch_as(
 /// Older native/imported clients can read HORIZON_PLAYER_NAME even when they cannot parse
 /// the Ely.by session file. The account is the one carried by this launch, not accounts.json's
 /// potentially different global selection.
-fn add_ely_player_name_env(
-    env: &mut Vec<(&'static str, String)>,
-    account: Option<&Account>,
-) {
+fn add_ely_player_name_env(env: &mut Vec<(&'static str, String)>, account: Option<&Account>) {
     if let Some(account) = account.filter(|account| account.is_ely()) {
         env.push(("HORIZON_PLAYER_NAME", account.name.clone()));
     }
@@ -2986,6 +2983,12 @@ fn session_file(game_home: &Path, pass: Launch, env: Vec<(&'static str, String)>
         ..GameSession::default()
     };
     if let Some((account, secrets)) = pass.session {
+        if let Some((path, model)) =
+            crate::heads::ely_skin(&account, &crate::backend::data_dir().join("profile-heads"))
+        {
+            out.env.push(("HORIZON_OFFLINE_SKIN", path));
+            out.env.push(("HORIZON_OFFLINE_SKIN_MODEL", model));
+        }
         match write_launch_session_file(&game_home.join("sessions"), &account, &secrets) {
             Ok(file) => out.file = Some(file),
             Err(e) => out.offline = Some(e),
