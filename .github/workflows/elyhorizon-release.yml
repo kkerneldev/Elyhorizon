@@ -14,6 +14,10 @@ on:
         description: Publish to GitHub Releases (otherwise build an Actions artifact only)
         type: boolean
         default: true
+      windows_only:
+        description: Build only the Windows test artifact (requires publish=false)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -26,14 +30,14 @@ concurrency:
 
 env:
   # Keep the normal release profile for packages that can be published.
-  GAME_PROFILE: ${{ github.event_name == 'push' && github.ref_type == 'branch' && 'fast' || 'release' }}
+  GAME_PROFILE: ${{ ((github.event_name == 'push' && github.ref_type == 'branch') || (inputs.windows_only && !inputs.publish)) && 'fast' || 'release' }}
   CARGO_INCREMENTAL: '0'
 
 jobs:
   build:
     if: github.repository == 'kkerneldev/Elyhorizon'
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 150
     outputs:
       version: ${{ steps.version.outputs.version }}
       tag: ${{ steps.version.outputs.tag }}
@@ -189,7 +193,7 @@ jobs:
           retention-days: 14
 
   linux:
-    if: github.repository == 'kkerneldev/Elyhorizon'
+    if: github.repository == 'kkerneldev/Elyhorizon' && (!inputs.windows_only || inputs.publish)
     name: Linux x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -348,7 +352,7 @@ jobs:
           retention-days: 14
 
   macos:
-    if: github.repository == 'kkerneldev/Elyhorizon'
+    if: github.repository == 'kkerneldev/Elyhorizon' && (!inputs.windows_only || inputs.publish)
     name: macOS ${{ matrix.arch }}
     strategy:
       fail-fast: false

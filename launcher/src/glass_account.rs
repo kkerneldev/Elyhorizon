@@ -1,8 +1,5 @@
 //! Settings' Account card in the glass look, as the mockup's: who plays now (a big head, the
-//! name, how), and the Microsoft card beside it with its white Sign in with Microsoft button.
-//!
-//! Not in the mockup, kept in its patterns: the Microsoft accounts already signed in (in the
-//! Microsoft card, with Play as, Refresh and Sign out), the sign-in's code, progress and problems.
+//! name, how), saved accounts, and separate sign-in cards for Microsoft and Ely.by.
 
 use super::*;
 use crate::glass_ui::{self as ui, white, Tone};
@@ -11,12 +8,11 @@ use horizon_theme::glass::{ink, radius};
 impl Launcher {
     pub(super) fn glass_account(&mut self, cx: &mut Context<Self>) -> Div {
         let wide = self.window_width >= crate::glass_home::WIDE;
-        // Signed out, "who plays" would only repeat the Microsoft card's call to sign in.
+        let right = self.glass_sign_in_cards(cx);
         if self.accounts.selected().is_none() {
-            return div().child(self.glass_microsoft_card(cx).w_full());
+            return right.w_full();
         }
         let left = self.glass_who_plays();
-        let right = self.glass_microsoft_card(cx);
         if wide {
             div()
                 .flex()
@@ -102,35 +98,37 @@ impl Launcher {
         div().flex().flex_col().child(header)
     }
 
-    /// The Microsoft card: the accounts signed in here, then adding one (the mockup's card).
-    fn glass_microsoft_card(&mut self, cx: &mut Context<Self>) -> Div {
+    fn glass_sign_in_cards(&mut self, cx: &mut Context<Self>) -> Div {
+        let mut cards = div().flex().flex_col().gap(px(12.));
+        if !self.accounts.accounts.is_empty() {
+            let (rows, _) = ui::flat_rows(|| self.microsoft_rows(cx));
+            cards = cards.child(sign_in_card().p(px(8.)).child(rows));
+        }
+        cards.child(self.glass_microsoft_card(cx)).child(
+            sign_in_card()
+                .p(px(24.))
+                .gap(px(12.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(crate::ely_page::logo())
+                        .child(
+                            ui::text(22., FontWeight::SEMIBOLD, ink::FULL)
+                                .child(tr("Ely.by account")),
+                        ),
+                )
+                .child(self.ely_form(cx)),
+        )
+    }
+
+    fn glass_microsoft_card(&self, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
-        let has_accounts = !self.accounts.accounts.is_empty();
-        let (rows, _) = if has_accounts {
-            ui::flat_rows(|| self.microsoft_rows(cx))
-        } else {
-            (div(), 0)
-        };
         let (title, detail, action) = self.sign_in_parts(cx);
         let configured = account::client_id().is_some();
         let idle = self.sign_in_state.is_none()
             || matches!(self.sign_in_state, Some(SignInState::Done(_)));
-        let first = !has_accounts && self.sign_in_target.is_none();
-        let heading = if first {
-            tr("Play online with your Microsoft account").to_string()
-        } else {
-            title
-        };
-        let note: AnyElement = if first && configured && self.sign_in_state.is_none() {
-            div()
-                .child(tr(
-                    "Sign in with the account that owns Minecraft: Java Edition. Your name and \
-                     skin come along to online servers, like in other launchers.",
-                ))
-                .into_any_element()
-        } else {
-            detail.into_any_element()
-        };
         // Adding an account is the mockup's white button; signing one in again, the code and
         // the waiting keep their own buttons.
         let button: Option<AnyElement> = if configured && idle && self.sign_in_target.is_none() {
@@ -168,36 +166,23 @@ impl Launcher {
         } else {
             action.map(|a| div().mt(px(20.)).child(a).into_any_element())
         };
-        div()
-            .flex()
-            .flex_col()
-            .rounded(px(16.))
-            .bg(white(0.045))
-            .border_1()
-            .border_color(white(ui::edge::REST))
+        sign_in_card()
             .p(px(24.))
-            .when(has_accounts, |d| {
-                d.child(rows.mx(px(-16.)).mt(px(-16.)).mb(px(16.)))
-            })
-            .child(microsoft::logo(36.))
             .child(
                 div()
-                    .mt(px(20.))
-                    .font_family(horizon_theme::glass::DISPLAY_FONT)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(22.))
-                    .line_height(px(27.5))
-                    .text_color(white(ink::FULL))
-                    .child(heading),
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(microsoft::logo(24.))
+                    .child(ui::text(22., FontWeight::SEMIBOLD, ink::FULL).child(title)),
             )
             .child(
                 ui::text(14., FontWeight::NORMAL, 0.65)
                     .mt(px(8.))
                     .line_height(px(21.7))
-                    .child(note),
+                    .child(detail),
             )
             .children(button)
-            .child(div().mt(px(16.)).child(self.ely_form(cx)))
             .when(configured, |d| {
                 d.child(
                     ui::text(12., FontWeight::NORMAL, 0.45)
@@ -210,4 +195,14 @@ impl Launcher {
                 )
             })
     }
+}
+
+fn sign_in_card() -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .rounded(px(16.))
+        .bg(white(0.045))
+        .border_1()
+        .border_color(white(ui::edge::REST))
 }

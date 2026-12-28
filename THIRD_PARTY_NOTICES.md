@@ -220,6 +220,9 @@ The four-square Microsoft symbol in `launcher/src/microsoft.rs` reproduces the s
 colours of Microsoft's official `ms-symbollockup_mssymbol_19.svg` from that page, unmodified. Microsoft
 and its logo are trademarks of the Microsoft group of companies; Horizon is not endorsed by Microsoft.
 
+The Ely.by sign-in card uses the icon from the [official Ely.by account portal](https://account.ely.by/favicon.ico)
+to identify the sign-in provider. The icon belongs to Ely.by.
+
 ## CIT Resewn
 
 `crates/horizon-optifine/src/cit.rs` and `crates/horizon-client-render/src/cit.rs` follow the

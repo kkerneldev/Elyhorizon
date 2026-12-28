@@ -183,35 +183,18 @@ pub(crate) fn version_tag(tag: &str) -> Div {
         )
 }
 
-/// Horizon's mark: two stems, their reflection below, and the horizon across in the accent.
-pub(crate) fn mark(size: f32, t: &Theme) -> Div {
-    let u = size / 16.;
-    let stem = |x: f32, y: f32, color: Hsla| {
-        div()
-            .absolute()
-            .left(px(x * u))
-            .top(px(y * u))
-            .w(px(2. * u))
-            .h(px(4. * u))
-            .bg(color)
-    };
-    div()
-        .relative()
+/// ELYHorizon mark, shared with the desktop app icons.
+pub(crate) fn mark(size: f32) -> impl IntoElement {
+    use std::sync::{Arc, LazyLock};
+    static MARK: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../../packaging/icons/hicolor/64x64/apps/horizon.png").to_vec(),
+        ))
+    });
+    gpui::img(Arc::clone(&MARK))
         .flex_none()
         .size(px(size))
-        .child(stem(4., 3., t.ink))
-        .child(stem(10., 3., t.ink))
-        .child(stem(4., 8., t.ink.opacity(0.36)))
-        .child(stem(10., 8., t.ink.opacity(0.36)))
-        .child(
-            div()
-                .absolute()
-                .left(px(u))
-                .top(px(7. * u))
-                .w(px(14. * u))
-                .h(px(u))
-                .bg(t.accent),
-        )
 }
 
 /// The last thing the player did was press Tab: focused controls show a ring (a click focuses them

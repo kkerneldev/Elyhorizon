@@ -1,5 +1,17 @@
 //! Ely.by credentials are entered only in the system browser.
 use super::*;
+use std::sync::{Arc, LazyLock};
+
+pub(super) fn logo() -> impl IntoElement {
+    // Official account portal icon: https://account.ely.by/favicon.ico
+    static LOGO: LazyLock<Arc<gpui::Image>> = LazyLock::new(|| {
+        Arc::new(gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            include_bytes!("../assets/elyby-account.png").to_vec(),
+        ))
+    });
+    gpui::img(Arc::clone(&LOGO)).flex_none().size(px(24.))
+}
 
 #[derive(Default)]
 pub(super) struct ElyUi {
@@ -34,11 +46,15 @@ impl Launcher {
             body =
                 body.child(div().child(trf("Sign in again as {name}", &[("name", &target.name)])));
         }
-        let busy = self.ely.active
-            && matches!(
-                self.sign_in_state,
-                Some(SignInState::Starting | SignInState::Browser(_) | SignInState::Working(_))
-            );
+        let busy = matches!(
+            self.sign_in_state,
+            Some(
+                SignInState::Starting
+                    | SignInState::Browser(_)
+                    | SignInState::Working(_)
+                    | SignInState::Code(_)
+            )
+        );
         if self.ely.active {
             body = match &self.sign_in_state {
                 Some(SignInState::Done(Err(e))) => {
@@ -53,7 +69,7 @@ impl Launcher {
                 _ => body,
             };
         }
-        if busy {
+        if busy && self.ely.active {
             if let Some(SignInState::Browser(url)) = &self.sign_in_state {
                 let url = url.clone();
                 body = body.child(
@@ -68,14 +84,15 @@ impl Launcher {
                 }),
             ));
         } else {
-            body = body.child(
-                button("ely-sign-in", "Sign in with Ely.by", Kind::Secondary, &t).on_click(
-                    cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.submit_ely();
-                        cx.notify();
-                    }),
-                ),
-            );
+            let sign_in = button("ely-sign-in", "Sign in with Ely.by", Kind::Secondary, &t);
+            body = body.child(if busy {
+                disabled(sign_in)
+            } else {
+                sign_in.on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    this.submit_ely();
+                    cx.notify();
+                }))
+            });
         }
         body.child(button("ely-manage", "Manage Ely.by skin and account", Kind::Ghost, &t)
             .on_click(|_, _, cx| cx.open_url("https://account.ely.by/")))

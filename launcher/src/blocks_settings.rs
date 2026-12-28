@@ -768,8 +768,10 @@ impl Launcher {
     ) -> (String, Div, Option<AnyElement>) {
         let t = self.theme;
         let configured = account::client_id().is_some();
+        let microsoft_target = self.sign_in_target.as_ref().filter(|a| !a.is_ely());
+        let microsoft_state = self.sign_in_state.as_ref().filter(|_| !self.ely.active);
         let busy = matches!(
-            self.sign_in_state,
+            microsoft_state,
             Some(
                 SignInState::Starting
                     | SignInState::Browser(_)
@@ -777,8 +779,6 @@ impl Launcher {
                     | SignInState::Working(_)
             )
         );
-        let microsoft_target = self.sign_in_target.as_ref().filter(|a| !a.is_ely());
-        let microsoft_state = self.sign_in_state.as_ref().filter(|_| !self.ely.active);
         let detail = match microsoft_state {
             Some(SignInState::Browser(_)) => div(),
             _ if !configured => div().child(tr(account::NOT_CONFIGURED)),
@@ -818,7 +818,7 @@ impl Launcher {
             }
             Some(SignInState::Done(Err(e))) => div().text_color(t.danger).child(e.clone()),
             None if self.accounts.accounts.is_empty() => div().child(tr(
-                "Horizon needs a Microsoft account that owns Minecraft: Java Edition, like other launchers. It also plays online servers with your name and skin.",
+                "Sign in with the account that owns Minecraft: Java Edition. Your name and skin come along to online servers, like in other launchers.",
             )),
             None => div().child(tr("Add another account.")),
         };
@@ -845,8 +845,8 @@ impl Launcher {
             _ => detail,
         };
         let action = if !configured {
-            None
-        } else if let Some(SignInState::Code(code)) = &self.sign_in_state {
+            Some(disabled(microsoft::sign_in_button("sign-in", &t)).into_any_element())
+        } else if let Some(SignInState::Code(code)) = microsoft_state {
             let (uri, user_code) = (code.verification_uri.clone(), code.user_code.clone());
             let (private_uri, link_uri) = (uri.clone(), uri.clone());
             // A private window picks the account; without one the link is for the player to carry over.
@@ -912,16 +912,21 @@ impl Launcher {
             } else {
                 microsoft::sign_in_button("sign-in", &t)
             };
-            let mut actions = div().flex().gap(px(4.)).child(sign_in.on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            let sign_in = if self.ely.active
+                && !matches!(self.sign_in_state, None | Some(SignInState::Done(_)))
+            {
+                disabled(sign_in)
+            } else {
+                sign_in.on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                     if let Some(uuid) = &target {
                         this.re_sign_in(uuid);
                     } else {
                         this.start_sign_in();
                     }
                     cx.notify();
-                },
-            )));
+                }))
+            };
+            let mut actions = div().flex().gap(px(4.)).child(sign_in);
             if targeted {
                 actions = actions.child(
                     button("sign-in-cancel-target", "Cancel", Kind::Ghost, &t).on_click(
@@ -936,8 +941,7 @@ impl Launcher {
         };
         let title = match microsoft_target {
             Some(target) => trf("Sign in again as {name}", &[("name", &target.name)]),
-            None if self.accounts.accounts.is_empty() => tr("Microsoft account").to_owned(),
-            None => tr("Another account").to_owned(),
+            None => tr("Microsoft account").to_owned(),
         };
         (title, detail, action)
     }
