@@ -18,6 +18,9 @@ on:
         description: Build and package Windows only, without tests (requires publish=false)
         type: boolean
         default: false
+      artifact_run:
+        description: Publish ready packages from this tagged Actions run ID instead of rebuilding
+        type: string
 
 permissions:
   contents: read
@@ -35,7 +38,7 @@ env:
 
 jobs:
   build:
-    if: github.repository == 'kkerneldev/Elyhorizon'
+    if: github.repository == 'kkerneldev/Elyhorizon' && !inputs.artifact_run
     runs-on: windows-latest
     timeout-minutes: 150
     outputs:
@@ -198,7 +201,7 @@ jobs:
           retention-days: 14
 
   linux:
-    if: github.repository == 'kkerneldev/Elyhorizon' && (!inputs.windows_only || inputs.publish)
+    if: github.repository == 'kkerneldev/Elyhorizon' && !inputs.artifact_run && (!inputs.windows_only || inputs.publish)
     name: Linux x86_64
     runs-on: ubuntu-22.04
     timeout-minutes: 90
@@ -357,7 +360,7 @@ jobs:
           retention-days: 14
 
   macos:
-    if: github.repository == 'kkerneldev/Elyhorizon' && (!inputs.windows_only || inputs.publish)
+    if: github.repository == 'kkerneldev/Elyhorizon' && !inputs.artifact_run && (!inputs.windows_only || inputs.publish)
     name: macOS ${{ matrix.arch }}
     strategy:
       fail-fast: false
@@ -473,7 +476,7 @@ jobs:
 
   release:
     needs: [build, linux, macos]
-    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish)
+    if: (github.event_name == 'push' && github.ref_type == 'tag') || (github.event_name == 'workflow_dispatch' && inputs.publish && !inputs.artifact_run)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -546,3 +549,62 @@ jobs:
           gh release create "$TAG" dist/*.zip dist/*-setup.exe dist/*.tar.gz dist/*.AppImage dist/*.flatpak dist/*.dmg dist/SHA256SUMS --verify-tag \
             --title "ELYHorizon $VERSION" --notes-file notes.md --draft "${options[@]}"
           gh release edit "$TAG" --draft=false "${options[@]}"
+
+  publish-ready:
+    if: github.repository == 'kkerneldev/Elyhorizon' && github.event_name == 'workflow_dispatch' && inputs.publish && inputs.artifact_run
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ inputs.version }}
+      RUN_ID: ${{ inputs.artifact_run }}
+    steps:
+      - name: Verify the artifact source matches the release tag
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$RUN_ID" =~ ^[0-9]+$ ]]
+          tag="elyhorizon-v$VERSION"
+          commit=$(gh api "repos/$GH_REPO/commits/$tag" --jq .sha)
+          gh api "repos/$GH_REPO/actions/runs/$RUN_ID" | jq -e --arg tag "$tag" --arg commit "$commit" \
+            '.event == "push" and .path == ".github/workflows/elyhorizon-release.yml" and .head_branch == $tag and .head_sha == $commit'
+          echo "TAG=$tag" >> "$GITHUB_ENV"
+      - uses: actions/download-artifact@v4
+        with:
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run }}
+          pattern: elyhorizon-*
+          merge-multiple: true
+          path: dist
+      - name: Verify and publish available packages
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sums=(SHA256SUMS SHA256SUMS-*)
+          cat "${sums[@]}" | tr -d '\r' | sort -u > packages.sums
+          if grep -Evq "^[[:xdigit:]]{64} [ *]Elyhorizon-${VERSION//./\\.}-[A-Za-z0-9._-]+$" packages.sums; then
+            echo 'Unexpected release checksum entry' >&2
+            exit 1
+          fi
+          mapfile -t packages < <(cut -c67- packages.sums)
+          (( ${#packages[@]} > 0 ))
+          sha256sum --check packages.sums
+          mv packages.sums SHA256SUMS
+          existing=$(gh release list --limit 100 --json tagName --jq ".[] | select(.tagName == \"$TAG\") | .tagName")
+          if [[ "$existing" == "$TAG" ]]; then
+            names=$(gh release view "$TAG" --json assets --jq '.assets[].name')
+            for package in "${packages[@]}"; do
+              if ! grep -Fxq -- "$package" <<< "$names"; then gh release upload "$TAG" "$package"; fi
+            done
+            gh release upload "$TAG" SHA256SUMS --clobber
+          else
+            gh release create "$TAG" "${packages[@]}" SHA256SUMS --verify-tag --draft \
+              --title "ELYHorizon $VERSION" --notes 'Готовые сборки доступны ниже. Остальные пакеты будут добавлены после сборки.'
+          fi
+          if [[ $(gh release view "$TAG" --json isDraft --jq .isDraft) == true ]]; then
+            gh release edit "$TAG" --draft=false --latest
+          fi
